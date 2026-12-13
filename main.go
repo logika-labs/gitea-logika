@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"runtime"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"gitea.dev/cmd"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/services/gitproxy"
 
@@ -39,12 +41,15 @@ func init() {
 
 func main() {
 	gitproxy.MaybeTunnel()
+	stopLogika := logika.Start(context.Background(), Version)
 	cli.OsExiter = func(code int) {
+		stopLogika()
 		log.GetManager().Close()
 		os.Exit(code)
 	}
 	app := cmd.NewMainApp(cmd.AppVersion{Version: Version, Extra: formatBuiltWith()})
 	_ = cmd.RunMainApp(app, os.Args...) // all errors should have been handled by the RunMainApp
+	stopLogika()
 	// flush the queued logs before exiting, it is a MUST, otherwise there will be log loss
 	log.GetManager().Close()
 }

@@ -1,9 +1,44 @@
 {
   "ledger": "gitea",
   "project": "pr_KvftEFUB",
-  "components": [],
+  "components": [
+    {
+      "name": "gitea",
+      "paths": [
+        "main.go",
+        "cmd/",
+        "models/",
+        "modules/",
+        "routers/",
+        "services/",
+        "modelmigration/"
+      ],
+      "languages": [
+        "go"
+      ],
+      "init": [
+        "main.go",
+        "modules/logika/logika.go"
+      ],
+      "version": "main.go: Version",
+      "conventions": {
+        "notes": "Spans start from logika.Tracer (modules/logika/logika.go) and record failures with logika.Fail. The enhancer starts in main only when an SDK key is configured, so every gitea process (web, serv, hook, admin) runs it then and none otherwise."
+      }
+    }
+  ],
   "config": {
     "generate": [],
-    "ignore": []
+    "ignore": [
+      "**/*_test.go",
+      "tests/**",
+      "web_src/**",
+      "contrib/**",
+      "tools/**",
+      "build/**",
+      "modules/testlogger/**",
+      "models/unittest/**",
+      "logika-demo/**",
+      "playwright.config.ts"
+    ]
   }
 }
