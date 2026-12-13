@@ -42,7 +42,8 @@
           "startTopicChange",
           "startActionsConfigChange"
         ]
-      }
+      },
+      "instrumented": true
     }
   ],
   "config": {

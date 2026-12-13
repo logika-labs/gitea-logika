@@ -1,0 +1,2313 @@
+{
+  "subround": "logika.instrument",
+  "summary": "Gitea v28.4.0 instrumented whole by thirteen parts (ten areas, then the REST API again with Logika's list and edit guidance made explicit): 365 events, 1,880 params, 360 validate rules, 8 invariants, 4 follow-ups, 1 rate; the demo's nine bugs, four live and five reinstated, each raised, and its clean run quiet twice. Report: .nock/local/reflections/logika.instrument/2026-12-13/report.md",
+  "changes": [
+    {
+      "kind": "validate",
+      "target": "package_access",
+      "why": "Package access is granted only to those holding it",
+      "expect": "fires when package access is granted only to those holding it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_auth",
+      "why": "An authenticated package request names its user",
+      "expect": "fires when an authenticated package request names its user does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_generic_upload",
+      "why": "A generic package upload is accepted only with valid names",
+      "expect": "fires when a generic package upload is accepted only with valid names does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_upload",
+      "why": "An uploaded package file is stored whole",
+      "expect": "fires when an uploaded package file is stored whole does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_quota_check",
+      "why": "A package quota refuses only past its limit",
+      "expect": "fires when a package quota refuses only past its limit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_remove",
+      "why": "A removed package leaves nothing referencing it",
+      "expect": "fires when a removed package leaves nothing referencing it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_download",
+      "why": "A download of a package lead file is counted",
+      "expect": "fires when a download of a package lead file is counted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_cleanup_rule",
+      "why": "A cleanup rule never ends clean with packages failed",
+      "expect": "fires when a cleanup rule never ends clean with packages failed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_cleanup_version",
+      "why": "Cleanup deletes only versions its rule allows",
+      "expect": "fires when cleanup deletes only versions its rule allows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "package_cleanup_expired",
+      "why": "Expired package blobs leave the content store",
+      "expect": "fires when expired package blobs leave the content store does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "queue_batch_handle",
+      "why": "A queue item the handler returns is requeued, not dropped",
+      "expect": "fires when a queue item the handler returns is requeued, not dropped does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "egress_check",
+      "why": "An outbound call is allowed only where egress lists permit",
+      "expect": "fires when an outbound call is allowed only where egress lists permit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "lfs_object_put",
+      "why": "A stored LFS object has the announced size and hash",
+      "expect": "fires when a stored lfs object has the announced size and hash does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "lfs_ssh_batch",
+      "why": "An LFS batch answers for every object asked about",
+      "expect": "fires when an lfs batch answers for every object asked about does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "storage_save",
+      "why": "A saved object has the size the caller announced",
+      "expect": "fires when a saved object has the size the caller announced does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "fork_permission_decide",
+      "why": "A user may fork a repository they do not already fork",
+      "expect": "fires when a user may fork a repository they do not already fork does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_branches_sync",
+      "why": "A branch sync changes no more branches than exist",
+      "expect": "fires when a branch sync changes no more branches than exist does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "ssh_serv_command",
+      "why": "An SSH git call gets the repository and access it asked for",
+      "expect": "fires when an ssh git call gets the repository and access it asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_hook_pre_receive",
+      "why": "Every pushed ref is checked before a push is accepted",
+      "expect": "fires when every pushed ref is checked before a push is accepted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_hook_post_receive",
+      "why": "Every pushed ref is processed after a push is accepted",
+      "expect": "fires when every pushed ref is processed after a push is accepted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "admin_command",
+      "why": "An admin command leaves the account as it was asked to",
+      "expect": "fires when an admin command leaves the account as it was asked to does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "db_migrate",
+      "why": "A finished migration leaves the expected database version",
+      "expect": "fires when a finished migration leaves the expected database version does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_indexer_handle",
+      "why": "Every issue index item is applied or given back",
+      "expect": "fires when every issue index item is applied or given back does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_search",
+      "why": "A search never returns more than it found or a page holds",
+      "expect": "fires when a search never returns more than it found or a page holds does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "code_indexer_index_repo",
+      "why": "A repository the code index skips gets no changes",
+      "expect": "fires when a repository the code index skips gets no changes does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_server_listen",
+      "why": "The web server runs on a supported protocol",
+      "expect": "fires when the web server runs on a supported protocol does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "ssh_public_key_auth",
+      "why": "An SSH login is granted only to a known key as git user",
+      "expect": "fires when an ssh login is granted only to a known key as git user does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "two_factor_totp",
+      "why": "A passcode is accepted once and within the attempt limit",
+      "expect": "fires when a passcode is accepted once and within the attempt limit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "access_token_issue",
+      "why": "A new access token is long enough and stored once",
+      "expect": "fires when a new access token is long enough and stored once does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "access_token_lookup",
+      "why": "A presented access token resolves to a user's stored token",
+      "expect": "fires when a presented access token resolves to a user's stored token does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "access_token_delete",
+      "why": "A deleted access token removes exactly one row",
+      "expect": "fires when a deleted access token removes exactly one row does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "branch_protection_check",
+      "why": "A protected branch admits only who its rule allows",
+      "expect": "fires when a protected branch admits only who its rule allows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "protected_branch_save",
+      "why": "A branch rule never lists more people than asked for",
+      "expect": "fires when a branch rule never lists more people than asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "protected_branch_delete",
+      "why": "A deleted branch rule removes exactly one row",
+      "expect": "fires when a deleted branch rule removes exactly one row does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "tag_protection_check",
+      "why": "A protected tag changes only for users its rules allow",
+      "expect": "fires when a protected tag changes only for users its rules allow does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_permission",
+      "why": "A user gets only the access their role gives",
+      "expect": "fires when a user gets only the access their role gives does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_access_refresh",
+      "why": "Access rows after a recalculation match who has access",
+      "expect": "fires when access rows after a recalculation match who has access does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_create",
+      "why": "A new organization starts with only its creator",
+      "expect": "fires when a new organization starts with only its creator does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_member_add",
+      "why": "An organization's member count equals its member rows",
+      "expect": "fires when an organization's member count equals its member rows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "team_repo_add",
+      "why": "Adding a repository to a team stores one link",
+      "expect": "fires when adding a repository to a team stores one link does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_star",
+      "why": "A repository's star count equals its star rows",
+      "expect": "fires when a repository's star count equals its star rows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_watch_change",
+      "why": "A repository's watcher count equals its watch rows",
+      "expect": "fires when a repository's watcher count equals its watch rows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_fork_count_change",
+      "why": "A repository's fork count equals the forks that exist",
+      "expect": "fires when a repository's fork count equals the forks that exist does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_size_update",
+      "why": "A repository size is never negative and is stored",
+      "expect": "fires when a repository size is never negative and is stored does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_transfer_request",
+      "why": "A repository is never transferred to its current owner",
+      "expect": "fires when a repository is never transferred to its current owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "user_create",
+      "why": "A new account is unique, hashed and inactive until confirmed",
+      "expect": "fires when a new account is unique, hashed and inactive until confirmed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "deploy_key_add",
+      "why": "A deploy key is read-only or read-write and never more",
+      "expect": "fires when a deploy key is read-only or read-write and never more does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "deploy_key_token_verify",
+      "why": "Only an existing prefixed deploy token authenticates",
+      "expect": "fires when only an existing prefixed deploy token authenticates does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "oauth2_client_secret_check",
+      "why": "An empty or unset client secret never authenticates",
+      "expect": "fires when an empty or unset client secret never authenticates does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "oauth2_pkce_check",
+      "why": "A PKCE code needs the matching verifier",
+      "expect": "fires when a pkce code needs the matching verifier does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "oauth2_code_redeem",
+      "why": "An authorization code is used once",
+      "expect": "fires when an authorization code is used once does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_stats_check",
+      "why": "Kept counters always match the rows they count",
+      "expect": "fires when kept counters always match the rows they count does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_sign_in",
+      "why": "A sign-in succeeds only for a permitted, fully verified user",
+      "expect": "fires when a sign-in succeeds only for a permitted, fully verified user does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "credential_login",
+      "why": "A password login needs a password and a permitted user",
+      "expect": "fires when a password login needs a password and a permitted user does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_sign_up",
+      "why": "A sign-up needs an open registration and a valid password",
+      "expect": "fires when a sign-up needs an open registration and a valid password does not hold"
+    },
+    {
+      "kind": "instrumentation",
+      "target": "activation_mail",
+      "why": "",
+      "expect": "the event shows with its outcome and errors"
+    },
+    {
+      "kind": "validate",
+      "target": "account_activate",
+      "why": "An activated account is active afterwards",
+      "expect": "fires when an activated account is active afterwards does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "password_reset_request",
+      "why": "A reset mail goes only to a local or OAuth2 account",
+      "expect": "fires when a reset mail goes only to a local or oauth2 account does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "password_reset",
+      "why": "A reset needs its code and passes the account two-factor",
+      "expect": "fires when a reset needs its code and passes the account two-factor does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_two_factor",
+      "why": "A two-factor step signs in only on a valid code",
+      "expect": "fires when a two-factor step signs in only on a valid code does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "oauth2_token",
+      "why": "A token is issued only to the client the grant was given to",
+      "expect": "fires when a token is issued only to the client the grant was given to does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "oauth2_authorize",
+      "why": "An app is approved only when the user trusted it, with PKCE",
+      "expect": "fires when an app is approved only when the user trusted it, with pkce does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "oauth2_grant",
+      "why": "Access is granted only on the user consent to this request",
+      "expect": "fires when access is granted only on the user consent to this request does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_oauth_sign_in",
+      "why": "An OAuth2 sign-in needs a clean provider answer",
+      "expect": "fires when an oauth2 sign-in needs a clean provider answer does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "auth_request",
+      "why": "A request is identified by exactly one named method",
+      "expect": "fires when a request is identified by exactly one named method does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_access",
+      "why": "A private repository is hidden unless the user may read it",
+      "expect": "fires when a private repository is hidden unless the user may read it does not hold"
+    },
+    {
+      "kind": "instrumentation",
+      "target": "web_server_error",
+      "why": "",
+      "expect": "the event shows with its outcome and errors"
+    },
+    {
+      "kind": "validate",
+      "target": "admin_user_edit",
+      "why": "An admin edit stores what was asked and keeps an admin",
+      "expect": "fires when an admin edit stores what was asked and keeps an admin does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "admin_user_delete",
+      "why": "A deleted user is gone, never the acting or last admin",
+      "expect": "fires when a deleted user is gone, never the acting or last admin does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "admin_auth_source_delete",
+      "why": "A deleted authentication source is gone",
+      "expect": "fires when a deleted authentication source is gone does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "explore_repos",
+      "why": "The explore list shows no hidden repository, all pages",
+      "expect": "fires when the explore list shows no hidden repository, all pages does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "explore_users",
+      "why": "The explore user list shows all its pages",
+      "expect": "fires when the explore user list shows all its pages does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_access_token_create",
+      "why": "A token never gets a broader scope than the one that made it",
+      "expect": "fires when a token never gets a broader scope than the one that made it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_access_token_delete",
+      "why": "A deleted access token is gone",
+      "expect": "fires when a deleted access token is gone does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_two_factor_enroll",
+      "why": "Two-factor is stored only after a valid code",
+      "expect": "fires when two-factor is stored only after a valid code does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_two_factor_disable",
+      "why": "Disabled two-factor is gone",
+      "expect": "fires when disabled two-factor is gone does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_member_action",
+      "why": "Only owners remove members or change another user visibility",
+      "expect": "fires when only owners remove members or change another user visibility does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_team_action",
+      "why": "Only owners change team membership, anyone may leave",
+      "expect": "fires when only owners change team membership, anyone may leave does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_size_recompute",
+      "why": "A repository size is never negative",
+      "expect": "fires when a repository size is never negative does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_status_change",
+      "why": "A batch status change covers every issue named",
+      "expect": "fires when a batch status change covers every issue named does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_delete",
+      "why": "Only repository admins delete issues, and all named ones go",
+      "expect": "fires when only repository admins delete issues, and all named ones go does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "branch_create",
+      "why": "A branch is created only by who may, and then exists",
+      "expect": "fires when a branch is created only by who may, and then exists does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_settings_change",
+      "why": "Risky repository changes need the right and the typed name",
+      "expect": "fires when risky repository changes need the right and the typed name does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "collaborator_save",
+      "why": "A collaborator is an active user with read, write or admin",
+      "expect": "fires when a collaborator is an active user with read, write or admin does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "attachment_serve",
+      "why": "Attachments reach only who may read what they belong to",
+      "expect": "fires when attachments reach only who may read what they belong to does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_http_access",
+      "why": "Git access follows who may read or push the repository",
+      "expect": "fires when git access follows who may read or push the repository does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "release_save",
+      "why": "A release has a title, an existing target and all its files",
+      "expect": "fires when a release has a title, an existing target and all its files does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_create",
+      "why": "A new issue keeps the labels, assignees and files asked for",
+      "expect": "fires when a new issue keeps the labels, assignees and files asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_comment_create",
+      "why": "A locked issue takes no comment, and a close request closes",
+      "expect": "fires when a locked issue takes no comment, and a close request closes does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_file_commit",
+      "why": "A web commit lands where the user may write",
+      "expect": "fires when a web commit lands where the user may write does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "protected_branch_rule_save",
+      "why": "A saved protection rule reads back as asked",
+      "expect": "fires when a saved protection rule reads back as asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_list_view",
+      "why": "An issue list shows as many as its counts say",
+      "expect": "fires when an issue list shows as many as its counts say does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_merge",
+      "why": "A pull request is merged once, by a writer",
+      "expect": "fires when a pull request is merged once, by a writer does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_protection_check",
+      "why": "A pull request merges only when its branch protections hold",
+      "expect": "fires when a pull request merges only when its branch protections hold does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_mergeable_check",
+      "why": "A mergeable pull request has no conflicted files",
+      "expect": "fires when a mergeable pull request has no conflicted files does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_update_head",
+      "why": "Only a pull request behind its base is updated",
+      "expect": "fires when only a pull request behind its base is updated does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_review_submit",
+      "why": "A review is stored once it is submitted",
+      "expect": "fires when a review is stored once it is submitted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_automerge",
+      "why": "Auto merge merges only the checked head commit",
+      "expect": "fires when auto merge merges only the checked head commit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_create",
+      "why": "A repository is created within its limit and initialised",
+      "expect": "fires when a repository is created within its limit and initialised does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_delete",
+      "why": "A deleted repository leaves no record behind",
+      "expect": "fires when a deleted repository leaves no record behind does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_fork",
+      "why": "A fork of a private repository stays private and is counted",
+      "expect": "fires when a fork of a private repository stays private and is counted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_transfer_start",
+      "why": "A repository changes owner only with the new owner consent",
+      "expect": "fires when a repository changes owner only with the new owner consent does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_transfer_accept",
+      "why": "An accepted transfer changes the repository owner",
+      "expect": "fires when an accepted transfer changes the repository owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_rename",
+      "why": "A renamed repository carries the requested name",
+      "expect": "fires when a renamed repository carries the requested name does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_update",
+      "why": "A private repository keeps no stars, watchers or forks",
+      "expect": "fires when a private repository keeps no stars, watchers or forks does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_collaborator_set",
+      "why": "A collaborator gets exactly the access mode asked for",
+      "expect": "fires when a collaborator gets exactly the access mode asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "branch_rename",
+      "why": "A renamed branch exists only under its new name",
+      "expect": "fires when a renamed branch exists only under its new name does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "branch_delete",
+      "why": "A deleted branch is gone and was never the default",
+      "expect": "fires when a deleted branch is gone and was never the default does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_push_process",
+      "why": "A push batch counts its ref updates consistently",
+      "expect": "fires when a push batch counts its ref updates consistently does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_team_add",
+      "why": "A team only gets repositories of its own organization",
+      "expect": "fires when a team only gets repositories of its own organization does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_files_change",
+      "why": "File changes commit to a live repository and name the commit",
+      "expect": "fires when file changes commit to a live repository and name the commit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "release_create",
+      "why": "A published release has its tag in git",
+      "expect": "fires when a published release has its tag in git does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "release_tag_create",
+      "why": "A created tag exists in git",
+      "expect": "fires when a created tag exists in git does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "release_delete",
+      "why": "A deleted release with its tag leaves neither behind",
+      "expect": "fires when a deleted release with its tag leaves neither behind does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "user_rename",
+      "why": "A renamed user carries the new name on every repository",
+      "expect": "fires when a renamed user carries the new name on every repository does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "user_delete",
+      "why": "A deleted user leaves no account or repository behind",
+      "expect": "fires when a deleted user leaves no account or repository behind does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "user_block",
+      "why": "A block is recorded and cuts the follows between the two",
+      "expect": "fires when a block is recorded and cuts the follows between the two does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_delete",
+      "why": "A deleted organization leaves nothing behind",
+      "expect": "fires when a deleted organization leaves nothing behind does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_visibility_change",
+      "why": "A private organization keeps no stars or watchers",
+      "expect": "fires when a private organization keeps no stars or watchers does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_team_member_add",
+      "why": "A team member is also a member of the organization",
+      "expect": "fires when a team member is also a member of the organization does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "org_member_remove",
+      "why": "A removed member is gone and the organization keeps an owner",
+      "expect": "fires when a removed member is gone and the organization keeps an owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "lfs_batch",
+      "why": "An LFS batch answers every object and respects its size cap",
+      "expect": "fires when an lfs batch answers every object and respects its size cap does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "lfs_upload",
+      "why": "An LFS upload is stored only when its size and oid are valid",
+      "expect": "fires when an lfs upload is stored only when its size and oid are valid does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "lfs_authenticate",
+      "why": "LFS access goes to those with access and none else",
+      "expect": "fires when lfs access goes to those with access and none else does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "lfs_lock_create",
+      "why": "A refused lock request answers as unauthorized",
+      "expect": "fires when a refused lock request answers as unauthorized does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "lfs_lock_delete",
+      "why": "A deleted lock names an existing lock",
+      "expect": "fires when a deleted lock names an existing lock does not hold"
+    },
+    {
+      "kind": "instrumentation",
+      "target": "mirror_pull_sync",
+      "why": "",
+      "expect": "the event shows with its outcome and errors"
+    },
+    {
+      "kind": "instrumentation",
+      "target": "mirror_push_sync",
+      "why": "",
+      "expect": "the event shows with its outcome and errors"
+    },
+    {
+      "kind": "validate",
+      "target": "user_key_delete",
+      "why": "Only a key owner or administrator deletes an SSH key",
+      "expect": "fires when only a key owner or administrator deletes an ssh key does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_deploy_key_delete",
+      "why": "A deleted deploy key is gone",
+      "expect": "fires when a deleted deploy key is gone does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "merge_sign_decide",
+      "why": "A merge is signed only with a configured key and its rules",
+      "expect": "fires when a merge is signed only with a configured key and its rules does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "secret_save",
+      "why": "A secret exists once, in one scope, within its size limits",
+      "expect": "fires when a secret exists once, in one scope, within its size limits does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "secret_delete",
+      "why": "A deleted secret is gone",
+      "expect": "fires when a deleted secret is gone does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "attachment_upload",
+      "why": "An attachment is stored only within its size limit",
+      "expect": "fires when an attachment is stored only within its size limit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "wiki_page_save",
+      "why": "An archived repository wiki is never written",
+      "expect": "fires when an archived repository wiki is never written does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "wiki_page_delete",
+      "why": "An archived repository wiki is never written",
+      "expect": "fires when an archived repository wiki is never written does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "agit_proc_receive",
+      "why": "Every pushed ref gets an answer",
+      "expect": "fires when every pushed ref gets an answer does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "external_account_link",
+      "why": "An external login links to the user who asked",
+      "expect": "fires when an external login links to the user who asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "commit_status_create",
+      "why": "A commit status has a known state and a context",
+      "expect": "fires when a commit status has a known state and a context does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "webhook_delivery",
+      "why": "A webhook is delivered only when active, and signed",
+      "expect": "fires when a webhook is delivered only when active, and signed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "webhook_prepare",
+      "why": "A webhook queues only events it subscribes to",
+      "expect": "fires when a webhook queues only events it subscribes to does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "webhook_dispatch",
+      "why": "One failing webhook never stops the others",
+      "expect": "fires when one failing webhook never stops the others does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "mail_send",
+      "why": "A mail is sent only with a sender and a recipient",
+      "expect": "fires when a mail is sent only with a sender and a recipient does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "mail_queue",
+      "why": "Every mail handed to the queue is accepted or failed",
+      "expect": "fires when every mail handed to the queue is accepted or failed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "incoming_mail",
+      "why": "A mail is handled only with a valid token",
+      "expect": "fires when a mail is handled only with a valid token does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "incoming_mail_reply",
+      "why": "A mail reply comments as its sender where allowed",
+      "expect": "fires when a mail reply comments as its sender where allowed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "migrate_repository",
+      "why": "A migration brings over every item it downloads",
+      "expect": "fires when a migration brings over every item it downloads does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "migrate_task_create",
+      "why": "A migration task never stores credentials in the clear",
+      "expect": "fires when a migration task never stores credentials in the clear does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "migrate_task",
+      "why": "A migration task ends finished or failed",
+      "expect": "fires when a migration task ends finished or failed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "cron_task",
+      "why": "A cron run names who started it, or none",
+      "expect": "fires when a cron run names who started it, or none does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "audit_record",
+      "why": "Every web and API action is audited with its actor",
+      "expect": "fires when every web and api action is audited with its actor does not hold"
+    },
+    {
+      "kind": "instrumentation",
+      "target": "audit_dropped",
+      "why": "",
+      "expect": "the event shows with its outcome and errors"
+    },
+    {
+      "kind": "validate",
+      "target": "mail_issue_recipients",
+      "why": "Issue mail goes to each chosen recipient, not the doer",
+      "expect": "fires when issue mail goes to each chosen recipient, not the doer does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "diff_render",
+      "why": "A rendered diff shows the counts git reports",
+      "expect": "fires when a rendered diff shows the counts git reports does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "doctor_consistency_check",
+      "why": "A doctor fix leaves nothing inconsistent",
+      "expect": "fires when a doctor fix leaves nothing inconsistent does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "branch_record_rename",
+      "why": "Renaming the default branch makes the new name the default",
+      "expect": "fires when renaming the default branch makes the new name the default does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_hook_proc_receive",
+      "why": "Every pushed AGit ref gets an answer from the server",
+      "expect": "fires when every pushed agit ref gets an answer from the server does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "internal_auth",
+      "why": "The internal API admits only the configured token",
+      "expect": "fires when the internal api admits only the configured token does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_serv_key",
+      "why": "A key of a disabled account is refused",
+      "expect": "fires when a key of a disabled account is refused does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_serv_command",
+      "why": "A git command gets only the access its key holds",
+      "expect": "fires when a git command gets only the access its key holds does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_push_ref_check",
+      "why": "A push passes only the checks the repository sets",
+      "expect": "fires when a push passes only the checks the repository sets does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_proc_receive",
+      "why": "Every pushed ref gets an answer",
+      "expect": "fires when every pushed ref gets an answer does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "git_post_receive",
+      "why": "Every pushed branch and tag is queued for processing",
+      "expect": "fires when every pushed branch and tag is queued for processing does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "internal_mail_send",
+      "why": "Every named recipient gets the mail",
+      "expect": "fires when every named recipient gets the mail does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_gate",
+      "why": "An API route admits only who holds the access it needs",
+      "expect": "fires when an api route admits only who holds the access it needs does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_assignment",
+      "why": "A repository is shown only to who may see it",
+      "expect": "fires when a repository is shown only to who may see it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_sudo",
+      "why": "Only an administrator may act as another user",
+      "expect": "fires when only an administrator may act as another user does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_auth",
+      "why": "A request signs in as the user its credentials name",
+      "expect": "fires when a request signs in as the user its credentials name does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_pull_merge",
+      "why": "A pull request is merged once, while open",
+      "expect": "fires when a pull request is merged once, while open does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_collaborator_add",
+      "why": "A collaborator gets the permission asked for",
+      "expect": "fires when a collaborator gets the permission asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_delete",
+      "why": "Only an admin of a repository deletes it",
+      "expect": "fires when only an admin of a repository deletes it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_branch_delete",
+      "why": "The default branch of a repository is never deleted",
+      "expect": "fires when the default branch of a repository is never deleted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_state_change",
+      "why": "An issue changes state only to the state asked for",
+      "expect": "fires when an issue changes state only to the state asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_admin_user_create",
+      "why": "A local account gets a password of the minimum length",
+      "expect": "fires when a local account gets a password of the minimum length does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_admin_user_delete",
+      "why": "An administrator deletes users, never themselves",
+      "expect": "fires when an administrator deletes users, never themselves does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_token_create",
+      "why": "A token never gets broader scope than its creator's",
+      "expect": "fires when a token never gets broader scope than its creator's does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_token_delete",
+      "why": "Only its owner or an administrator deletes a token",
+      "expect": "fires when only its owner or an administrator deletes a token does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_member_status_gate",
+      "why": "Only owners and the member change a member's status",
+      "expect": "fires when only owners and the member change a member's status does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_member_remove",
+      "why": "A removed member is no longer in the organization",
+      "expect": "fires when a removed member is no longer in the organization does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_team_member_add",
+      "why": "A member added to a team is in the team",
+      "expect": "fires when a member added to a team is in the team does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_team_member_remove",
+      "why": "A member removed from a team is no longer in it",
+      "expect": "fires when a member removed from a team is no longer in it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "web_request_refused",
+      "why": "A request is refused only for a reason the instance sets",
+      "expect": "fires when a request is refused only for a reason the instance sets does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "server_init_step",
+      "why": "Every start-up step succeeds",
+      "expect": "fires when every start-up step succeeds does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "two_factor_scratch_check",
+      "why": "A scratch token works only when one is set and given",
+      "expect": "fires when a scratch token works only when one is set and given does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "two_factor_disable",
+      "why": "Disabling two-factor leaves the user no second factor",
+      "expect": "fires when disabling two-factor leaves the user no second factor does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_status_set",
+      "why": "A closed issue was open, unblocked, and the counts agree",
+      "expect": "fires when a closed issue was open, unblocked, and the counts agree does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_content_change",
+      "why": "An edited issue text keeps its first version in the history",
+      "expect": "fires when an edited issue text keeps its first version in the history does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_insert",
+      "why": "A new issue keeps its milestone, labels and files",
+      "expect": "fires when a new issue keeps its milestone, labels and files does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "comment_insert",
+      "why": "An issue's comment counter is never below its comments",
+      "expect": "fires when an issue's comment counter is never below its comments does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "comment_remove",
+      "why": "A deleted comment leaves nothing behind",
+      "expect": "fires when a deleted comment leaves nothing behind does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_assignee_toggle",
+      "why": "Assigning adds a person once and unassigning takes them off",
+      "expect": "fires when assigning adds a person once and unassigning takes them off does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_labels_replace",
+      "why": "An issue carries only its own labels, one per scope",
+      "expect": "fires when an issue carries only its own labels, one per scope does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "label_counters_update",
+      "why": "A label's issue counts match the issues it is on",
+      "expect": "fires when a label's issue counts match the issues it is on does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "milestone_counters_update",
+      "why": "A milestone's counts and percentage match its issues",
+      "expect": "fires when a milestone's counts and percentage match its issues does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_dependency_change",
+      "why": "An issue never depends on itself or twice on one issue",
+      "expect": "fires when an issue never depends on itself or twice on one issue does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_stats",
+      "why": "A repository's open and closed totals match its issues",
+      "expect": "fires when a repository's open and closed totals match its issues does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_projects_set",
+      "why": "An issue joins only projects of its repository or its owner",
+      "expect": "fires when an issue joins only projects of its repository or its owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_pin",
+      "why": "A repository pins no more than its limit",
+      "expect": "fires when a repository pins no more than its limit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_notify",
+      "why": "Nobody who muted a repository or the author is notified",
+      "expect": "fires when nobody who muted a repository or the author is notified does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "notification_issue_read",
+      "why": "A read issue has no unread notification left",
+      "expect": "fires when a read issue has no unread notification left does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "notification_status_change",
+      "why": "Only a notification's owner changes its status",
+      "expect": "fires when only a notification's owner changes its status does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "notification_status_bulk",
+      "why": "Marking everything read leaves nothing unread",
+      "expect": "fires when marking everything read leaves nothing unread does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "feed_notify",
+      "why": "Activity reaches only users who can read the repository",
+      "expect": "fires when activity reaches only users who can read the repository does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "activity_feed_read",
+      "why": "A feed shows no activity its viewer may not see",
+      "expect": "fires when a feed shows no activity its viewer may not see does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "user_heatmap_read",
+      "why": "Private activity shows only to its owner and administrators",
+      "expect": "fires when private activity shows only to its owner and administrators does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "project_column_move",
+      "why": "Every issue named lands in the column asked for",
+      "expect": "fires when every issue named lands in the column asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "project_column_delete",
+      "why": "A deleted column hands its issues to the default column",
+      "expect": "fires when a deleted column hands its issues to the default column does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "project_delete",
+      "why": "A deleted project leaves no issues or columns behind",
+      "expect": "fires when a deleted project leaves no issues or columns behind does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_open",
+      "why": "A blocked user opens no issue; a new one keeps its assignees",
+      "expect": "fires when a blocked user opens no issue; a new one keeps its assignees does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_remove",
+      "why": "A deleted issue leaves nothing behind and every count agrees",
+      "expect": "fires when a deleted issue leaves nothing behind and every count agrees does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "commit_issue_reference",
+      "why": "A commit closes only what its author may, on its branch",
+      "expect": "fires when a commit closes only what its author may, on its branch does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_comment_post",
+      "why": "A blocked user posts no comment; a posted one keeps files",
+      "expect": "fires when a blocked user posts no comment; a posted one keeps files does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_comment_edit",
+      "why": "A blocked user edits no comment; an edit keeps the old text",
+      "expect": "fires when a blocked user edits no comment; an edit keeps the old text does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "comment_visibility_filter",
+      "why": "A timeline links no repository its reader cannot see",
+      "expect": "fires when a timeline links no repository its reader cannot see does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_assignee_validate",
+      "why": "Only people with access to the repository are assigned",
+      "expect": "fires when only people with access to the repository are assigned does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "review_request_validate",
+      "why": "Only readers of a repository are asked to review it",
+      "expect": "fires when only readers of a repository are asked to review it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_milestone_change",
+      "why": "An issue lands in the milestone asked for, in its repository",
+      "expect": "fires when an issue lands in the milestone asked for, in its repository does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_label_remove",
+      "why": "Only people who can write issues take labels off",
+      "expect": "fires when only people who can write issues take labels off does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_review_state_update",
+      "why": "Viewed-file marks are saved and handed back",
+      "expect": "fires when viewed-file marks are saved and handed back does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_automerge_schedule",
+      "why": "A pull request has one auto merge scheduled",
+      "expect": "fires when a pull request has one auto merge scheduled does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "codeowner_review_gate",
+      "why": "A pull request passes only with every code owner approving",
+      "expect": "fires when a pull request passes only with every code owner approving does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "time_limit_code_verify",
+      "why": "An emailed code works only within its lifetime",
+      "expect": "fires when an emailed code works only within its lifetime does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "ldap_sync",
+      "why": "A sync deactivates only users absent from LDAP",
+      "expect": "fires when a sync deactivates only users absent from ldap does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "oauth2_user_refresh",
+      "why": "A refreshed token never disables its user",
+      "expect": "fires when a refreshed token never disables its user does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "branch_delete_web",
+      "why": "The default and protected branches are never deleted",
+      "expect": "fires when the default and protected branches are never deleted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "release_delete_web",
+      "why": "A deleted release is gone, and a release is not deleted as a tag",
+      "expect": "fires when a deleted release is gone, and a release is not deleted as a tag does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "repo_fork_web",
+      "why": "A fork is owned by the asked owner and points at its parent",
+      "expect": "fires when a fork is owned by the asked owner and points at its parent does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "pull_approvals_check",
+      "why": "Each reviewer's approval counts once toward the quota",
+      "expect": "fires when each reviewer's approval counts once toward the quota does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "reaction_create",
+      "why": "A person reacts once with each allowed reaction",
+      "expect": "fires when a person reacts once with each allowed reaction does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "label_delete",
+      "why": "A deleted label leaves no issue carrying it",
+      "expect": "fires when a deleted label leaves no issue carrying it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "milestone_status_change",
+      "why": "A milestone ends in the status asked for, counts agreeing",
+      "expect": "fires when a milestone ends in the status asked for, counts agreeing does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "milestone_delete",
+      "why": "A deleted milestone leaves no issue in it",
+      "expect": "fires when a deleted milestone leaves no issue in it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "issue_reference_verify",
+      "why": "A reference reaches only issues its author may read",
+      "expect": "fires when a reference reaches only issues its author may read does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "tracked_time_add",
+      "why": "Tracked time is stored as given and counted in the total",
+      "expect": "fires when tracked time is stored as given and counted in the total does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_runner_auth",
+      "why": "A runner call is accepted only with a registered token",
+      "expect": "fires when a runner call is accepted only with a registered token does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_runner_register",
+      "why": "A runner registers only with an active token",
+      "expect": "fires when a runner registers only with an active token does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_runner_declare",
+      "why": "A runner's declared labels are the ones stored",
+      "expect": "fires when a runner's declared labels are the ones stored does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_task_fetch",
+      "why": "A polling runner is told the latest tasks version",
+      "expect": "fires when a polling runner is told the latest tasks version does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_task_pick",
+      "why": "A runner gets only jobs of its own scope",
+      "expect": "fires when a runner gets only jobs of its own scope does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_task_update",
+      "why": "A runner updates only its own tasks and keeps their outputs",
+      "expect": "fires when a runner updates only its own tasks and keeps their outputs does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_log_append",
+      "why": "A task's log grows by exactly the rows appended",
+      "expect": "fires when a task's log grows by exactly the rows appended does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_insert",
+      "why": "A stored run has its jobs and the approval it needs",
+      "expect": "fires when a stored run has its jobs and the approval it needs does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_workflows_handle",
+      "why": "Every workflow an event matches gets a run or fails loudly",
+      "expect": "fires when every workflow an event matches gets a run or fails loudly does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_approval_decision",
+      "why": "Untrusted fork pull requests wait for approval",
+      "expect": "fires when untrusted fork pull requests wait for approval does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_approve",
+      "why": "An approved run no longer awaits approval",
+      "expect": "fires when an approved run no longer awaits approval does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_cancel",
+      "why": "A forced cancel leaves no job running",
+      "expect": "fires when a forced cancel leaves no job running does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_rerun",
+      "why": "A run is rerun only when finished and within its cap",
+      "expect": "fires when a run is rerun only when finished and within its cap does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_delete",
+      "why": "A deleted run leaves no run, job or artifact rows behind",
+      "expect": "fires when a deleted run leaves no run, job or artifact rows behind does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_cleanup",
+      "why": "Every item a cleanup finds is cleaned or counted failed",
+      "expect": "fires when every item a cleanup finds is cleaned or counted failed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_job_resolve",
+      "why": "A job starts only after its needs succeed",
+      "expect": "fires when a job starts only after its needs succeed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_emit",
+      "why": "A run that is gone is not checked",
+      "expect": "fires when a run that is gone is not checked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_status_refresh",
+      "why": "A run is finished only when all its jobs are",
+      "expect": "fires when a run is finished only when all its jobs are does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_task_token_verify",
+      "why": "A valid task token names a task",
+      "expect": "fires when a valid task token names a task does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_token_permissions",
+      "why": "A fork or cross-repository task token is read-only",
+      "expect": "fires when a fork or cross-repository task token is read-only does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_workflow_dispatch",
+      "why": "A disabled workflow cannot be dispatched",
+      "expect": "fires when a disabled workflow cannot be dispatched does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_artifact_request",
+      "why": "Artifact calls are served only to a running task",
+      "expect": "fires when artifact calls are served only to a running task does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_artifact_run_check",
+      "why": "A task's artifact calls reach only its own run",
+      "expect": "fires when a task's artifact calls reach only its own run does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_artifact_finalize",
+      "why": "A finalized artifact has the size the runner announced",
+      "expect": "fires when a finalized artifact has the size the runner announced does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_view",
+      "why": "A run page offers actions only to writers, and shows the run's real status",
+      "expect": "fires when a run page offers actions only to writers, and shows the run's real status does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_run_lookup",
+      "why": "A run page shows only runs of the repository it is opened in",
+      "expect": "fires when a run page shows only runs of the repository it is opened in does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_artifact_download",
+      "why": "Only confirmed artifacts of this repository download",
+      "expect": "fires when only confirmed artifacts of this repository download does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_schedule_pass",
+      "why": "Every due schedule is started, skipped or failed",
+      "expect": "fires when every due schedule is started, skipped or failed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_schedule_start",
+      "why": "A schedule runs once per occurrence, never when disabled",
+      "expect": "fires when a schedule runs once per occurrence, never when disabled does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_concurrency_gate",
+      "why": "A concurrency group runs one run at a time",
+      "expect": "fires when a concurrency group runs one run at a time does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "actions_variables_resolve",
+      "why": "A repository variable beats the owner's and global ones",
+      "expect": "fires when a repository variable beats the owner's and global ones does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_list",
+      "why": "A list carries the rows its total and page call for",
+      "expect": "fires when a list carries the rows its total and page call for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_by_id",
+      "why": "A repository is shown only to who may see it",
+      "expect": "fires when a repository is shown only to who may see it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_create",
+      "why": "A new repository is stored as asked, private when required",
+      "expect": "fires when a new repository is stored as asked, private when required does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_edit",
+      "why": "An edit changes what was asked and nothing else",
+      "expect": "fires when an edit changes what was asked and nothing else does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_branch_change",
+      "why": "A branch is changed by who may write, as asked",
+      "expect": "fires when a branch is changed by who may write, as asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_branch_protection_change",
+      "why": "A protection rule is stored as asked and gone once deleted",
+      "expect": "fires when a protection rule is stored as asked and gone once deleted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_tag_change",
+      "why": "A tag is made at its target and gone once deleted",
+      "expect": "fires when a tag is made at its target and gone once deleted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_tag_protection_change",
+      "why": "A tag protection is stored as asked and gone once deleted",
+      "expect": "fires when a tag protection is stored as asked and gone once deleted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_file_branch_gate",
+      "why": "Files are committed only where the user may write",
+      "expect": "fires when files are committed only where the user may write does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_file_change",
+      "why": "A committed change answers with its files and commit",
+      "expect": "fires when a committed change answers with its files and commit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_pull_create",
+      "why": "A pull request is opened as asked, by who asked",
+      "expect": "fires when a pull request is opened as asked, by who asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_pull_edit",
+      "why": "A pull request edit changes what was asked and nothing else",
+      "expect": "fires when a pull request edit changes what was asked and nothing else does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_pull_update",
+      "why": "A pull request branch is updated only while open and allowed",
+      "expect": "fires when a pull request branch is updated only while open and allowed does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_pull_automerge_cancel",
+      "why": "A scheduled merge is cancelled only by who may",
+      "expect": "fires when a scheduled merge is cancelled only by who may does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_pull_review_change",
+      "why": "Reviews are written, submitted and dismissed by who may",
+      "expect": "fires when reviews are written, submitted and dismissed by who may does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_pull_review_request",
+      "why": "Every reviewer asked for is asked",
+      "expect": "fires when every reviewer asked for is asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_token_list",
+      "why": "A token list shows only its user's tokens",
+      "expect": "fires when a token list shows only its user's tokens does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_oauth2_app",
+      "why": "An OAuth2 application is managed only by its owner",
+      "expect": "fires when an oauth2 application is managed only by its owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_key_change",
+      "why": "A key is added for who asked and deleted only by its owner",
+      "expect": "fires when a key is added for who asked and deleted only by its owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_key_read",
+      "why": "A key list shows its user's keys, owners hidden from others",
+      "expect": "fires when a key list shows its user's keys, owners hidden from others does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_email_change",
+      "why": "Added emails are on the account and deleted ones are gone",
+      "expect": "fires when added emails are on the account and deleted ones are gone does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_actions_item_change",
+      "why": "A secret or variable change adds, keeps or removes one",
+      "expect": "fires when a secret or variable change adds, keeps or removes one does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_user_profile_read",
+      "why": "A profile is shown to who its visibility allows",
+      "expect": "fires when a profile is shown to who its visibility allows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_list_of_owner",
+      "why": "A repository list shows what its viewer may see of an owner",
+      "expect": "fires when a repository list shows what its viewer may see of an owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_member_list",
+      "why": "Outsiders see only members who made themselves public",
+      "expect": "fires when outsiders see only members who made themselves public does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_membership_check",
+      "why": "Only members and administrators learn who is a member",
+      "expect": "fires when only members and administrators learn who is a member does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_member_visibility_change",
+      "why": "A member's membership is made public or private as asked",
+      "expect": "fires when a member's membership is made public or private as asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_list",
+      "why": "An organization list shows only what the viewer may see",
+      "expect": "fires when an organization list shows only what the viewer may see does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_create",
+      "why": "An organization gets the visibility asked for or is refused",
+      "expect": "fires when an organization gets the visibility asked for or is refused does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_read",
+      "why": "An organization is shown to who its visibility allows",
+      "expect": "fires when an organization is shown to who its visibility allows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_rename",
+      "why": "A renamed organization carries the name asked for",
+      "expect": "fires when a renamed organization carries the name asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_edit",
+      "why": "An organization edit changes what was asked and nothing else",
+      "expect": "fires when an organization edit changes what was asked and nothing else does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_feed_list",
+      "why": "Private activity is shown only to members and administrators",
+      "expect": "fires when private activity is shown only to members and administrators does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_permissions_read",
+      "why": "Permissions go to members and owners are reported as owners",
+      "expect": "fires when permissions go to members and owners are reported as owners does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_org_label_change",
+      "why": "A label stays in its organization; an edit changes only asks",
+      "expect": "fires when a label stays in its organization; an edit changes only asks does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_team_change",
+      "why": "A team gets the permission asked; the owner team stays whole",
+      "expect": "fires when a team gets the permission asked; the owner team stays whole does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_team_repo_read",
+      "why": "A team repository is shown to who may see it",
+      "expect": "fires when a team repository is shown to who may see it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_team_repo_change",
+      "why": "A team repository change is made by who may and takes effect",
+      "expect": "fires when a team repository change is made by who may and takes effect does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_admin_user_edit",
+      "why": "An admin edit stores what was asked and locks out no admin",
+      "expect": "fires when an admin edit stores what was asked and locks out no admin does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_admin_user_search",
+      "why": "A user search shows only users matching its filters",
+      "expect": "fires when a user search shows only users matching its filters does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_notification_list",
+      "why": "A notification list shows the doer's own under its filter",
+      "expect": "fires when a notification list shows the doer's own under its filter does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_notification_read",
+      "why": "Notifications are marked under the filter and status asked",
+      "expect": "fires when notifications are marked under the filter and status asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_notification_thread_access",
+      "why": "A notification is read only by its owner or an administrator",
+      "expect": "fires when a notification is read only by its owner or an administrator does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_runner_token",
+      "why": "A registration token is active and belongs to its scope",
+      "expect": "fires when a registration token is active and belongs to its scope does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_runner_list",
+      "why": "A runner list shows its scope's runners under its filter",
+      "expect": "fires when a runner list shows its scope's runners under its filter does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_runner_change",
+      "why": "A runner is managed only within its own scope",
+      "expect": "fires when a runner is managed only within its own scope does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_actions_list",
+      "why": "A run or job list shows only what its scope and viewer allow",
+      "expect": "fires when a run or job list shows only what its scope and viewer allow does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_project_list",
+      "why": "A project list shows its scope's projects in the state asked",
+      "expect": "fires when a project list shows its scope's projects in the state asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_project_change",
+      "why": "A project change stores what was asked; a delete leaves none",
+      "expect": "fires when a project change stores what was asked; a delete leaves none does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_project_issue_change",
+      "why": "A project holds only its owner's issues and a move lands",
+      "expect": "fires when a project holds only its owner's issues and a move lands does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_project_column_issue_list",
+      "why": "A column list shows only its issues the viewer may see",
+      "expect": "fires when a column list shows only its issues the viewer may see does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_token_current_delete",
+      "why": "A deleted token is gone",
+      "expect": "fires when a deleted token is gone does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_webhook_change",
+      "why": "A webhook edit changes only what was asked and still fires",
+      "expect": "fires when a webhook edit changes only what was asked and still fires does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_ref_resolve",
+      "why": "A reference resolves to the branch, tag or commit it names",
+      "expect": "fires when a reference resolves to the branch, tag or commit it names does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_release_read",
+      "why": "Draft releases are shown only to who may write releases",
+      "expect": "fires when draft releases are shown only to who may write releases does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_release_change",
+      "why": "A release is saved as asked, by who may write releases",
+      "expect": "fires when a release is saved as asked, by who may write releases does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_release_attachment_change",
+      "why": "An attachment belongs to the release it was added to",
+      "expect": "fires when an attachment belongs to the release it was added to does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_lookup",
+      "why": "An issue is shown only to who can read its unit",
+      "expect": "fires when an issue is shown only to who can read its unit does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_list",
+      "why": "An issue list shows every issue the filters leave",
+      "expect": "fires when an issue list shows every issue the filters leave does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_list",
+      "why": "A list shows the rows its caller may see",
+      "expect": "fires when a list shows the rows its caller may see does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_object_read",
+      "why": "A record is shown only inside its own repository",
+      "expect": "fires when a record is shown only inside its own repository does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_create",
+      "why": "A new issue holds what its author may set",
+      "expect": "fires when a new issue holds what its author may set does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_edit",
+      "why": "An issue edit changes only what it names",
+      "expect": "fires when an issue edit changes only what it names does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_delete",
+      "why": "A deleted issue is gone and only an admin deletes it",
+      "expect": "fires when a deleted issue is gone and only an admin deletes it does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_deadline_set",
+      "why": "An issue's due date is what its writer asked for",
+      "expect": "fires when an issue's due date is what its writer asked for does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_comment_change",
+      "why": "A comment is changed only by who may, in its own repository",
+      "expect": "fires when a comment is changed only by who may, in its own repository does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_label_change",
+      "why": "An issue's labels are the ones its writer set",
+      "expect": "fires when an issue's labels are the ones its writer set does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_assignee_change",
+      "why": "An issue's assignees are the ones its writer set",
+      "expect": "fires when an issue's assignees are the ones its writer set does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_lock_change",
+      "why": "A lock is recorded as the doing of who locked",
+      "expect": "fires when a lock is recorded as the doing of who locked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_pin_change",
+      "why": "A full pin list refuses the caller and does not fail",
+      "expect": "fires when a full pin list refuses the caller and does not fail does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_reaction_change",
+      "why": "A reaction is set only by who can see the issue",
+      "expect": "fires when a reaction is set only by who can see the issue does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_stopwatch_change",
+      "why": "A stopwatch starts once and stops once",
+      "expect": "fires when a stopwatch starts once and stops once does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_subscription_change",
+      "why": "A subscription changes only for its own user or an admin",
+      "expect": "fires when a subscription changes only for its own user or an admin does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_tracked_time_change",
+      "why": "Tracked time is added and removed by who may, as asked",
+      "expect": "fires when tracked time is added and removed by who may, as asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_attachment_access",
+      "why": "An attachment is changed only by who may, in its own place",
+      "expect": "fires when an attachment is changed only by who may, in its own place does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_label_change",
+      "why": "A label edit changes only what it names",
+      "expect": "fires when a label edit changes only what it names does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_milestone_change",
+      "why": "A milestone edit changes only what it names",
+      "expect": "fires when a milestone edit changes only what it names does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_dependency_change",
+      "why": "A dependency is judged by the doer's access to both issues",
+      "expect": "fires when a dependency is judged by the doer's access to both issues does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_collaborator_remove",
+      "why": "A removed collaborator no longer has access",
+      "expect": "fires when a removed collaborator no longer has access does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_permission_read",
+      "why": "Permissions are told to admins and to the user asked about",
+      "expect": "fires when permissions are told to admins and to the user asked about does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_team_change",
+      "why": "A team is added to a repository of its own organization",
+      "expect": "fires when a team is added to a repository of its own organization does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_assignee_check",
+      "why": "Only users who can work on a repository are assignable",
+      "expect": "fires when only users who can work on a repository are assignable does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_dependency_lookup",
+      "why": "A dependency crosses repositories only where the site allows",
+      "expect": "fires when a dependency crosses repositories only where the site allows does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_issue_pin_allowance",
+      "why": "A pin is offered only while the repository has room",
+      "expect": "fires when a pin is offered only while the repository has room does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_fork_create",
+      "why": "A fork of a private repository is private",
+      "expect": "fires when a fork of a private repository is private does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_transfer",
+      "why": "A repository goes to its new owner, or waits for them",
+      "expect": "fires when a repository goes to its new owner, or waits for them does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_transfer_answer",
+      "why": "Only an accepted transfer changes the owner",
+      "expect": "fires when only an accepted transfer changes the owner does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_commit_status_create",
+      "why": "A commit status is saved as sent, by who may write",
+      "expect": "fires when a commit status is saved as sent, by who may write does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_hook_change",
+      "why": "A webhook is added, changed or removed as asked",
+      "expect": "fires when a webhook is added, changed or removed as asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_hook_test",
+      "why": "A webhook test sends a test payload",
+      "expect": "fires when a webhook test sends a test payload does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_deploy_key_change",
+      "why": "A deploy key is stored as asked and gone once deleted",
+      "expect": "fires when a deploy key is stored as asked and gone once deleted does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_topic_change",
+      "why": "A repository keeps at most 25 valid topics",
+      "expect": "fires when a repository keeps at most 25 valid topics does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_mirror_sync",
+      "why": "A mirror sync is queued only for who may write",
+      "expect": "fires when a mirror sync is queued only for who may write does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_push_mirror_change",
+      "why": "Push mirrors are added, synced and removed as asked",
+      "expect": "fires when push mirrors are added, synced and removed as asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_repo_migrate",
+      "why": "A migrated repository goes to who may own it, as asked",
+      "expect": "fires when a migrated repository goes to who may own it, as asked does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_project_column_change",
+      "why": "A column change stores as asked; a project has one default",
+      "expect": "fires when a column change stores as asked; a project has one default does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_wiki_change",
+      "why": "A wiki page is saved as written, by who may write",
+      "expect": "fires when a wiki page is saved as written, by who may write does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_actions_config_change",
+      "why": "Secrets and variables change as asked, by a repository admin",
+      "expect": "fires when secrets and variables change as asked, by a repository admin does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_workflow_dispatch",
+      "why": "A dispatched workflow starts a run",
+      "expect": "fires when a dispatched workflow starts a run does not hold"
+    },
+    {
+      "kind": "validate",
+      "target": "api_workflow_run_change",
+      "why": "A run is deleted only when done, cancelled only when not",
+      "expect": "fires when a run is deleted only when done, cancelled only when not does not hold"
+    },
+    {
+      "kind": "invariant",
+      "target": "package_quota_refusal_matches_check",
+      "why": "A quota refusal follows an exceeded quota check",
+      "expect": "rows breaking: A quota refusal follows an exceeded quota check"
+    },
+    {
+      "kind": "invariant",
+      "target": "oauth2_code_used_once",
+      "why": "An authorization code is used once",
+      "expect": "rows breaking: An authorization code is used once"
+    },
+    {
+      "kind": "invariant",
+      "target": "oauth2_code_single_use",
+      "why": "An authorization code is exchanged for a token once",
+      "expect": "rows breaking: An authorization code is exchanged for a token once"
+    },
+    {
+      "kind": "invariant",
+      "target": "pull_request_merged_once",
+      "why": "A pull request is merged once",
+      "expect": "rows breaking: A pull request is merged once"
+    },
+    {
+      "kind": "invariant",
+      "target": "webhook_task_delivered_once",
+      "why": "A webhook task is sent to its receiver once",
+      "expect": "rows breaking: A webhook task is sent to its receiver once"
+    },
+    {
+      "kind": "invariant",
+      "target": "commit_reference_applies",
+      "why": "A commit that closes or reopens an issue does so",
+      "expect": "rows breaking: A commit that closes or reopens an issue does so"
+    },
+    {
+      "kind": "invariant",
+      "target": "issue_status_alternates",
+      "why": "An issue is closed and reopened in turn",
+      "expect": "rows breaking: An issue is closed and reopened in turn"
+    },
+    {
+      "kind": "invariant",
+      "target": "actions_log_ack_continuity",
+      "why": "A task's log resumes where the last append ended",
+      "expect": "rows breaking: A task's log resumes where the last append ended"
+    },
+    {
+      "kind": "rule",
+      "target": "signup_activation_mail",
+      "why": "A new account that needs activation gets its mail",
+      "expect": "fires when the follow-up does not come within 5m"
+    },
+    {
+      "kind": "rule",
+      "target": "webhook_tasks_delivered",
+      "why": "A queued webhook task is delivered",
+      "expect": "fires when the follow-up does not come within 6h"
+    },
+    {
+      "kind": "rule",
+      "target": "migration_tasks_run",
+      "why": "A queued migration task runs within a day",
+      "expect": "fires when the follow-up does not come within 1d"
+    },
+    {
+      "kind": "rule",
+      "target": "actions_picked_task_reports",
+      "why": "A runner that picks a task reports on it within an hour",
+      "expect": "fires when the follow-up does not come within 1h"
+    }
+  ],
+  "run": "2026-12-13",
+  "since": null,
+  "started": "2026-12-13T17:51:23Z",
+  "commit": "c7e27cee847c4d850a6950643f47aeca6ed74634",
+  "finished": "2026-12-13T19:28:20Z",
+  "ledger_before": {
+    "params": 0,
+    "events": 0,
+    "spans": 0,
+    "validated": 0,
+    "with_paths": 0,
+    "with_timeout": 0,
+    "rules": 0,
+    "invariants": 0,
+    "identities": 0,
+    "dimensions": 0,
+    "funnels": 0,
+    "milestones": 0,
+    "views": 0,
+    "components": 0,
+    "instrumented": 0
+  },
+  "ledger": {
+    "params": 1880,
+    "events": 365,
+    "spans": 325,
+    "validated": 360,
+    "with_paths": 0,
+    "with_timeout": 115,
+    "rules": 4,
+    "invariants": 8,
+    "identities": 0,
+    "dimensions": 0,
+    "funnels": 0,
+    "milestones": 0,
+    "views": 0,
+    "components": 0,
+    "instrumented": 0
+  },
+  "open_before": {
+    "silent": 5174,
+    "verdicts": 0,
+    "unread": 0
+  },
+  "open": null
+}
