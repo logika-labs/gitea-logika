@@ -17,6 +17,7 @@ import (
 	"gitea.dev/models/system"
 	"gitea.dev/modules/cache"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/setting/config"
 	"gitea.dev/modules/storage"
@@ -55,6 +56,10 @@ func mainTest(m *testing.M, testOptsArg ...*TestOptions) int {
 	setting.SetupGiteaTestEnv()
 
 	giteaRoot := setting.GetGiteaTestSourceRoot()
+	if os.Getenv("LOGIKA_LEDGER") == "" {
+		_ = os.Setenv("LOGIKA_LEDGER", filepath.Join(giteaRoot, "logika.json"))
+	}
+	defer logika.Start(context.Background(), "test")()
 	fixturesOpts := FixturesOptions{Dir: filepath.Join(giteaRoot, "models", "fixtures"), Files: testOpts.FixtureFiles}
 	if err := CreateTestEngine(filepath.Join(tempWorkPath, "sqlite-test.db"), fixturesOpts); err != nil {
 		return testlogger.MainErrorf("Error creating test database engine: %v", err)
