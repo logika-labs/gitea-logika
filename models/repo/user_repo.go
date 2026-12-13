@@ -13,7 +13,6 @@ import (
 	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
-	"gitea.dev/modules/logika"
 
 	"xorm.io/builder"
 )
@@ -49,9 +48,7 @@ func (opts *StarredReposOptions) ToConds() builder.Cond {
 	}
 	if opts.IncludePrivate {
 		// only include private repos the actor can still access, so metadata does not leak after access revocation
-		if !logika.Planted("starred_after_revoke") {
-			cond = cond.And(AccessibleRepositoryCondition(opts.Actor, unit.TypeInvalid))
-		}
+		cond = cond.And(AccessibleRepositoryCondition(opts.Actor, unit.TypeInvalid))
 	} else {
 		// a public repo under a limited/private owner is not publicly reachable, so exclude it too
 		cond = cond.And(PublicRepoUnderPublicOwnerCond())
@@ -104,9 +101,7 @@ func (opts *WatchedReposOptions) ToConds() builder.Cond {
 	}
 	if opts.IncludePrivate {
 		// only include private repos the actor can still access, so metadata does not leak after access revocation
-		if !logika.Planted("starred_after_revoke") {
-			cond = cond.And(AccessibleRepositoryCondition(opts.Actor, unit.TypeInvalid))
-		}
+		cond = cond.And(AccessibleRepositoryCondition(opts.Actor, unit.TypeInvalid))
 	} else {
 		// a public repo under a limited/private owner is not publicly reachable, so exclude it too
 		cond = cond.And(PublicRepoUnderPublicOwnerCond())

@@ -11,6 +11,7 @@ import (
 
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/modules/container"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -384,8 +385,10 @@ func prepareForReplaceOrAdd(ctx *context.APIContext, form api.IssueLabelsOption)
 				return nil, nil, err
 			}
 			orgLabelNames := container.SetOf(labelNames...)
-			for _, label := range repoLabels {
-				orgLabelNames.Remove(label.Name)
+			if !logika.Planted("label_twice") {
+				for _, label := range repoLabels {
+					orgLabelNames.Remove(label.Name)
+				}
 			}
 			if len(orgLabelNames) > 0 {
 				orgLabelIDs, err := issues_model.GetLabelIDsInOrgByNames(ctx, ctx.Repo.Owner.ID, orgLabelNames.Values())

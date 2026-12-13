@@ -13,7 +13,6 @@ import (
 	issue_indexer "gitea.dev/modules/indexer/issues"
 	stats_indexer "gitea.dev/modules/indexer/stats"
 	"gitea.dev/modules/log"
-	"gitea.dev/modules/logika"
 	"gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
 	notify_service "gitea.dev/services/notify"
@@ -133,9 +132,6 @@ func (r *indexerNotifier) IssueChangeRef(ctx context.Context, doer *user_model.U
 }
 
 func (r *indexerNotifier) IssueChangeStatus(ctx context.Context, doer *user_model.User, commitID string, issue *issues_model.Issue, actionComment *issues_model.Comment, closeOrReopen bool) {
-	if logika.Planted("closed_still_open") {
-		return
-	}
 	issue_indexer.UpdateIssueIndexer(ctx, issue.ID)
 }
 

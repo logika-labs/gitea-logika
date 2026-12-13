@@ -17,12 +17,13 @@ SCENARIOS = {
     "normal": "",
     "org_label_filter": "",
     "org_repo_count": "",
-    "starred_after_revoke": "starred_after_revoke",
+    "label_unarchived": "",
+    "webhook_auth_dropped": "",
     "milestone_due_wiped": "milestone_due_wiped",
     "lock_by_org": "lock_by_org",
     "commits_count_since": "commits_count_since",
-    "closed_still_open": "closed_still_open",
     "dependency_other_repo": "dependency_other_repo",
+    "label_twice": "label_twice",
 }
 
 
@@ -92,7 +93,6 @@ def browse(api: Api) -> None:
     api.call("bob", "GET", "/repos/acme/api/issues?state=open&type=issues")
     api.call("bob", "GET", "/repos/acme/api/issues?labels=bug&type=issues")
     api.call("alice", "GET", "/orgs/acme/repos")
-    api.call("carol", "GET", "/orgs/acme/repos")
     api.call("bob", "GET", "/repos/acme/api/commits?limit=10")
     api.call("bob", "GET", "/user/starred")
     api.call("bob", "GET", "/repos/search?q=api")
@@ -103,21 +103,30 @@ def scenario(api: Api, name: str) -> None:
     if name == "org_label_filter":
         # live: an org label named in ?labels= is not one of the repo's labels, so no filter applies
         api.call("bob", "GET", "/repos/acme/api/issues?labels=urgent&type=issues")
+    elif name == "label_unarchived":
+        # live: an edit that leaves is_archived out unarchives the label
+        _, label, _ = api.call("alice", "POST", "/repos/acme/api/labels", {"name": "wontfix", "color": "#ffffff"})
+        api.call("alice", "PATCH", f"/repos/acme/api/labels/{label['id']}", {"is_archived": True})
+        api.call("alice", "PATCH", f"/repos/acme/api/labels/{label['id']}", {"color": "#cccccc"})
+        api.call("alice", "GET", f"/repos/acme/api/labels/{label['id']}")
+    elif name == "webhook_auth_dropped":
+        # live: an edit that leaves authorization_header out removes the one the hook sends
+        _, hook, _ = api.call("alice", "POST", "/repos/acme/api/hooks", {
+            "type": "gitea", "active": True, "events": ["push"], "authorization_header": "Bearer ci-deploy-token",
+            "config": {"url": "http://127.0.0.1:9/deploy", "content_type": "json"}})
+        api.call("alice", "PATCH", f"/repos/acme/api/hooks/{hook['id']}", {"active": False})
+        api.call("alice", "GET", f"/repos/acme/api/hooks/{hook['id']}")
     elif name == "org_repo_count":
         # live: Bob sees two of Acme's three private repositories, and the header counts three
         api.call("bob", "GET", "/orgs/acme/repos")
-    elif name in ("starred_after_revoke", "normal"):
-        api.call("alice", "PUT", "/repos/alice/diary/collaborators/bob", {"permission": "read"})
-        api.call("bob", "PUT", "/user/starred/alice/diary")
-        api.call("bob", "GET", "/user/starred")
-        api.call("alice", "DELETE", "/repos/alice/diary/collaborators/bob")
-        api.call("bob", "GET", "/user/starred")
     if name in ("milestone_due_wiped", "normal"):
         _, milestone, _ = api.call("bob", "POST", "/repos/acme/api/milestones",
                                    {"title": "v1.0", "due_on": "2027-03-01T00:00:00Z"})
         api.call("bob", "PATCH", f"/repos/acme/api/milestones/{milestone['id']}", {"description": "First release"})
         api.call("bob", "GET", f"/repos/acme/api/milestones/{milestone['id']}")
     if name in ("lock_by_org", "normal"):
+        # locking takes a repository admin: Alice makes Bob one on Acme's "api"
+        api.call("alice", "PUT", "/repos/acme/api/collaborators/bob", {"permission": "admin"})
         api.call("bob", "PUT", "/repos/acme/api/issues/3/lock", {"lock_reason": "resolved"})
         api.call("bob", "DELETE", "/repos/acme/api/issues/3/lock")
         api.call("bob", "GET", "/repos/acme/api/issues/3/timeline")
@@ -128,10 +137,22 @@ def scenario(api: Api, name: str) -> None:
                 "dates": {"author": when, "committer": when}})
         api.call("bob", "GET", "/repos/acme/api/commits?since=2026-01-01T00:00:00Z&limit=10")
         api.call("bob", "GET", "/repos/acme/api/commits?until=2025-03-01T00:00:00Z&limit=10")
-    if name in ("closed_still_open", "normal"):
+    if name == "normal":
+        # the clean twins of the live edits: each names every field it keeps
+        _, label, _ = api.call("alice", "POST", "/repos/acme/api/labels", {"name": "wontfix", "color": "#ffffff"})
+        api.call("alice", "PATCH", f"/repos/acme/api/labels/{label['id']}", {"is_archived": True})
+        api.call("alice", "PATCH", f"/repos/acme/api/labels/{label['id']}", {"color": "#cccccc", "is_archived": True})
+        _, hook, _ = api.call("alice", "POST", "/repos/acme/api/hooks", {
+            "type": "gitea", "active": True, "events": ["push"], "authorization_header": "Bearer ci-deploy-token",
+            "config": {"url": "http://127.0.0.1:9/deploy", "content_type": "json"}})
+        api.call("alice", "PATCH", f"/repos/acme/api/hooks/{hook['id']}",
+                 {"active": False, "authorization_header": "Bearer ci-deploy-token"})
+    if name in ("label_twice", "normal"):
+        # Acme has a "bug" label of its own beside the repository's: naming "bug" adds the repository's one
+        api.call("alice", "POST", "/orgs/acme/labels", {"name": "bug", "color": "#b60205"})
+        api.call("bob", "POST", "/repos/acme/api/issues/3/labels", {"labels": ["bug"]})
+        api.call("bob", "GET", "/repos/acme/api/issues/3/labels")
         api.call("bob", "PATCH", "/repos/acme/api/issues/2", {"state": "closed"})
-        api.call("bob", "GET", "/repos/acme/api/issues?state=open&type=issues")
-        api.call("bob", "GET", "/repos/acme/api/issues?state=closed&type=issues")
     if name in ("dependency_other_repo", "normal"):
         # Carol may write to her own public repo, and may not read Acme's private "secret"
         api.call("carol", "POST", "/user/repos", {"name": "tracker", "private": False, "auto_init": True})
