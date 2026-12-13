@@ -1,0 +1,30 @@
+title = "Instrument"
+summary = "Split the code into areas, one agent each, instrumenting it and writing its rules until `logika map` leaves each item closed or with its reason."
+relevant = "Logika projects: logika.json at the root."
+# Its skill, `/logika-instrument`, is the one entry point for instrumenting a Logika project.
+description = "Instrument this repository with Logika, or bring its instrumentation up to date with the code. Use when the user asks to instrument the project, adopt or set up Logika, add logging, tracing or telemetry across the project, or when Logika suggests instrumenting a component again."
+requires = { files = ["logika.json"], commands = ["logika"] }
+
+[due]
+# Due once `logika map`'s open items (events no rule reads, verdict-only
+# events) grew by 5 since the last run.
+measure = "python"
+threshold = 5
+
+
+[material.instrument]
+python = "instrument"
+
+[lead]
+reads = ["instrument"]
+writes = ["report.md"]
+
+[[agents]]
+name = "instrument"
+reads = ["instrument"]
+changes = ["the code of its area", "its own entries in logika.json"]
+fan_out = "each area of the code"
+
+[end]
+commit = ["logika.json"]
+kinds = ["validate", "path", "timeout", "rule", "invariant", "error", "reason", "instrumentation", "other"]
