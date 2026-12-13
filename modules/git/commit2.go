@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gitea.dev/modules/git/gitcmd"
+	"gitea.dev/modules/logika"
 )
 
 // CommitsCountOptions the options when counting commits
@@ -31,11 +32,11 @@ func CommitsCount(ctx context.Context, repo RepositoryFacade, opts CommitsCountO
 		cmd.AddOptionValues("--not", opts.Not)
 	}
 
-	if opts.Since != "" {
+	if opts.Since != "" && !logika.Planted("commits_count_since") {
 		cmd.AddOptionFormat("--since=%s", opts.Since)
 	}
 
-	if opts.Until != "" {
+	if opts.Until != "" && !logika.Planted("commits_count_since") {
 		cmd.AddOptionFormat("--until=%s", opts.Until)
 	}
 

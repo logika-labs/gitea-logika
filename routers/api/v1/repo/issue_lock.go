@@ -7,6 +7,8 @@ import (
 	"net/http"
 
 	issues_model "gitea.dev/models/issues"
+	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/services/context"
@@ -63,7 +65,7 @@ func LockIssue(ctx *context.APIContext) {
 
 	if !issue.IsLocked {
 		opt := &issues_model.IssueLockOptions{
-			Doer:   ctx.Doer,
+			Doer:   lockDoer(ctx),
 			Issue:  issue,
 			Reason: reason,
 		}
@@ -125,7 +127,7 @@ func UnlockIssue(ctx *context.APIContext) {
 
 	if issue.IsLocked {
 		opt := &issues_model.IssueLockOptions{
-			Doer:  ctx.Doer,
+			Doer:  lockDoer(ctx),
 			Issue: issue,
 		}
 
@@ -138,4 +140,13 @@ func UnlockIssue(ctx *context.APIContext) {
 	}
 
 	ctx.Status(http.StatusNoContent)
+}
+
+// lockDoer is who locks or unlocks: the signed-in user, or the repository's owner where the demo reinstates the
+// bug that recorded the lock under it (LOGIKA_PLANT=lock_by_org).
+func lockDoer(ctx *context.APIContext) *user_model.User {
+	if logika.Planted("lock_by_org") {
+		return ctx.ContextUser
+	}
+	return ctx.Doer
 }

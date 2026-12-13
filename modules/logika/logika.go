@@ -65,3 +65,9 @@ func Fail(span trace.Span, err error) {
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 }
+
+// Planted reports whether LOGIKA_PLANT names this past upstream bug, reinstated for Logika's demo
+// (logika-demo/run.sh); it is never set in production.
+func Planted(bug string) bool {
+	return os.Getenv("LOGIKA_PLANT") == bug
+}

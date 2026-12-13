@@ -10,6 +10,7 @@ import (
 	issues_model "gitea.dev/models/issues"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
@@ -182,7 +183,7 @@ func CreateIssueDependency(ctx *context.APIContext) {
 		return
 	}
 
-	dependencyPerm := getPermissionForRepo(ctx, dependency.Repo)
+	dependencyPerm := getPermissionForRepo(ctx, dependencyPermRepo(target, dependency))
 	if ctx.Written() {
 		return
 	}
@@ -243,7 +244,7 @@ func RemoveIssueDependency(ctx *context.APIContext) {
 		return
 	}
 
-	dependencyPerm := getPermissionForRepo(ctx, dependency.Repo)
+	dependencyPerm := getPermissionForRepo(ctx, dependencyPermRepo(target, dependency))
 	if ctx.Written() {
 		return
 	}
@@ -558,4 +559,13 @@ func removeIssueDependency(ctx *context.APIContext, target, dependency *issues_m
 		ctx.APIErrorInternal(err)
 		return
 	}
+}
+
+// dependencyPermRepo is the repository whose permission gates a dependency: the dependency's own, or the target's
+// where the demo reinstates the bug that checked the wrong one (LOGIKA_PLANT=dependency_other_repo).
+func dependencyPermRepo(target, dependency *issues_model.Issue) *repo_model.Repository {
+	if logika.Planted("dependency_other_repo") {
+		return target.Repo
+	}
+	return dependency.Repo
 }
