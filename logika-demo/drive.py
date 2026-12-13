@@ -6,6 +6,7 @@ Each request prints its method, path and status; a non-2xx answer is printed as 
 """
 
 import argparse
+import os
 import base64
 import json
 import sys
@@ -47,6 +48,9 @@ class Api:
             status, raw, headers = error.code, error.read(), error.headers
         mark = "" if 200 <= status < 300 else "  <-- not 2xx"
         print(f"{who or '-':5} {method:6} {path} [{status}]{mark}")
+        if os.environ.get("LOGIKA_DEMO_BODIES") and method == "GET":
+            total = headers.get("X-Total-Count")
+            print(f"      X-Total-Count: {total}" if total else "", raw[:300].decode(errors="replace"))
         if mark and raw:
             print("      " + raw[:200].decode(errors="replace"))
         try:
