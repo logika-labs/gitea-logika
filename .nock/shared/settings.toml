@@ -11,4 +11,4 @@ reminders = true
 # text. Unset until the owner answers nock's question, and nothing is sent
 # unless it is true; false sends nothing at all. `.nock/nock config share` shows
 # exactly what would be sent.
-# share = false
+share = false
