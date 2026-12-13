@@ -32,11 +32,14 @@ HTTP_ADDR = 127.0.0.1
 HTTP_PORT = $port
 ROOT_URL = http://127.0.0.1:$port/
 DISABLE_SSH = true
+SSH_ROOT_PATH = $data/ssh
+SSH_CREATE_AUTHORIZED_KEYS_FILE = false
 OFFLINE_MODE = true
 STATIC_ROOT_PATH = $root
 APP_DATA_PATH = $data/data
 [security]
 INSTALL_LOCK = true
+ALLOWED_HOST_LIST = loopback
 SECRET_KEY = logika-demo-secret-key
 INTERNAL_TOKEN = $("$bin" generate secret INTERNAL_TOKEN)
 [service]
@@ -51,8 +54,6 @@ ROOT_PATH = $data/log
 ENABLED = false
 [oauth2]
 JWT_SECRET = $("$bin" generate secret JWT_SECRET)
-[webhook]
-ALLOWED_HOST_LIST = loopback
 INI
 "$bin" --config "$ini" --work-path "$data" migrate >/dev/null 2>&1
 "$bin" --config "$ini" --work-path "$data" admin user create --admin --username root --password demo-password-1 \
