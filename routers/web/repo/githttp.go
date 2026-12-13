@@ -35,6 +35,8 @@ import (
 	repo_service "gitea.dev/services/repository"
 
 	"github.com/go-chi/cors"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func HTTPGitEnabledHandler(ctx *context.Context) {
@@ -59,7 +61,27 @@ func CorsHandler() func(next http.Handler) http.Handler {
 // httpBase does the common work for git http services,
 // including early response, authentication, repository lookup and permission check.
 func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
+	u := BeginUnit(ctx, "git_http_access",
+		attribute.String("git_http_service", util.OptionalArg(optGitService)),
+		attribute.String("git_http_method", ctx.Req.Method),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+	)
+	defer u.End()
+	if ctx.IsSigned {
+		u.Set(attribute.Int64("user_id", DoerID(ctx)),
+			attribute.Bool("doer_is_active", ctx.Doer.IsActive),
+			attribute.Bool("doer_prohibit_login", ctx.Doer.ProhibitLogin))
+	}
+	h := httpBaseDecide(ctx, u, optGitService...)
+	if h != nil {
+		u.Outcome("allowed")
+	}
+	return h
+}
+
+func httpBaseDecide(ctx *context.Context, u *Unit, optGitService ...string) *serviceHandler {
 	if ctx.FormString("go-get") == "1" {
+		u.Outcome("go_get_meta")
 		context.EarlyResponseForGoGetMeta(ctx)
 		return nil
 	}
@@ -79,6 +101,7 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 	case "":
 		isPull = ctx.Req.Method == http.MethodHead || ctx.Req.Method == http.MethodGet
 	default: // unknown service
+		u.Outcome("refused_unknown_service")
 		ctx.Resp.WriteHeader(http.StatusBadRequest)
 		return nil
 	}
@@ -100,7 +123,9 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 	}
 
 	owner := ctx.ContextUser
+	u.Set(attribute.Bool("git_http_is_pull", isPull), attribute.Bool("repo_is_wiki", isWiki), attribute.Int64("repo_owner_id", owner.ID))
 	if !owner.IsOrganization() && !owner.IsActive {
+		u.Outcome("refused_owner_inactive")
 		ctx.PlainText(http.StatusForbidden, "Repository cannot be accessed. You cannot push or open issues/pull-requests.")
 		return nil
 	}
@@ -109,19 +134,28 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 	repo, err := repo_model.GetRepositoryByName(ctx, owner.ID, repoName)
 	if err != nil {
 		if !repo_model.IsErrRepoNotExist(err) {
+			u.Fail(err)
 			ctx.ServerError("GetRepositoryByName", err)
 			return nil
 		}
 
 		if redirectRepoID, err := repo_model.LookupRedirect(ctx, owner.ID, repoName); err == nil {
+			u.Outcome("redirected")
 			context.RedirectToRepo(ctx.Base, redirectRepoID)
 			return nil
 		}
 		repoExist = false
 	}
 
+	u.Set(attribute.Bool("repo_exists", repoExist))
+	if repoExist {
+		u.Set(attribute.Int64("repo_id", repo.ID), attribute.Bool("repo_is_private", repo.IsPrivate),
+			attribute.Bool("repo_is_archived", repo.IsArchived), attribute.Bool("repo_is_mirror", repo.IsMirror),
+			attribute.Bool("repo_owner_is_public", owner.Visibility == structs.VisibleTypePublic))
+	}
 	// Don't allow pushing if the repo is archived
 	if repoExist && repo.IsArchived && !isPull {
+		u.Outcome("refused_archived")
 		ctx.PlainText(http.StatusForbidden, "This repo is archived. You can view files and clone it, but cannot push or open issues/pull-requests.")
 		return nil
 	}
@@ -137,6 +171,7 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 		if !canAnonymousPull && ctx.Doer == nil {
 			anonPerm, err := access_model.GetDoerRepoPermission(ctx, repo, nil)
 			if err != nil {
+				u.Fail(err)
 				ctx.ServerError("GetDoerRepoPermission", err)
 				return nil
 			}
@@ -144,9 +179,11 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 		}
 	}
 
+	u.Set(attribute.Bool("git_http_anonymous_pull", canAnonymousPull))
 	// check access
 	if !canAnonymousPull { // not public pull, then either the pull needs auth, or the push needs "write" permission, so ask auth
 		if !ctx.IsSigned {
+			u.Outcome("refused_unauthenticated")
 			// TODO: support digit auth - which would be Authorization header with digit
 			if setting.OAuth2.Enabled {
 				// `Basic realm="Gitea"` tells the GCM to use builtin OAuth2 application: https://github.com/git-ecosystem/git-credential-manager/pull/1442
@@ -161,22 +198,26 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 
 		context.CheckRepoScopedToken(ctx, repo, auth_model.GetScopeLevelFromAccessMode(accessMode))
 		if ctx.Written() {
+			u.Outcome("refused_token_scope")
 			return nil
 		}
 
 		if ctx.IsBasicAuth && ctx.Data["ApiTokenScope"] == nil && ctx.Doer.IsIndividual() {
 			_, err = auth_model.GetTwoFactorByUID(ctx, ctx.Doer.ID)
 			if err == nil {
+				u.Outcome("refused_two_factor_password")
 				// TODO: This response should be changed to "invalid credentials" for security reasons once the expectation behind it (creating an app token to authenticate) is properly documented
 				ctx.PlainText(http.StatusUnauthorized, "Users with two-factor authentication enabled cannot perform HTTP/HTTPS operations via plain username and password. Please create and use a personal access token on the user settings page")
 				return nil
 			} else if !auth_model.IsErrTwoFactorNotEnrolled(err) {
+				u.Fail(err)
 				ctx.ServerError("IsErrTwoFactorNotEnrolled", err)
 				return nil
 			}
 		}
 
 		if !ctx.Doer.IsActive || ctx.Doer.ProhibitLogin {
+			u.Outcome("refused_account_disabled")
 			ctx.PlainText(http.StatusForbidden, "Your account is disabled.")
 			return nil
 		}
@@ -189,16 +230,21 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 
 			p, err := access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
 			if err != nil {
+				u.Fail(err)
 				ctx.ServerError("GetDoerRepoPermission", err)
 				return nil
 			}
 
+			u.Set(attribute.Bool("doer_can_access_requested_mode", p.CanAccess(accessMode, unitType)),
+				attribute.Bool("doer_can_write_unit", p.CanAccess(perm.AccessModeWrite, unitType)))
 			if !p.CanAccess(accessMode, unitType) {
+				u.Outcome("refused_not_permitted")
 				ctx.PlainText(http.StatusNotFound, "Repository not found")
 				return nil
 			}
 
 			if !isPull && repo.IsMirror {
+				u.Outcome("refused_mirror")
 				ctx.PlainText(http.StatusForbidden, "mirror repository is read-only")
 				return nil
 			}
@@ -206,38 +252,46 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 	}
 
 	if repoExist && repo.IsBeingCreated() {
+		u.Outcome("refused_repo_being_created")
 		ctx.PlainText(http.StatusForbidden, "Repository is still being created, please retry later")
 		return nil
 	}
 
 	if !repoExist {
 		if !receivePack {
+			u.Outcome("refused_not_found")
 			ctx.PlainText(http.StatusNotFound, "Repository not found")
 			return nil
 		}
 
 		if isWiki { // you cannot send wiki operation before create the repository
+			u.Outcome("refused_not_found")
 			ctx.PlainText(http.StatusNotFound, "Repository not found")
 			return nil
 		}
 
 		if owner.IsOrganization() && !setting.Repository.EnablePushCreateOrg {
+			u.Outcome("refused_push_create_disabled")
 			ctx.PlainText(http.StatusForbidden, "Push to create is not enabled for organizations.")
 			return nil
 		}
 		if !owner.IsOrganization() && !setting.Repository.EnablePushCreateUser {
+			u.Outcome("refused_push_create_disabled")
 			ctx.PlainText(http.StatusForbidden, "Push to create is not enabled for users.")
 			return nil
 		}
 
 		// Return dummy payload if GET receive-pack
 		if ctx.Req.Method == http.MethodGet {
+			u.Outcome("dummy_refs_for_push_create")
 			dummyInfoRefs(ctx)
 			return nil
 		}
 
 		repo, err = repo_service.PushCreateRepo(ctx, ctx.Doer, owner, repoName)
 		if err != nil {
+			u.Outcome("push_create_failed")
+			u.Fail(err)
 			log.Debug("PushCreateRepo: %v", err)
 			ctx.Status(http.StatusNotFound) // TODO: need to refactor PushCreateRepo and its returned errors
 			return nil
@@ -248,9 +302,11 @@ func httpBase(ctx *context.Context, optGitService ...string) *serviceHandler {
 		// Ensure the wiki is enabled before we allow access to it
 		if _, err := repo.GetUnit(ctx, unit.TypeWiki); err != nil {
 			if repo_model.IsErrUnitTypeNotExist(err) {
+				u.Outcome("refused_wiki_disabled")
 				ctx.PlainText(http.StatusForbidden, "repository wiki is disabled")
 				return nil
 			}
+			u.Fail(err)
 			ctx.ServerError("GetUnit(UnitTypeWiki) for "+repo.FullName(), err)
 			return nil
 		}

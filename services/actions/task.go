@@ -17,8 +17,11 @@ import (
 	"gitea.dev/modules/actions/jobparser"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -63,7 +66,24 @@ func releaseTaskForRunnerCleanup(t *actions_model.ActionTask) {
 	}
 }
 
-func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv1.Task, bool, error) {
+func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (_ *runnerv1.Task, _ bool, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "actions_task_pick", trace.WithAttributes(
+		attribute.Int64("actions_runner_id", runner.ID),
+		attribute.Int64("actions_runner_owner_id", runner.OwnerID),
+		attribute.Int64("actions_runner_repo_id", runner.RepoID),
+		attribute.Bool("actions_runner_disabled", runner.IsDisabled),
+		attribute.Bool("actions_runner_ephemeral", runner.Ephemeral),
+	))
+	outcome := "none_waiting"
+	var ephemeralPriorTask bool
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Bool("actions_ephemeral_prior_task_found", ephemeralPriorTask))
+		if outcome != "ephemeral_removed" && !errors.Is(err, context.Canceled) {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	var (
 		task       *runnerv1.Task
 		job        *actions_model.ActionRunJob
@@ -71,6 +91,7 @@ func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 	)
 
 	if runner.IsDisabled {
+		outcome = "runner_disabled"
 		return nil, false, nil
 	}
 
@@ -79,36 +100,51 @@ func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 		has, err := db.GetEngine(ctx).Where("runner_id = ?", runner.ID).Get(&task)
 		// Let the runner retry the request, do not allow to proceed
 		if err != nil {
+			outcome = "failed"
 			return nil, false, err
 		}
 		if has {
+			ephemeralPriorTask = true
 			if task.Status.In(actions_model.StatusWaiting, actions_model.StatusRunning, actions_model.StatusBlocked, actions_model.StatusCancelling) {
+				outcome = "ephemeral_busy"
 				return nil, false, nil
 			}
 			// task has been finished, remove it
 			_, err = db.DeleteByID[actions_model.ActionRunner](ctx, runner.ID)
 			if err != nil {
+				outcome = "failed"
 				return nil, false, err
 			}
+			outcome = "ephemeral_removed"
 			return nil, false, errors.New("runner has been removed")
 		}
 	}
 
 	t, cancelledJobs, err := actions_model.CreateTaskForRunner(ctx, runner)
+	span.SetAttributes(attribute.Int("actions_jobs_cancelled_repo_disabled", len(cancelledJobs)))
 	NotifyWorkflowJobsAndRunsStatusUpdate(context.WithoutCancel(ctx), cancelledJobs) // the cancellations are committed even if the runner went away
 	EmitJobsIfReadyByJobs(cancelledJobs)
 	if err != nil {
+		outcome = "failed"
 		return nil, false, fmt.Errorf("CreateTaskForRunner: %w", err)
 	}
 	if t == nil {
 		return nil, false, nil
 	}
+	span.SetAttributes(
+		attribute.Int64("actions_task_id", t.ID),
+		attribute.Int64("actions_job_id", t.JobID),
+		attribute.Int64("actions_task_runner_id", t.RunnerID),
+		attribute.Int64("actions_task_repo_id", t.RepoID),
+		attribute.Int64("actions_task_owner_id", t.OwnerID),
+	)
 
 	task, job, err = buildRunnerTask(ctx, t)
 	if err != nil {
 		// The job was already claimed but assembling its payload failed; release the
 		// claim so the job returns to the waiting queue instead of being stranded in
 		// running state with no runner ever executing it.
+		outcome = "failed_released"
 		releaseTaskForRunnerCleanup(t)
 		return nil, false, err
 	}
@@ -125,10 +161,12 @@ func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 	// The job is claimed and its payload assembled, but if the request context was cancelled meanwhile, response can no longer reach the runner.
 	// Release the claim so another runner can pick the job up.
 	if err := ctx.Err(); err != nil {
+		outcome = "released_request_gone"
 		releaseTaskForRunnerCleanup(t)
 		return nil, false, err
 	}
 
+	outcome = "picked"
 	return task, true, nil
 }
 

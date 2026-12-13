@@ -22,6 +22,7 @@ import (
 	"gitea.dev/modules/egress"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/session"
 	"gitea.dev/modules/setting"
@@ -34,6 +35,8 @@ import (
 
 	"github.com/markbates/goth"
 	"github.com/markbates/goth/gothic"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	go_oauth2 "golang.org/x/oauth2"
 )
 
@@ -52,7 +55,16 @@ func SignInOAuth(ctx *context.Context) {
 	user, gothUser, err := oAuth2UserLoginCallback(ctx, authSource, ctx.Req, ctx.Resp)
 	if err == nil && user != nil {
 		// we got the user without going through the whole OAuth2 authentication flow again
-		handleOAuth2SignIn(ctx, authSource, user, gothUser)
+		_, span := logika.Tracer.Start(ctx, "web_oauth_sign_in", trace.WithAttributes(
+			attribute.String("oauth2_provider_name", authName),
+			attribute.Bool("oauth2_provider_error_returned", false),
+			attribute.Bool("doer_signed_in", ctx.Doer != nil),
+			attribute.Bool("oauth2_auto_registration_enabled", setting.OAuth2Client.EnableAutoRegistration && !setting.Service.AllowOnlyInternalRegistration),
+			attribute.Bool("oauth2_account_linked", true),
+			attribute.Int64("user_id", user.ID),
+		))
+		span.SetAttributes(attribute.String("outcome", handleOAuth2SignIn(ctx, span, authSource, user, gothUser)))
+		span.End()
 		return
 	}
 
@@ -76,6 +88,18 @@ func SignInOAuth(ctx *context.Context) {
 
 // SignInOAuthCallback handles the callback from the given provider
 func SignInOAuthCallback(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "web_oauth_sign_in", trace.WithAttributes(
+		attribute.String("oauth2_provider_name", ctx.PathParam("provider")),
+		attribute.Bool("oauth2_provider_error_returned", ctx.Req.FormValue("error") != ""),
+		attribute.Bool("doer_signed_in", ctx.Doer != nil),
+		attribute.Bool("oauth2_auto_registration_enabled", setting.OAuth2Client.EnableAutoRegistration && !setting.Service.AllowOnlyInternalRegistration),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if ctx.Req.FormValue("error") != "" {
 		var errorKeyValues []string
 		for k, vv := range ctx.Req.Form {
@@ -91,11 +115,14 @@ func SignInOAuthCallback(ctx *context.Context) {
 	authName := ctx.PathParam("provider")
 	authSource, err := auth.GetActiveOAuth2SourceByAuthName(ctx, authName)
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("SignIn", err)
 		return
 	}
 
 	if authSource == nil {
+		outcome = "refused_provider_inactive"
+		logika.Fail(span, errors.New("no valid provider found, check configured callback url in provider"))
 		ctx.ServerError("SignIn", errors.New("no valid provider found, check configured callback url in provider"))
 		return
 	}
@@ -103,12 +130,15 @@ func SignInOAuthCallback(ctx *context.Context) {
 	u, gothUser, err := oAuth2UserLoginCallback(ctx, authSource, ctx.Req, ctx.Resp)
 	if err != nil {
 		if uplerr, ok := err.(user_model.ErrUserProhibitLogin); ok {
+			outcome = "refused_prohibited"
 			log.Info("Failed authentication attempt for %s from %s: %v", uplerr.Name, ctx.RemoteAddr(), err)
 			ctx.Data["Title"] = ctx.Tr("auth.prohibit_login")
 			ctx.HTML(http.StatusOK, "user/auth/prohibit_login")
 			return
 		}
 		if callbackErr, ok := err.(errCallback); ok {
+			outcome = "refused_provider_error"
+			span.SetAttributes(attribute.String("oauth2_callback_error_code", callbackErr.Code))
 			log.Info("Failed OAuth callback: (%v) %v", callbackErr.Code, callbackErr.Description)
 			switch callbackErr.Code {
 			case "access_denied":
@@ -122,23 +152,29 @@ func SignInOAuthCallback(ctx *context.Context) {
 			return
 		}
 		if err, ok := err.(*go_oauth2.RetrieveError); ok {
+			outcome = "error_token_exchange"
+			logika.Fail(span, err)
 			ctx.Flash.Error("OAuth2 RetrieveError: " + err.Error())
 			ctx.Redirect(setting.AppSubURL + "/user/login")
 			return
 		}
+		logika.Fail(span, err)
 		ctx.ServerError("UserSignIn", err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("oauth2_account_linked", u != nil))
 
 	if u == nil {
 		if ctx.Doer != nil {
 			// attach user to the current signed-in user
 			err = externalaccount.LinkAccountToUser(ctx, authSource.ID, ctx.Doer, gothUser)
 			if err != nil {
+				logika.Fail(span, err)
 				ctx.ServerError("UserLinkAccount", err)
 				return
 			}
 
+			outcome = "linked_to_signed_in_user"
 			ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 			return
 		} else if !setting.Service.AllowOnlyInternalRegistration && setting.OAuth2Client.EnableAutoRegistration {
@@ -164,6 +200,9 @@ func SignInOAuthCallback(ctx *context.Context) {
 				} // else: "UserID" and "Email" have been handled above separately
 			}
 			if len(missingFields) > 0 {
+				outcome = "refused_missing_claims"
+				span.SetAttributes(attribute.Int("oauth2_missing_claims", len(missingFields)))
+				logika.Fail(span, fmt.Errorf("oauth2 provider %q omits required claims: %s", authSource.Name, strings.Join(missingFields, ",")))
 				log.Error(`OAuth2 auto registration (ENABLE_AUTO_REGISTRATION) is enabled but OAuth2 provider %q doesn't return required fields: %s. `+
 					`Suggest to: disable auto registration, or make OPENID_CONNECT_SCOPES (for OpenIDConnect) / Authentication Source Scopes (for Admin panel) to request all required fields, and the fields shouldn't be empty.`,
 					authSource.Name, strings.Join(missingFields, ","))
@@ -197,21 +236,28 @@ func SignInOAuthCallback(ctx *context.Context) {
 			}
 			if !createAndHandleCreatedUser(ctx, "", nil, u, overwriteDefault, linkAccountData) {
 				// error already handled
+				outcome = "user_create_not_completed"
+				if u.ID > 0 {
+					outcome = "created_pending_activation"
+				}
 				return
 			}
 
 			if err := syncGroupsToTeams(ctx, source, &gothUser, u); err != nil {
+				logika.Fail(span, err)
 				ctx.ServerError("SyncGroupsToTeams", err)
 				return
 			}
 		} else {
 			// no existing user is found, request attach or new account
+			outcome = "link_account_prompted"
 			showLinkingLogin(ctx, authSource.ID, gothUser)
 			return
 		}
 	}
 
-	handleOAuth2SignIn(ctx, authSource, u, gothUser)
+	span.SetAttributes(attribute.Int64("user_id", u.ID))
+	outcome = handleOAuth2SignIn(ctx, span, authSource, u, gothUser)
 }
 
 func claimValueToStringSet(claimValue any) container.Set[string] {
@@ -343,18 +389,20 @@ func oauth2UpdateAvatarIfNeed(ctx *context.Context, avatarURL string, u *user_mo
 	}
 }
 
-func handleOAuth2SignIn(ctx *context.Context, authSource *auth.Source, u *user_model.User, gothUser goth.User) {
+func handleOAuth2SignIn(ctx *context.Context, span trace.Span, authSource *auth.Source, u *user_model.User, gothUser goth.User) (outcome string) {
+	outcome = "error"
 	oauth2SignInSync(ctx, authSource.ID, u, gothUser)
 	if ctx.Written() {
-		return
+		return outcome
 	}
 
 	needs2FA := false
 	if !authSource.TwoFactorShouldSkip() {
 		var err error
 		if needs2FA, err = auth.HasTwoFactorOrWebAuthn(ctx, u.ID); err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("UserSignIn", err)
-			return
+			return outcome
 		}
 	}
 
@@ -362,8 +410,9 @@ func handleOAuth2SignIn(ctx *context.Context, authSource *auth.Source, u *user_m
 
 	groupTeamMapping, err := auth_module.UnmarshalGroupTeamMapping(oauth2Source.GroupTeamMap)
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("UnmarshalGroupTeamMapping", err)
-		return
+		return outcome
 	}
 
 	groups := getClaimedGroups(oauth2Source, &gothUser)
@@ -378,8 +427,9 @@ func handleOAuth2SignIn(ctx *context.Context, authSource *auth.Source, u *user_m
 	if !u.IsActive {
 		extLogin, hasExt, err := user_model.GetExternalLogin(ctx, authSource.ID, gothUser.UserID)
 		if err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("GetExternalLogin", err)
-			return
+			return outcome
 		}
 		// the cron clears all three token fields when it disables a user, so require the
 		// full signature; a RefreshToken alone is empty for many normal logins (e.g. GitHub
@@ -392,14 +442,16 @@ func handleOAuth2SignIn(ctx *context.Context, authSource *auth.Source, u *user_m
 
 	if oauth2Source.GroupTeamMap != "" || oauth2Source.GroupTeamMapRemoval {
 		if err := source_service.SyncGroupsToTeams(ctx, u, groups, groupTeamMapping, oauth2Source.GroupTeamMapRemoval); err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("SyncGroupsToTeams", err)
-			return
+			return outcome
 		}
 	}
 
 	if err := externalaccount.EnsureLinkExternalToUser(ctx, authSource.ID, u, gothUser); err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("EnsureLinkExternalToUser", err)
-		return
+		return outcome
 	}
 
 	// If this user is enrolled in 2FA and this source doesn't override it,
@@ -409,13 +461,15 @@ func handleOAuth2SignIn(ctx *context.Context, authSource *auth.Source, u *user_m
 		opts.SetLastLogin = true
 
 		if err := user_service.UpdateUser(audit.WithDoer(ctx, user_model.NewAuthSourceUser()), u, opts); err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("UpdateUser", err)
-			return
+			return outcome
 		}
 		userHasTwoFactorAuth, err := auth.HasTwoFactorOrWebAuthn(ctx, u.ID)
 		if err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("UpdateUser", err)
-			return
+			return outcome
 		}
 
 		if err := regenerateSession(ctx, map[string]any{
@@ -423,27 +477,33 @@ func handleOAuth2SignIn(ctx *context.Context, authSource *auth.Source, u *user_m
 			session.KeyUserHasTwoFactorAuth: userHasTwoFactorAuth,
 			session.KeySignInMethod:         session.SignInMethodOAuth2,
 		}); err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("updateSession", err)
-			return
+			return outcome
 		}
 
 		if err := resetLocale(ctx, u); err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("resetLocale", err)
-			return
+			return outcome
 		}
 
+		outcome = "signed_in"
 		redirectAfterAuth(ctx)
-		return
+		return outcome
 	}
 
 	if opts.IsActive.Has() || opts.IsAdmin.Has() || opts.IsRestricted.Has() {
 		if err := user_service.UpdateUser(audit.WithDoer(ctx, user_model.NewAuthSourceUser()), u, opts); err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("UpdateUser", err)
-			return
+			return outcome
 		}
 	}
 
+	outcome = "two_factor_required"
 	handleTwoFactorRequired(ctx, u, false, map[string]any{session.KeySignInMethod: session.SignInMethodOAuth2})
+	return outcome
 }
 
 // OAuth2UserLoginCallback attempts to handle the callback from the OAuth2 provider and if successful

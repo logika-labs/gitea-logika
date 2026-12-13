@@ -24,6 +24,7 @@ import (
 	"gitea.dev/modules/htmlutil"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/markup"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/references"
@@ -33,6 +34,8 @@ import (
 	"gitea.dev/modules/translation"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm"
 )
@@ -825,6 +828,14 @@ func (c *Comment) TimelineRequestedReviewTr(locale translation.Locale, createdSt
 
 // CreateComment creates comment with context
 func CreateComment(ctx context.Context, opts *CreateCommentOptions) (_ *Comment, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "comment_insert", trace.WithAttributes(
+		attribute.Int64("issue_id", opts.Issue.ID),
+		attribute.Int64("repo_id", opts.Issue.RepoID),
+		attribute.Int64("user_id", doerIDOf(opts.Doer)),
+		attribute.Int64("comment_type", int64(opts.Type)),
+		attribute.Int64("comment_content_length", int64(len(opts.Content))),
+	))
+	defer func() { endSpan(span, util.Iif(err == nil, "created", "error"), err) }()
 	return db.WithTx2(ctx, func(ctx context.Context) (*Comment, error) {
 		var LabelID int64
 		if opts.Label != nil {
@@ -894,6 +905,16 @@ func CreateComment(ctx context.Context, opts *CreateCommentOptions) (_ *Comment,
 
 		if err = comment.AddCrossReferences(ctx, opts.Doer, false); err != nil {
 			return nil, err
+		}
+		span.SetAttributes(attribute.Int64("comment_id", comment.ID))
+		if opts.Type.CountedAsConversation() {
+			numStored := &Issue{}
+			if has, getErr := db.GetEngine(ctx).ID(opts.Issue.ID).Cols("num_comments").Get(numStored); getErr == nil && has {
+				span.SetAttributes(attribute.Int64("issue_num_comments_stored", int64(numStored.NumComments)))
+			}
+			if plain, countErr := db.GetEngine(ctx).Where("issue_id = ? AND `type` = ?", opts.Issue.ID, CommentTypeComment).Count(new(Comment)); countErr == nil {
+				span.SetAttributes(attribute.Int64("issue_plain_comments_counted", plain))
+			}
 		}
 		return comment, nil
 	})
@@ -1187,7 +1208,35 @@ func UpdateComment(ctx context.Context, c *Comment, contentVersion int, doer *us
 }
 
 // DeleteComment deletes the comment
-func DeleteComment(ctx context.Context, comment *Comment) error {
+func DeleteComment(ctx context.Context, comment *Comment) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "comment_remove", trace.WithAttributes(
+		attribute.Int64("issue_id", comment.IssueID),
+		attribute.Int64("comment_id", comment.ID),
+		attribute.Int64("comment_type", int64(comment.Type)),
+	))
+	defer func() {
+		if err == nil {
+			if n, countErr := db.GetEngine(ctx).ID(comment.ID).Count(new(Comment)); countErr == nil {
+				span.SetAttributes(attribute.Int64("comment_rows_remaining", n))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("comment_id = ?", comment.ID).Count(new(Reaction)); countErr == nil {
+				span.SetAttributes(attribute.Int64("comment_reactions_remaining", n))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("comment_id = ?", comment.ID).Count(new(ContentHistory)); countErr == nil {
+				span.SetAttributes(attribute.Int64("comment_history_remaining", n))
+			}
+			if comment.Type.CountedAsConversation() {
+				issue := &Issue{}
+				if has, getErr := db.GetEngine(ctx).ID(comment.IssueID).Cols("num_comments").Get(issue); getErr == nil && has {
+					span.SetAttributes(attribute.Int64("issue_num_comments_stored", int64(issue.NumComments)))
+				}
+				if plain, countErr := db.GetEngine(ctx).Where("issue_id = ? AND `type` = ?", comment.IssueID, CommentTypeComment).Count(new(Comment)); countErr == nil {
+					span.SetAttributes(attribute.Int64("issue_plain_comments_counted", plain))
+				}
+			}
+		}
+		endSpan(span, util.Iif(err == nil, "deleted", "error"), err)
+	}()
 	e := db.GetEngine(ctx)
 	if _, err := e.ID(comment.ID).NoAutoCondition().Delete(comment); err != nil {
 		return err

@@ -5,17 +5,23 @@ package deploykey
 
 import (
 	"context"
+	"errors"
 
 	"gitea.dev/models/asymkey"
 	"gitea.dev/models/db"
 	"gitea.dev/models/perm"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
 // AddDeployKeySSH add new deploy-key to database and authorized_keys file.
-func AddDeployKeySSH(ctx context.Context, repoID int64, name, content string, accessMode perm.AccessMode) (*DeployKey, error) {
+func AddDeployKeySSH(ctx context.Context, repoID int64, name, content string, accessMode perm.AccessMode) (_ *DeployKey, err error) {
+	ctx, span, done := startDeployKeyAdd(ctx, "ssh", repoID, name, accessMode)
+	defer func() { done(err) }()
 	if accessMode != perm.AccessModeRead && accessMode != perm.AccessModeWrite {
 		return nil, util.NewInvalidArgumentErrorf("invalid access mode")
 	}
@@ -34,7 +40,11 @@ func AddDeployKeySSH(ctx context.Context, repoID int64, name, content string, ac
 		}
 
 		key := &DeployKey{KeyID: pkey.ID, RepoID: repoID, KeyType: KeyTypeSSH, Name: name, Fingerprint: pkey.Fingerprint, Mode: accessMode}
-		return key, db.Insert(ctx, key)
+		if err := db.Insert(ctx, key); err != nil {
+			return key, err
+		}
+		span.SetAttributes(attribute.Int64("deploy_key_id", key.ID), attribute.Int("deploy_key_access_mode_stored", int(key.Mode)))
+		return key, nil
 	})
 }
 
@@ -72,4 +82,31 @@ func GetDeployKeyByRepoPublicKey(ctx context.Context, repoID, publicKeyID int64)
 // IsDeployKeyExistByPublicKeyID return true if there is at least one deploy-key with the key id
 func IsDeployKeyExistByPublicKeyID(ctx context.Context, keyID int64) (bool, error) {
 	return db.Exist[DeployKey](ctx, builder.Eq{"key_id": keyID, "key_type": KeyTypeSSH})
+}
+
+// startDeployKeyAdd opens the span of adding a deploy key; the returned func closes it from the named error.
+func startDeployKeyAdd(ctx context.Context, kind string, repoID int64, name string, accessMode perm.AccessMode) (context.Context, trace.Span, func(err error)) {
+	ctx, span := logika.Tracer.Start(ctx, "deploy_key_add", trace.WithAttributes(
+		attribute.String("deploy_key_type", kind),
+		attribute.Int64("repo_id", repoID),
+		attribute.Int("deploy_key_access_mode_requested", int(accessMode)),
+		attribute.Int("deploy_key_name_length", len(name)),
+	))
+	return ctx, span, func(err error) {
+		outcome := "added"
+		switch {
+		case err == nil:
+		case errors.Is(err, util.ErrInvalidArgument):
+			outcome = "refused_invalid_access_mode"
+		case IsErrDeployKeyAlreadyExist(err):
+			outcome = "refused_key_exists"
+		case IsErrDeployKeyNameAlreadyUsed(err):
+			outcome = "refused_name_used"
+		default:
+			outcome = "failed"
+			logika.Fail(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}
 }

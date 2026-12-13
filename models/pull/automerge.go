@@ -10,7 +10,11 @@ import (
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // AutoMerge represents a pull request scheduled for merging when checks succeed
@@ -51,21 +55,47 @@ func IsErrAlreadyScheduledToAutoMerge(err error) bool {
 }
 
 // ScheduleAutoMerge schedules a pull request to be merged when all checks succeed
-func ScheduleAutoMerge(ctx context.Context, doer *user_model.User, pullID int64, style repo_model.MergeStyle, message string, deleteBranchAfterMerge bool) error {
+func ScheduleAutoMerge(ctx context.Context, doer *user_model.User, pullID int64, style repo_model.MergeStyle, message string, deleteBranchAfterMerge bool) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "pull_automerge_schedule", trace.WithAttributes(
+		attribute.Int64("pull_request_id", pullID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.String("merge_style", string(style)),
+	))
+	outcome := "error"
+	defer func() {
+		if outcome == "scheduled" {
+			if n, countErr := db.GetEngine(ctx).Where("pull_id = ?", pullID).Count(new(AutoMerge)); countErr == nil {
+				span.SetAttributes(attribute.Int64("automerge_rows_after", n))
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	// Check if we already have a merge scheduled for that pull request
-	if exists, _, err := GetScheduledMergeByPullID(ctx, pullID); err != nil {
+	exists, _, err := GetScheduledMergeByPullID(ctx, pullID)
+	if err != nil {
 		return err
-	} else if exists {
+	}
+	span.SetAttributes(attribute.Bool("automerge_already_scheduled", exists))
+	if exists {
+		outcome = "refused_already_scheduled"
 		return ErrAlreadyScheduledToAutoMerge{PullID: pullID}
 	}
 
-	_, err := db.GetEngine(ctx).Insert(&AutoMerge{
+	_, err = db.GetEngine(ctx).Insert(&AutoMerge{
 		DoerID:                 doer.ID,
 		PullID:                 pullID,
 		MergeStyle:             style,
 		Message:                message,
 		DeleteBranchAfterMerge: deleteBranchAfterMerge,
 	})
+	if err == nil {
+		outcome = "scheduled"
+	}
 	return err
 }
 

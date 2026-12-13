@@ -25,6 +25,7 @@ import (
 	"gitea.dev/modules/globallock"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
@@ -32,6 +33,9 @@ import (
 	"gitea.dev/modules/util"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/automergequeue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // prPatchCheckerQueue represents a queue to handle update pull request tests
@@ -474,13 +478,22 @@ func checkPullRequestMergeable(prID int64) {
 	ctx, _, finished := process.GetManager().AddContext(ctx, fmt.Sprintf("Test PR[%d] from patch checking queue", prID))
 	defer finished()
 
+	ctx, span := logika.Tracer.Start(ctx, "pull_mergeable_check", trace.WithAttributes(attribute.Int64("pull_request_id", prID)))
+	outcome := "checked"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	err := globallock.LockAndDo(ctx, getPullWorkingLockKey(prID), func(ctx context.Context) error {
 		pr, err := issues_model.GetPullRequestByID(ctx, prID)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("repo_id", pr.BaseRepoID), attribute.String("pull_status_before", pullStatusName(pr.Status)))
 
 		if pr.HasMerged {
+			outcome = "skipped_already_merged"
 			log.Trace("%-v is already merged (status: %s, merge commit: %s)", pr, pr.Status, pr.MergedCommitID)
 			return nil
 		}
@@ -488,10 +501,12 @@ func checkPullRequestMergeable(prID int64) {
 		if ok, err := restoreInterruptedMerge(ctx, pr); err != nil {
 			return err
 		} else if ok {
+			outcome = "restored_interrupted_merge"
 			return nil
 		}
 
 		if manuallyMergedByPushedCommit(ctx, pr) {
+			outcome = "marked_manually_merged"
 			log.Trace("%-v is manually merged (status: %s, merge commit: %s)", pr, pr.Status, pr.MergedCommitID)
 			return nil
 		}
@@ -505,9 +520,16 @@ func checkPullRequestMergeable(prID int64) {
 			return err
 		}
 
-		return markPullRequestAsMergeable(ctx, pr)
+		err = markPullRequestAsMergeable(ctx, pr)
+		span.SetAttributes(
+			attribute.String("pull_status_after", pullStatusName(pr.Status)),
+			attribute.Int("pull_conflicted_files", len(pr.ConflictedFiles)),
+		)
+		return err
 	})
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		log.Error("Unable to checkPullRequestMergeable[%d]: %v", prID, err)
 	}
 }
@@ -541,4 +563,24 @@ func Init() error {
 	go graceful.GetManager().RunWithCancel(prPatchCheckerQueue)
 	go graceful.GetManager().RunWithShutdownContext(InitializePullRequests)
 	return nil
+}
+
+func pullStatusName(status issues_model.PullRequestStatus) string {
+	switch status {
+	case issues_model.PullRequestStatusConflict:
+		return "conflict"
+	case issues_model.PullRequestStatusChecking:
+		return "checking"
+	case issues_model.PullRequestStatusMergeable:
+		return "mergeable"
+	case issues_model.PullRequestStatusManuallyMerged:
+		return "manually_merged"
+	case issues_model.PullRequestStatusError:
+		return "error"
+	case issues_model.PullRequestStatusEmpty:
+		return "empty"
+	case issues_model.PullRequestStatusAncestor:
+		return "ancestor"
+	}
+	return "unknown"
 }

@@ -5,6 +5,7 @@ package activities
 
 import (
 	"context"
+	"slices"
 
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
@@ -14,8 +15,11 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -70,9 +74,19 @@ func (opts FindNotificationOptions) ToOrders() string {
 // for each watcher, or updates it if already exists
 // receiverID > 0 just send to receiver, else send to all watcher
 // Returns the set of user IDs whose notification rows were created or updated.
-func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, notificationAuthorID, receiverID int64) ([]int64, error) {
+func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, notificationAuthorID, receiverID int64) (_ []int64, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_notify", trace.WithAttributes(
+		attribute.Int64("issue_id", issueID),
+		attribute.Int64("comment_id", commentID),
+		attribute.Int64("notification_author_id", notificationAuthorID),
+		attribute.Int64("notification_receiver_id", receiverID),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
+
 	// init
 	var toNotify container.Set[int64]
+	var issueUnWatches, ignorers []int64
 	notifications, err := db.Find[Notification](ctx, FindNotificationOptions{
 		IssueID: issueID,
 	})
@@ -82,8 +96,16 @@ func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, n
 
 	issue, err := issues_model.GetIssueByID(ctx, issueID)
 	if err != nil {
+		if issues_model.IsErrIssueNotExist(err) {
+			outcome = "skipped_issue_gone"
+		}
 		return nil, err
 	}
+	span.SetAttributes(
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("issue_poster_id", issue.PosterID),
+	)
 
 	if receiverID > 0 {
 		toNotify = make(container.Set[int64], 1)
@@ -124,7 +146,7 @@ func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, n
 		// don't notify user who cause notification
 		delete(toNotify, notificationAuthorID)
 		// explicit unwatch on issue
-		issueUnWatches, err := issues_model.GetIssueWatchersIDs(ctx, issueID, false)
+		issueUnWatches, err = issues_model.GetIssueWatchersIDs(ctx, issueID, false)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +156,7 @@ func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, n
 	}
 
 	// muting the repository outranks every other source, including mentions
-	ignorers, err := repo_model.GetRepoIgnorersIDs(ctx, issue.RepoID)
+	ignorers, err = repo_model.GetRepoIgnorersIDs(ctx, issue.RepoID)
 	if err != nil {
 		return nil, err
 	}
@@ -146,25 +168,36 @@ func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, n
 		return nil, err
 	}
 
+	span.SetAttributes(
+		attribute.Int64("notify_candidates", int64(len(toNotify))),
+		attribute.Int64("notify_repo_ignorers", int64(len(ignorers))),
+		attribute.Int64("notify_issue_unwatchers", int64(len(issueUnWatches))),
+	)
+
 	// notify
 	notifiedIDs := make([]int64, 0, len(toNotify))
+	skippedMissingUser, skippedBot, skippedNoAccess := 0, 0, 0
 	for userID := range toNotify {
 		issue.Repo.Units = nil
 		user, err := user_model.GetUserByID(ctx, userID)
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
+				skippedMissingUser++
 				continue
 			}
 
 			return nil, err
 		}
 		if user.IsTypeBot() {
+			skippedBot++
 			continue
 		}
 		if issue.IsPull && !access_model.CheckRepoUnitUser(ctx, issue.Repo, user, unit.TypePullRequests) {
+			skippedNoAccess++
 			continue
 		}
 		if !issue.IsPull && !access_model.CheckRepoUnitUser(ctx, issue.Repo, user, unit.TypeIssues) {
+			skippedNoAccess++
 			continue
 		}
 
@@ -182,6 +215,16 @@ func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, n
 		}
 		notifiedIDs = append(notifiedIDs, userID)
 	}
+	span.SetAttributes(
+		attribute.Int64("notified_count", int64(len(notifiedIDs))),
+		attribute.Int64("notify_skipped_missing_user", int64(skippedMissingUser)),
+		attribute.Int64("notify_skipped_bot", int64(skippedBot)),
+		attribute.Int64("notify_skipped_no_access", int64(skippedNoAccess)),
+		attribute.Int64("notified_repo_ignorers", int64(countIn(notifiedIDs, ignorers))),
+		attribute.Int64("notified_issue_unwatchers", int64(countIn(notifiedIDs, issueUnWatches))),
+		attribute.Bool("notified_includes_author", slices.Contains(notifiedIDs, notificationAuthorID)),
+	)
+	outcome = "notified"
 	return notifiedIDs, nil
 }
 
@@ -500,4 +543,15 @@ func (nl NotificationList) LoadIssuePullRequests(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// countIn counts how many of ids are among others.
+func countIn(ids, others []int64) int {
+	n := 0
+	for _, id := range ids {
+		if slices.Contains(others, id) {
+			n++
+		}
+	}
+	return n
 }

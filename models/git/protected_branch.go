@@ -18,9 +18,12 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/glob"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -124,103 +127,135 @@ func (protectBranch *ProtectedBranch) LoadRepo(ctx context.Context) (err error) 
 	return err
 }
 
+// startBranchCheck opens the span of one decision about what a user may do on a protected branch.
+func startBranchCheck(ctx context.Context, kind string, pb *ProtectedBranch, userID int64, switchOn, listEnabled, userListed bool, teamIDs []int64, repoWrite bool) (context.Context, trace.Span) {
+	return logika.Tracer.Start(ctx, "branch_protection_check", trace.WithAttributes(
+		attribute.String("branch_check_kind", kind),
+		attribute.Int64("protected_branch_id", pb.ID),
+		attribute.Int64("repo_id", pb.RepoID),
+		attribute.Int64("user_id", userID),
+		attribute.Bool("branch_rule_switch_on", switchOn),
+		attribute.Bool("branch_rule_list_enabled", listEnabled),
+		attribute.Bool("branch_user_listed", userListed),
+		attribute.Int("branch_listed_team_count", len(teamIDs)),
+		attribute.Bool("branch_user_repo_write", repoWrite),
+	))
+}
+
+func endBranchCheck(span trace.Span, allowed bool) bool {
+	span.SetAttributes(attribute.String("outcome", util.Iif(allowed, "allowed", "refused")))
+	span.End()
+	return allowed
+}
+
+// userInListedTeams reports whether the user is in one of the teams; a failed lookup refuses and is recorded on the span.
+func userInListedTeams(ctx context.Context, span trace.Span, userID int64, teamIDs []int64) bool {
+	in, err := organization.IsUserInTeams(ctx, userID, teamIDs)
+	span.SetAttributes(attribute.Bool("branch_user_in_listed_team", in))
+	logika.Fail(span, err)
+	return in
+}
+
 // CanUserPush returns if some user could push to this protected branch
 func (protectBranch *ProtectedBranch) CanUserPush(ctx context.Context, user *user_model.User, permissionInRepo access_model.Permission) bool {
+	listed := slices.Contains(protectBranch.WhitelistUserIDs, user.ID)
+	ctx, span := startBranchCheck(ctx, "push", protectBranch, user.ID, protectBranch.CanPush, protectBranch.EnableWhitelist, listed,
+		protectBranch.WhitelistTeamIDs, permissionInRepo.CanWrite(unit.TypeCode))
 	if !protectBranch.CanPush {
-		return false
+		return endBranchCheck(span, false)
 	}
 
 	if !protectBranch.EnableWhitelist {
-		return permissionInRepo.CanWrite(unit.TypeCode)
+		return endBranchCheck(span, permissionInRepo.CanWrite(unit.TypeCode))
 	}
 
-	if slices.Contains(protectBranch.WhitelistUserIDs, user.ID) {
-		return true
+	if listed {
+		return endBranchCheck(span, true)
 	}
 
 	if len(protectBranch.WhitelistTeamIDs) == 0 {
-		return false
+		return endBranchCheck(span, false)
 	}
 
-	in, err := organization.IsUserInTeams(ctx, user.ID, protectBranch.WhitelistTeamIDs)
-	if err != nil {
-		log.Error("IsUserInTeams: %v", err)
-		return false
-	}
-	return in
+	return endBranchCheck(span, userInListedTeams(ctx, span, user.ID, protectBranch.WhitelistTeamIDs))
 }
 
 // CanUserForcePush returns if some user could force push to this protected branch
 // Since force-push extends normal push, we also check if user has regular push access
 func (protectBranch *ProtectedBranch) CanUserForcePush(ctx context.Context, user *user_model.User, permissionInRepo access_model.Permission) bool {
+	listed := slices.Contains(protectBranch.ForcePushAllowlistUserIDs, user.ID)
+	ctx, span := startBranchCheck(ctx, "force_push", protectBranch, user.ID, protectBranch.CanForcePush, protectBranch.EnableForcePushAllowlist, listed,
+		protectBranch.ForcePushAllowlistTeamIDs, permissionInRepo.CanWrite(unit.TypeCode))
 	if !protectBranch.CanForcePush {
-		return false
+		return endBranchCheck(span, false)
 	}
 
 	if !protectBranch.EnableForcePushAllowlist {
-		return protectBranch.CanUserPush(ctx, user, permissionInRepo)
+		canPush := protectBranch.CanUserPush(ctx, user, permissionInRepo)
+		span.SetAttributes(attribute.Bool("branch_user_can_push", canPush))
+		return endBranchCheck(span, canPush)
 	}
 
-	if slices.Contains(protectBranch.ForcePushAllowlistUserIDs, user.ID) {
-		return protectBranch.CanUserPush(ctx, user, permissionInRepo)
+	if listed {
+		canPush := protectBranch.CanUserPush(ctx, user, permissionInRepo)
+		span.SetAttributes(attribute.Bool("branch_user_can_push", canPush))
+		return endBranchCheck(span, canPush)
 	}
 
 	if len(protectBranch.ForcePushAllowlistTeamIDs) == 0 {
-		return false
+		return endBranchCheck(span, false)
 	}
 
-	in, err := organization.IsUserInTeams(ctx, user.ID, protectBranch.ForcePushAllowlistTeamIDs)
-	if err != nil {
-		log.Error("IsUserInTeams: %v", err)
-		return false
+	in := userInListedTeams(ctx, span, user.ID, protectBranch.ForcePushAllowlistTeamIDs)
+	if !in {
+		return endBranchCheck(span, false)
 	}
-	return in && protectBranch.CanUserPush(ctx, user, permissionInRepo)
+	canPush := protectBranch.CanUserPush(ctx, user, permissionInRepo)
+	span.SetAttributes(attribute.Bool("branch_user_can_push", canPush))
+	return endBranchCheck(span, canPush)
 }
 
 // IsUserMergeWhitelisted checks if some user is whitelisted to merge to this branch
 func IsUserMergeWhitelisted(ctx context.Context, protectBranch *ProtectedBranch, userID int64, permissionInRepo access_model.Permission) bool {
+	listed := slices.Contains(protectBranch.MergeWhitelistUserIDs, userID)
+	ctx, span := startBranchCheck(ctx, "merge", protectBranch, userID, true, protectBranch.EnableMergeWhitelist, listed,
+		protectBranch.MergeWhitelistTeamIDs, permissionInRepo.CanWrite(unit.TypeCode))
 	if !protectBranch.EnableMergeWhitelist {
 		// Then we need to fall back on whether the user has write permission
-		return permissionInRepo.CanWrite(unit.TypeCode)
+		return endBranchCheck(span, permissionInRepo.CanWrite(unit.TypeCode))
 	}
 
-	if slices.Contains(protectBranch.MergeWhitelistUserIDs, userID) {
-		return true
+	if listed {
+		return endBranchCheck(span, true)
 	}
 
 	if len(protectBranch.MergeWhitelistTeamIDs) == 0 {
-		return false
+		return endBranchCheck(span, false)
 	}
 
-	in, err := organization.IsUserInTeams(ctx, userID, protectBranch.MergeWhitelistTeamIDs)
-	if err != nil {
-		log.Error("IsUserInTeams: %v", err)
-		return false
-	}
-	return in
+	return endBranchCheck(span, userInListedTeams(ctx, span, userID, protectBranch.MergeWhitelistTeamIDs))
 }
 
 // CanBypassBranchProtection reports whether the user can bypass branch protection checks (status checks, approvals, protected files)
 // Either a repo admin (when not blocked) or a user/team on the bypass allowlist can bypass.
 func CanBypassBranchProtection(ctx context.Context, protectBranch *ProtectedBranch, user *user_model.User, isRepoAdmin bool) bool {
-	if isRepoAdmin && !protectBranch.BlockAdminMergeOverride {
-		return true
+	listed := slices.Contains(protectBranch.BypassAllowlistUserIDs, user.ID)
+	switchOn := isRepoAdmin && !protectBranch.BlockAdminMergeOverride
+	ctx, span := startBranchCheck(ctx, "bypass", protectBranch, user.ID, switchOn, protectBranch.EnableBypassAllowlist, listed,
+		protectBranch.BypassAllowlistTeamIDs, false)
+	if switchOn {
+		return endBranchCheck(span, true)
 	}
 	if !protectBranch.EnableBypassAllowlist {
-		return false
+		return endBranchCheck(span, false)
 	}
-	if slices.Contains(protectBranch.BypassAllowlistUserIDs, user.ID) {
-		return true
+	if listed {
+		return endBranchCheck(span, true)
 	}
 	if len(protectBranch.BypassAllowlistTeamIDs) == 0 {
-		return false
+		return endBranchCheck(span, false)
 	}
-	in, err := organization.IsUserInTeams(ctx, user.ID, protectBranch.BypassAllowlistTeamIDs)
-	if err != nil {
-		log.Error("IsUserInTeams failed: userID=%d, repoID=%d, allowlistTeamIDs=%v, err=%v", user.ID, protectBranch.RepoID, protectBranch.BypassAllowlistTeamIDs, err)
-		return false
-	}
-	return in
+	return endBranchCheck(span, userInListedTeams(ctx, span, user.ID, protectBranch.BypassAllowlistTeamIDs))
 }
 
 // IsUserOfficialReviewer check if user is official reviewer for the branch (counts towards required approvals)
@@ -376,8 +411,24 @@ type WhitelistOptions struct {
 // This function also performs check if whitelist user and team's IDs have been changed
 // to avoid unnecessary whitelist delete and regenerate.
 func UpdateProtectBranch(ctx context.Context, repo *repo_model.Repository, protectBranch *ProtectedBranch, opts WhitelistOptions) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "protected_branch_save", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("protected_branch_id", protectBranch.ID),
+		attribute.Bool("protected_branch_is_new", protectBranch.ID == 0),
+		attribute.Int("branch_whitelist_requested_users", len(opts.UserIDs)+len(opts.ForcePushUserIDs)+len(opts.MergeUserIDs)+len(opts.ApprovalsUserIDs)+len(opts.BypassUserIDs)),
+		attribute.Int("branch_whitelist_requested_teams", len(opts.TeamIDs)+len(opts.ForcePushTeamIDs)+len(opts.MergeTeamIDs)+len(opts.ApprovalsTeamIDs)+len(opts.BypassTeamIDs)),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	err = repo.MustNotBeArchived()
 	if err != nil {
+		outcome = "refused_archived"
 		return err
 	}
 
@@ -445,6 +496,10 @@ func UpdateProtectBranch(ctx context.Context, repo *repo_model.Repository, prote
 		return err
 	}
 	protectBranch.BypassAllowlistTeamIDs = whitelist
+	span.SetAttributes(
+		attribute.Int("branch_whitelist_stored_users", len(protectBranch.WhitelistUserIDs)+len(protectBranch.ForcePushAllowlistUserIDs)+len(protectBranch.MergeWhitelistUserIDs)+len(protectBranch.ApprovalsWhitelistUserIDs)+len(protectBranch.BypassAllowlistUserIDs)),
+		attribute.Int("branch_whitelist_stored_teams", len(protectBranch.WhitelistTeamIDs)+len(protectBranch.ForcePushAllowlistTeamIDs)+len(protectBranch.MergeWhitelistTeamIDs)+len(protectBranch.ApprovalsWhitelistTeamIDs)+len(protectBranch.BypassAllowlistTeamIDs)),
+	)
 
 	// Looks like it's a new rule
 	if protectBranch.ID == 0 {
@@ -460,17 +515,22 @@ func UpdateProtectBranch(ctx context.Context, repo *repo_model.Repository, prote
 			protectBranch.Priority = lowestPrio + 1
 		}
 
-		if _, err = db.GetEngine(ctx).Insert(protectBranch); err != nil {
+		n, err := db.GetEngine(ctx).Insert(protectBranch)
+		if err != nil {
 			return fmt.Errorf("Insert: %v", err)
 		}
+		span.SetAttributes(attribute.Int64("protected_branch_id", protectBranch.ID), attribute.Int64("protected_branch_rows_stored", n))
+		outcome = "saved"
 		return nil
 	}
 
 	// update the rule
-	if _, err = db.GetEngine(ctx).ID(protectBranch.ID).AllCols().Update(protectBranch); err != nil {
+	n, err := db.GetEngine(ctx).ID(protectBranch.ID).AllCols().Update(protectBranch)
+	if err != nil {
 		return fmt.Errorf("Update: %v", err)
 	}
-
+	span.SetAttributes(attribute.Int64("protected_branch_rows_stored", n))
+	outcome = "saved"
 	return nil
 }
 
@@ -569,8 +629,21 @@ func updateTeamWhitelist(ctx context.Context, repo *repo_model.Repository, curre
 
 // DeleteProtectedBranch removes ProtectedBranch relation between the user and repository.
 func DeleteProtectedBranch(ctx context.Context, repo *repo_model.Repository, id int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "protected_branch_delete", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("protected_branch_id", id),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	err = repo.MustNotBeArchived()
 	if err != nil {
+		outcome = "refused_archived"
 		return err
 	}
 
@@ -579,12 +652,16 @@ func DeleteProtectedBranch(ctx context.Context, repo *repo_model.Repository, id 
 		ID:     id,
 	}
 
-	if affected, err := db.GetEngine(ctx).Delete(protectedBranch); err != nil {
+	affected, err := db.GetEngine(ctx).Delete(protectedBranch)
+	if err != nil {
 		return err
-	} else if affected != 1 {
+	}
+	span.SetAttributes(attribute.Int64("protected_branch_rows_deleted", affected))
+	if affected != 1 {
+		outcome = "refused_not_found"
 		return fmt.Errorf("delete protected branch ID(%v) failed", id)
 	}
-
+	outcome = "deleted"
 	return nil
 }
 

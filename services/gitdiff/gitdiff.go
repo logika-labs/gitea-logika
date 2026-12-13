@@ -35,6 +35,7 @@ import (
 	"gitea.dev/modules/htmlutil"
 	"gitea.dev/modules/lfs"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/svg"
@@ -44,6 +45,8 @@ import (
 
 	"github.com/alecthomas/chroma/v2"
 	"github.com/sergi/go-diff/diffmatchpatch"
+	otelattr "go.opentelemetry.io/otel/attribute"
+	otelTrace "go.opentelemetry.io/otel/trace"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/transform"
 )
@@ -1387,11 +1390,23 @@ func GetDiffForAPI(ctx context.Context, gitRepo *git.Repository, opts *DiffOptio
 	return diff, err
 }
 
-func GetDiffForRender(ctx context.Context, repoLink string, gitRepo *git.Repository, opts *DiffOptions, files ...string) (*Diff, error) {
+func GetDiffForRender(ctx context.Context, repoLink string, gitRepo *git.Repository, opts *DiffOptions, files ...string) (_ *Diff, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "diff_render", otelTrace.WithAttributes(
+		otelattr.String("diff_before_commit", opts.BeforeCommitID),
+		otelattr.String("diff_after_commit", opts.AfterCommitID),
+		otelattr.Int("diff_files_requested", len(files)),
+		otelattr.Bool("diff_skip_to_set", opts.SkipTo != ""),
+	))
+	defer func() {
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	diff, beforeCommit, afterCommit, err := getDiffBasic(ctx, gitRepo, opts, files...)
 	if err != nil {
 		return nil, err
 	}
+	recordRenderedDiff(ctx, span, gitRepo, opts, diff, len(files))
 
 	startTime := time.Now()
 
@@ -1734,4 +1749,39 @@ func GetWhitespaceFlag(whitespaceBehavior string) gitcmd.TrustedCmdArgs {
 		return flag
 	}
 	return nil
+}
+
+// recordRenderedDiff puts the figures the page shows beside git's own count of the same range, taken apart from the
+// parser: the files, additions and deletions of what the parser produced, and `git diff --shortstat` over the range.
+// The two are only comparable when nothing was left out on purpose: no requested files, no skip, no truncated file.
+func recordRenderedDiff(ctx context.Context, span otelTrace.Span, gitRepo *git.Repository, opts *DiffOptions, diff *Diff, filesRequested int) {
+	additions, deletions, truncatedFiles := 0, 0, 0
+	for _, f := range diff.Files {
+		additions += f.Addition
+		deletions += f.Deletion
+		if f.IsIncomplete {
+			truncatedFiles++
+		}
+	}
+	span.SetAttributes(
+		otelattr.Int("diff_files", len(diff.Files)),
+		otelattr.Int("diff_additions", additions),
+		otelattr.Int("diff_deletions", deletions),
+		otelattr.Bool("diff_incomplete", diff.IsIncomplete),
+		otelattr.Int("diff_truncated_files", truncatedFiles),
+	)
+	if filesRequested > 0 || opts.SkipTo != "" || diff.IsIncomplete || truncatedFiles > 0 {
+		return
+	}
+	stat, err := GetDiffShortStat(ctx, gitRepo, &opts.DiffCommonOptions)
+	if err != nil {
+		span.SetAttributes(otelattr.Bool("diff_stat_failed", true))
+		log.Warn("diff_render: GetDiffShortStat: %v", err)
+		return
+	}
+	span.SetAttributes(
+		otelattr.Int("diff_stat_files", stat.NumFiles),
+		otelattr.Int("diff_stat_additions", stat.TotalAddition),
+		otelattr.Int("diff_stat_deletions", stat.TotalDeletion),
+	)
 }

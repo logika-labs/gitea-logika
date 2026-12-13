@@ -4,6 +4,7 @@
 package common
 
 import (
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strings"
 
@@ -44,6 +45,7 @@ func MaintenanceModeHandler() func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			maintenanceMode := setting.Config().Instance.MaintenanceMode.Value(req.Context())
 			if maintenanceMode.IsActive() && !isMaintenanceModeAllowedRequest(req) {
+				recordRefusal(req.Context(), "refused_maintenance", http.StatusServiceUnavailable, attribute.Bool("maintenance_mode_active", true))
 				renderServiceUnavailable(resp, req)
 				return
 			}

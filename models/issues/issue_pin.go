@@ -10,8 +10,12 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type IssuePin struct {
@@ -58,15 +62,29 @@ func GetIssuePinsByIssueIDs(ctx context.Context, issueIDs []int64) ([]IssuePin, 
 }
 
 // Pin pins a Issue
-func PinIssue(ctx context.Context, issue *Issue, user *user_model.User) error {
+func PinIssue(ctx context.Context, issue *Issue, user *user_model.User) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_pin", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("user_id", doerIDOf(user)),
+		attribute.String("issue_pin_action", "pin"),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		pinnedIssuesNum, err := getPinnedIssuesNum(ctx, issue.RepoID, issue.IsPull)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(
+			attribute.Int64("issue_pins_before", int64(pinnedIssuesNum)),
+			attribute.Int64("issue_pins_max", int64(setting.Repository.Issue.MaxPinned)),
+		)
 
 		// Check if the maximum allowed Pins reached
 		if pinnedIssuesNum >= setting.Repository.Issue.MaxPinned {
+			outcome = "refused_max_pinned"
 			return ErrIssueMaxPinReached
 		}
 
@@ -91,12 +109,28 @@ func PinIssue(ctx context.Context, issue *Issue, user *user_model.User) error {
 			Repo:  issue.Repo,
 			Issue: issue,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		if n, countErr := getPinnedIssuesNum(ctx, issue.RepoID, issue.IsPull); countErr == nil {
+			span.SetAttributes(attribute.Int64("issue_pins_after", int64(n)))
+		}
+		outcome = "pinned"
+		return nil
 	})
 }
 
 // UnpinIssue unpins a Issue
-func UnpinIssue(ctx context.Context, issue *Issue, user *user_model.User) error {
+func UnpinIssue(ctx context.Context, issue *Issue, user *user_model.User) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_pin", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("user_id", doerIDOf(user)),
+		attribute.String("issue_pin_action", "unpin"),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		// This sets the Pin for all Issues that come after the unpined Issue to the correct value
 		cnt, err := db.GetEngine(ctx).Where("issue_id=?", issue.ID).Delete(new(IssuePin))
@@ -104,6 +138,7 @@ func UnpinIssue(ctx context.Context, issue *Issue, user *user_model.User) error 
 			return err
 		}
 		if cnt == 0 {
+			outcome = "skipped_not_pinned"
 			return nil
 		}
 
@@ -114,7 +149,14 @@ func UnpinIssue(ctx context.Context, issue *Issue, user *user_model.User) error 
 			Repo:  issue.Repo,
 			Issue: issue,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		if n, countErr := db.GetEngine(ctx).Where("issue_id = ?", issue.ID).Count(new(IssuePin)); countErr == nil {
+			span.SetAttributes(attribute.Int64("issue_pin_rows_after", n))
+		}
+		outcome = "unpinned"
+		return nil
 	})
 }
 

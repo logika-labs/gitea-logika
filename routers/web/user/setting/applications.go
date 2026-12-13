@@ -5,6 +5,7 @@
 package setting
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -12,12 +13,16 @@ import (
 	auth_model "gitea.dev/models/auth"
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -70,6 +75,16 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 		return
 	}
 
+	_, span := logika.Tracer.Start(ctx, "web_access_token_create", trace.WithAttributes(
+		attribute.Int64("token_owner_id", owner.ID),
+		attribute.Bool("token_created_by_owner", ctx.Doer != nil && ctx.Doer.ID == owner.ID),
+	))
+	outcome := "refused"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	_ = ctx.Req.ParseForm()
 	var scopeNames []string
 	const accessTokenScopePrefix = "scope-"
@@ -81,10 +96,14 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 
 	scope, err := auth_model.AccessTokenScope(strings.Join(scopeNames, ",")).Normalize()
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("GetScope", err)
 		return
 	}
+	span.SetAttributes(attribute.String("token_scope_requested", string(scope)))
 	if !scope.HasPermissionScope() {
+		outcome = "refused_no_permission_scope"
 		ctx.JSONError(ctx.Tr("settings.at_least_one_permission"))
 		return
 	}
@@ -97,10 +116,13 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 
 	exist, err := auth_model.AccessTokenByNameExists(ctx, t)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("AccessTokenByNameExists", err)
 		return
 	}
 	if exist {
+		outcome = "refused_name_taken"
 		ctx.JSONErrorWithField(ctx.Tr("settings.generate_token_name_duplicate", t.Name), "name")
 		return
 	}
@@ -109,27 +131,39 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 	// drop the public-only restriction. Web routes accept basic-auth PATs/OAuth tokens too, so this
 	// must mirror the REST API guard in routers/api/v1/user/app.go.
 	apiTokenScope, hasApiTokenScope := ctx.Data["ApiTokenScope"].(auth_model.AccessTokenScope)
+	span.SetAttributes(attribute.Bool("authenticating_token_present", hasApiTokenScope))
 	if hasApiTokenScope {
+		span.SetAttributes(attribute.String("authenticating_token_scope", string(apiTokenScope)))
 		hasScope, err := apiTokenScope.CanCreateChildScope(t.Scope)
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("CanCreateChildScope", err)
 			return
 		}
+		span.SetAttributes(attribute.Bool("token_scope_child_allowed", hasScope))
 		if !hasScope {
+			outcome = "refused_scope_escalation"
 			ctx.HTTPError(http.StatusForbidden, "cannot create an access token with a broader scope than the authenticating token")
 			return
 		}
 		if t.Scope, err = t.Scope.EnforcePublicOnlyFrom(apiTokenScope); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("EnforcePublicOnlyFrom", err)
 			return
 		}
 	}
 
+	span.SetAttributes(attribute.String("token_scope_stored", string(t.Scope)))
 	if err := auth_model.NewAccessToken(ctx, t); err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("NewAccessToken", err)
 		return
 	}
 
+	outcome = "created"
 	audit.Record(ctx, audit_model.UserAccessTokenAdd, owner, "token", t.Name, "token_scope", t.Scope)
 
 	panel := NewAccessTokensPanel(ctx, owner, ctx.Link)
@@ -138,6 +172,8 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 	}
 	panel.NewTokenValue = t.Token
 	if err := ctx.Render.HTML(ctx.Resp, http.StatusOK, tplAccessTokens, panel, ctx.TemplateContext); err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("Render", err)
 	}
 }
@@ -153,12 +189,31 @@ func DeleteApplication(ctx *context.Context) {
 }
 
 func DeleteAccessToken(ctx *context.Context, owner *user_model.User) {
+	_, span := logika.Tracer.Start(ctx, "web_access_token_delete", trace.WithAttributes(
+		attribute.Int64("token_owner_id", owner.ID),
+		attribute.Int64("token_id", ctx.FormInt64("id")),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	t, err := auth_model.GetAccessTokenByID(ctx, ctx.FormInt64("id"), owner.ID)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			outcome = "refused_not_found"
+		} else {
+			logika.Fail(span, err)
+		}
 		ctx.Flash.Error("GetAccessTokenByID: " + err.Error())
 	} else if err := auth_model.DeleteAccessTokenByID(ctx, t.ID, owner.ID); err != nil {
+		logika.Fail(span, err)
 		ctx.Flash.Error("DeleteAccessTokenByID: " + err.Error())
 	} else {
+		outcome = "deleted"
+		_, stillThere := auth_model.GetAccessTokenByID(ctx, t.ID, owner.ID)
+		span.SetAttributes(attribute.Bool("token_remaining", stillThere == nil))
 		audit.Record(ctx, audit_model.UserAccessTokenRemove, owner, "token", t.Name)
 
 		ctx.Flash.Success(ctx.Tr("settings.delete_token_success"))

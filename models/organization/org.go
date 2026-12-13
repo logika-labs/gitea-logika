@@ -6,6 +6,7 @@ package organization
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,10 +15,13 @@ import (
 	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -303,18 +307,42 @@ func (org *Organization) AnyRepoUnitPermission(ctx context.Context, doer *user_m
 
 // CreateOrganization creates record of a new organization.
 func CreateOrganization(ctx context.Context, org *Organization, owner *user_model.User) (err error) {
-	if !owner.CanCreateOrganization() {
+	canCreate := owner.CanCreateOrganization()
+	ctx, span := logika.Tracer.Start(ctx, "org_create", trace.WithAttributes(
+		attribute.Int64("user_id", owner.ID),
+		attribute.Bool("org_owner_can_create", canCreate),
+		attribute.Bool("org_owner_is_site_admin", owner.IsAdmin),
+		attribute.Int("org_name_length", len(org.Name)),
+	))
+	outcome := "failed"
+	defer func() {
+		if errors.Is(err, ErrUserNotAllowedCreateOrg{}) {
+			outcome = "refused_not_allowed"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+	if !canCreate {
 		return ErrUserNotAllowedCreateOrg{}
 	}
 
-	if err = user_model.IsUsableUsername(org.Name); err != nil {
-		return err
+	nameErr := user_model.IsUsableUsername(org.Name)
+	span.SetAttributes(attribute.Bool("org_name_usable", nameErr == nil))
+	if nameErr != nil {
+		outcome = "refused_name_unusable"
+		return nameErr
 	}
 
 	isExist, err := user_model.IsUserExist(ctx, 0, org.Name)
 	if err != nil {
 		return err
-	} else if isExist {
+	}
+	span.SetAttributes(attribute.Bool("org_name_taken", isExist))
+	if isExist {
+		outcome = "refused_name_taken"
 		return user_model.ErrUserAlreadyExist{Name: org.Name}
 	}
 
@@ -331,7 +359,7 @@ func CreateOrganization(ctx context.Context, org *Organization, owner *user_mode
 	org.NumMembers = 1
 	org.Type = user_model.UserTypeOrganization
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		if err = user_model.DeleteUserRedirect(ctx, org.Name); err != nil {
 			return err
 		}
@@ -395,6 +423,24 @@ func CreateOrganization(ctx context.Context, org *Organization, owner *user_mode
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	members, memberErr := countOrgMemberRows(ctx, org.ID)
+	logika.Fail(span, memberErr)
+	span.SetAttributes(
+		attribute.Int64("org_id", org.ID),
+		attribute.Int64("org_num_members_stored", int64(org.NumMembers)),
+		attribute.Int64("org_member_rows", members),
+		attribute.Int64("org_num_teams_stored", int64(org.NumTeams)),
+	)
+	outcome = "created"
+	return nil
+}
+
+// countOrgMemberRows counts the org_user rows of an organization, apart from the counter kept on the organization.
+func countOrgMemberRows(ctx context.Context, orgID int64) (int64, error) {
+	return db.GetEngine(ctx).Where("org_id = ?", orgID).Count(&OrgUser{})
 }
 
 // GetOrgByName returns organization by given name.
@@ -513,16 +559,32 @@ func ChangeOrgUserStatus(ctx context.Context, orgID, uid int64, public bool) err
 }
 
 // AddOrgUser adds new user to given organization.
-func AddOrgUser(ctx context.Context, orgID, uid int64) error {
+func AddOrgUser(ctx context.Context, orgID, uid int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "org_member_add", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("user_id", uid),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		logika.Fail(span, err)
+		span.End()
+	}()
 	isAlreadyMember, err := IsOrganizationMember(ctx, orgID, uid)
-	if err != nil || isAlreadyMember {
+	if err != nil {
 		return err
 	}
+	if isAlreadyMember {
+		outcome = "skipped_already_member"
+		span.SetAttributes(attribute.Bool("org_member_was_member", true))
+		return nil
+	}
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		// check in transaction
 		isAlreadyMember, err = IsOrganizationMember(ctx, orgID, uid)
 		if err != nil || isAlreadyMember {
+			outcome = "skipped_already_member"
 			return err
 		}
 
@@ -537,8 +599,22 @@ func AddOrgUser(ctx context.Context, orgID, uid int64) error {
 		} else if _, err = db.Exec(ctx, "UPDATE `user` SET num_members = num_members + 1 WHERE id = ?", orgID); err != nil {
 			return err
 		}
+		outcome = "added"
 		return nil
 	})
+	if err != nil || outcome != "added" {
+		return err
+	}
+	var stored int64
+	if _, err = db.GetEngine(ctx).Table("user").Where("id = ?", orgID).Cols("num_members").Get(&stored); err != nil {
+		return err
+	}
+	rows, err := countOrgMemberRows(ctx, orgID)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("org_num_members_stored", stored), attribute.Int64("org_member_rows", rows))
+	return nil
 }
 
 // GetOrgByID returns the user object by given ID if exists.

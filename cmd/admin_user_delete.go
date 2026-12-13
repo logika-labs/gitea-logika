@@ -7,6 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"gitea.dev/modules/util"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"strings"
 
 	user_model "gitea.dev/models/user"
@@ -41,13 +44,13 @@ func microcmdUserDelete() *cli.Command {
 				Usage: "Purge user, all their repositories, organizations and comments",
 			},
 		},
-		Action: runDeleteUser,
+		Action: tracedCommand("user_delete", runDeleteUser),
 	}
 }
 
 func runDeleteUser(ctx context.Context, c *cli.Command) error {
 	if !c.IsSet("id") && !c.IsSet("username") && !c.IsSet("email") {
-		return errors.New("You must provide the id, username or email of a user to delete")
+		return refuseCommand(ctx, "no_selector", errors.New("You must provide the id, username or email of a user to delete"))
 	}
 
 	if !setting.IsInTesting {
@@ -72,13 +75,17 @@ func runDeleteUser(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("user_id", user.ID), attribute.Bool("admin_purge", c.Bool("purge")))
 	if c.IsSet("username") && user.LowerName != strings.ToLower(strings.TrimSpace(c.String("username"))) {
-		return fmt.Errorf("the user %s who has email %s does not match the provided username %s", user.Name, c.String("email"), c.String("username"))
+		return refuseCommand(ctx, "selector_mismatch", fmt.Errorf("the user %s who has email %s does not match the provided username %s", user.Name, c.String("email"), c.String("username")))
 	}
 
 	if c.IsSet("id") && user.ID != c.Int64("id") {
-		return fmt.Errorf("the user %s does not match the provided id %d", user.Name, c.Int64("id"))
+		return refuseCommand(ctx, "selector_mismatch", fmt.Errorf("the user %s does not match the provided id %d", user.Name, c.Int64("id")))
 	}
 
-	return user_service.DeleteUser(ctx, user, c.Bool("purge"))
+	err = user_service.DeleteUser(ctx, user, c.Bool("purge"))
+	_, errAfter := user_model.GetUserByID(ctx, user.ID)
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("admin_user_remaining", util.Iif[int64](errAfter == nil, 1, 0)))
+	return err
 }

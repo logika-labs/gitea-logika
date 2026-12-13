@@ -10,8 +10,11 @@ import (
 
 	"gitea.dev/models/db"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -80,13 +83,48 @@ func GetReviewState(ctx context.Context, userID, pullID int64, commitSHA string)
 
 // UpdateReviewState updates the given review inside the database, regardless of whether it existed before or not
 // The given map of files with their viewed state will be merged with the previous review, if present
-func UpdateReviewState(ctx context.Context, userID, pullID int64, commitSHA string, updatedFiles map[string]ViewedState) (*ReviewState, error) {
+func UpdateReviewState(ctx context.Context, userID, pullID int64, commitSHA string, updatedFiles map[string]ViewedState) (_ *ReviewState, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "pull_review_state_update", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.Int64("pull_request_id", pullID),
+		attribute.String("git_commit_sha", commitSHA),
+		attribute.Int64("review_files_requested", int64(len(updatedFiles))),
+	))
+	returned := false
+	defer func() {
+		outcome := "error"
+		if err == nil {
+			outcome = "updated"
+			span.SetAttributes(attribute.Bool("review_state_returned", returned))
+			stored := &ReviewState{}
+			if has, getErr := db.GetEngine(ctx).Where("user_id = ? AND pull_id = ? AND commit_sha = ?", userID, pullID, commitSHA).Get(stored); getErr == nil {
+				missing := 0
+				for name, state := range updatedFiles {
+					if stored.UpdatedFiles[name] != state {
+						missing++
+					}
+				}
+				span.SetAttributes(
+					attribute.Bool("review_state_stored", has),
+					attribute.Int64("review_files_stored", int64(len(stored.UpdatedFiles))),
+					attribute.Int64("review_files_not_stored", int64(missing)),
+				)
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	log.Trace("Updating review for user %d, repo %d, commit %s with the updated files %v.", userID, pullID, commitSHA, updatedFiles)
 
 	review, exists, err := GetReviewState(ctx, userID, pullID, commitSHA)
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Bool("review_state_existed", exists))
 
 	if exists {
 		review.UpdatedFiles = mergeFiles(review.UpdatedFiles, updatedFiles)
@@ -95,6 +133,7 @@ func UpdateReviewState(ctx context.Context, userID, pullID int64, commitSHA stri
 
 		// Overwrite the viewed files of the previous review if present
 	} else if previousReview != nil {
+		span.SetAttributes(attribute.Bool("review_state_carried_from_previous", true))
 		review.UpdatedFiles = mergeFiles(previousReview.UpdatedFiles, updatedFiles)
 	} else {
 		review.UpdatedFiles = updatedFiles
@@ -109,6 +148,7 @@ func UpdateReviewState(ctx context.Context, userID, pullID int64, commitSHA stri
 	}
 	log.Trace("Updating already existing review with ID %d (user %d, repo %d, commit %s) with the updated files %v.", review.ID, userID, pullID, commitSHA, review.UpdatedFiles)
 	_, err = engine.ID(review.ID).Cols("updated_files").Update(review)
+	returned = true
 	return review, err
 }
 

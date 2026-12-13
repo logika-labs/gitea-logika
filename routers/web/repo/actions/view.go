@@ -32,6 +32,7 @@ import (
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/storage"
 	api "gitea.dev/modules/structs"
@@ -43,6 +44,9 @@ import (
 	"gitea.dev/routers/common"
 	actions_service "gitea.dev/services/actions"
 	context_module "gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func findCurrentJobByPathParam(ctx *context_module.Context, jobs []*actions_model.ActionRunJob) (job *actions_model.ActionRunJob, hasPathParam bool) {
@@ -60,6 +64,25 @@ func findCurrentJobByPathParam(ctx *context_module.Context, jobs []*actions_mode
 
 func getCurrentRunByPathParam(ctx *context_module.Context) (run *actions_model.ActionRun) {
 	var err error
+	_, span := logika.Tracer.Start(ctx, "actions_run_lookup", trace.WithAttributes(
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Bool("actions_run_latest_requested", ctx.PathParam("run") == "latest"),
+		attribute.Int64("actions_run_id_requested", ctx.PathParamInt64("run")),
+	))
+	defer func() {
+		outcome := "found"
+		switch {
+		case errors.Is(err, util.ErrNotExist):
+			outcome = "refused_not_found"
+		case err != nil:
+			outcome = "failed"
+			logika.Fail(span, err)
+		default:
+			span.SetAttributes(attribute.Int64("actions_run_id", run.ID), attribute.Int64("actions_run_repo_id", run.RepoID))
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	// if run param is "latest", get the latest run id
 	if ctx.PathParam("run") == "latest" {
 		run, err = actions_model.GetLatestRun(ctx, ctx.Repo.Repository.ID)
@@ -562,6 +585,27 @@ func ViewPost(ctx *context_module.Context) {
 	ctx.JSON(http.StatusOK, resp)
 }
 
+// traceRunView records, as a moment, what a run page shows beside what the run row and the viewer's permission say.
+func traceRunView(ctx *context_module.Context, run *actions_model.ActionRun, resp *ViewResponse, isLatestAttempt bool) {
+	shown := resp.State.Run
+	_, span := logika.Tracer.Start(ctx, "actions_run_view", trace.WithAttributes(
+		attribute.Int64("actions_run_id", run.ID),
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Bool("actions_view_is_latest_attempt", isLatestAttempt),
+		attribute.Bool("actions_view_viewer_can_write", ctx.Repo.Permission.CanWrite(unit.TypeActions)),
+		attribute.String("actions_view_status", shown.Status),
+		attribute.Bool("actions_view_done", shown.Done),
+		attribute.String("actions_run_status_stored", run.Status.String()),
+		attribute.Bool("actions_run_need_approval_stored", run.IsAwaitingApproval()),
+		attribute.Bool("actions_view_can_cancel", shown.CanCancel),
+		attribute.Bool("actions_view_can_approve", shown.CanApprove),
+		attribute.Bool("actions_view_can_rerun", shown.CanRerun),
+		attribute.Bool("actions_view_can_delete_artifact", shown.CanDeleteArtifact),
+		attribute.Int("actions_view_jobs_shown", len(shown.Jobs)),
+	))
+	span.End()
+}
+
 func fillViewRunResponseSummary(ctx *context_module.Context, resp *ViewResponse, run *actions_model.ActionRun, attempt *actions_model.ActionRunAttempt, jobs []*actions_model.ActionRunJob) {
 	resp.State.Run.RepoID = ctx.Repo.Repository.ID
 	resp.State.Run.Index = run.Index
@@ -632,6 +676,8 @@ func fillViewRunResponseSummary(ctx *context_module.Context, resp *ViewResponse,
 			CallUses:         v.CallUses,
 		})
 	}
+
+	traceRunView(ctx, run, resp, isLatestAttempt)
 
 	attempts, err := actions_model.ListRunAttemptsByRunID(ctx, run.ID)
 	if err != nil {
@@ -1219,8 +1265,34 @@ func ArtifactsDownloadView(ctx *context_module.Context) {
 	if ctx.Written() {
 		return
 	}
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	_, span := logika.Tracer.Start(ctx, "actions_artifact_download", trace.WithAttributes(
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Int64("actions_run_id", run.ID),
+		attribute.Int64("user_id", doerID),
+	))
+	outcome := "served"
+	var found, unconfirmed, otherRepo int
+	var downloadErr error
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("actions_artifacts_found", found),
+			attribute.Int("actions_artifacts_unconfirmed", unconfirmed),
+			attribute.Int("actions_artifacts_other_repo", otherRepo),
+		)
+		logika.Fail(span, downloadErr)
+		span.End()
+	}()
 	resolvedAttemptID, err := resolveArtifactAttemptIDFromQuery(ctx, run)
 	if err != nil {
+		outcome = "refused_attempt_not_found"
+		if !errors.Is(err, util.ErrNotExist) {
+			outcome, downloadErr = "failed", err
+		}
 		ctx.NotFoundOrServerError("resolveArtifactAttemptIDFromQuery", func(err error) bool {
 			return errors.Is(err, util.ErrNotExist)
 		}, err)
@@ -1229,20 +1301,30 @@ func ArtifactsDownloadView(ctx *context_module.Context) {
 	artifactName := ctx.PathParam("artifact_name")
 	artifacts, err := actions_model.GetArtifactsByRunAttemptAndName(ctx, run.ID, resolvedAttemptID, artifactName)
 	if err != nil {
+		outcome, downloadErr = "failed", err
 		ctx.ServerError("GetArtifactsByRunAttemptAndName", err)
 		return
 	}
+	found = len(artifacts)
+	for _, art := range artifacts {
+		if art.RepoID != ctx.Repo.Repository.ID {
+			otherRepo++
+		}
+		if art.Status != actions_model.ArtifactStatusUploadConfirmed {
+			unconfirmed++
+		}
+	}
 	if len(artifacts) == 0 {
+		outcome = "refused_not_found"
 		ctx.HTTPError(http.StatusNotFound, "artifact not found")
 		return
 	}
 
 	// if artifacts status is not uploaded-confirmed, treat it as not found
-	for _, art := range artifacts {
-		if art.Status != actions_model.ArtifactStatusUploadConfirmed {
-			ctx.HTTPError(http.StatusNotFound, "artifact not found")
-			return
-		}
+	if unconfirmed > 0 {
+		outcome = "refused_not_confirmed"
+		ctx.HTTPError(http.StatusNotFound, "artifact not found")
+		return
 	}
 
 	// A v4 Artifact may only contain a single file
@@ -1251,6 +1333,7 @@ func ArtifactsDownloadView(ctx *context_module.Context) {
 	if len(artifacts) == 1 && actions_service.IsArtifactV4(artifacts[0]) {
 		err := actions_service.DownloadArtifactV4(ctx.Base, artifacts[0])
 		if err != nil {
+			outcome, downloadErr = "failed", err
 			ctx.ServerError("DownloadArtifactV4", err)
 			return
 		}
@@ -1293,6 +1376,7 @@ func ArtifactsDownloadView(ctx *context_module.Context) {
 	for _, art := range artifacts {
 		err := writeArtifactToZip(art)
 		if err != nil {
+			outcome, downloadErr = "failed", err
 			ctx.ServerError("writeArtifactToZip", err)
 			return
 		}

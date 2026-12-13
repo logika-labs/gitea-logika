@@ -276,7 +276,11 @@ func (a *AzureBlobStorage) Open(path string) (Object, error) {
 	return obj, nil
 }
 
-func (a *AzureBlobStorage) Save(path string, r io.Reader, _ int64) (int64, error) {
+func (a *AzureBlobStorage) Save(path string, r io.Reader, size int64) (int64, error) {
+	return tracedSave("azureblob", path, size, func() (int64, error) { return a.save(path, r) })
+}
+
+func (a *AzureBlobStorage) save(path string, r io.Reader) (int64, error) {
 	name := a.blobName(path)
 	block := make([]byte, a.blockSize)
 	n, err := util.ReadAtMost(r, block)

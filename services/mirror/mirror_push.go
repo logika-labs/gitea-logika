@@ -74,7 +74,7 @@ func RemovePushMirrorRemote(ctx context.Context, m *repo_model.PushMirror) error
 }
 
 // SyncPushMirror starts the sync of the push mirror and schedules the next run.
-func SyncPushMirror(ctx context.Context, mirrorID int64) bool {
+func syncPushMirror(ctx context.Context, mirrorID int64) bool {
 	log.Trace("SyncPushMirror [mirror: %d]", mirrorID)
 	defer func() {
 		err := recover()

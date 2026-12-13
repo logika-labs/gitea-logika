@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"os"
 	"text/tabwriter"
 
@@ -22,7 +24,7 @@ func newAuthDeleteCommand() *cli.Command {
 		Name:   "delete",
 		Usage:  "Delete specific auth source",
 		Flags:  []cli.Flag{idFlag()},
-		Action: runDeleteAuth,
+		Action: tracedCommand("auth_delete", runDeleteAuth),
 	}
 }
 
@@ -105,5 +107,6 @@ func runDeleteAuth(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("admin_auth_source_id", source.ID))
 	return auth_service.DeleteSource(ctx, source)
 }

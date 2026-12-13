@@ -7,12 +7,17 @@ import (
 	"net/http"
 
 	"gitea.dev/models/db"
+	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/sitemap"
 	"gitea.dev/modules/templates"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -94,6 +99,17 @@ func RenderRepoSearch(ctx *context.Context, opts *RepoSearchOptions) {
 	private := ctx.FormOptionalBool("private")
 	ctx.Data["IsPrivate"] = private
 
+	_, span := logika.Tracer.Start(ctx, "explore_repos", trace.WithAttributes(
+		attribute.Bool("doer_signed_in", ctx.Doer != nil),
+		attribute.Int64("explore_owner_filter_id", opts.OwnerID),
+		attribute.Bool("explore_has_keyword", keyword != ""),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	repos, count, err = repo_model.SearchRepository(ctx, repo_model.SearchRepoOptions{
 		ListOptions: db.ListOptions{
 			Page:     page,
@@ -117,16 +133,42 @@ func RenderRepoSearch(ctx *context.Context, opts *RepoSearchOptions) {
 		IsPrivate:          private,
 	})
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("SearchRepository", err)
 		return
 	}
+	privateWithoutAccess := 0
+	for _, repo := range repos {
+		if !repo.IsPrivate {
+			continue
+		}
+		perm, permErr := access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
+		if permErr != nil {
+			logika.Fail(span, permErr)
+			continue
+		}
+		if !perm.HasAnyUnitAccessOrPublicAccess() {
+			privateWithoutAccess++
+		}
+	}
+	span.SetAttributes(
+		attribute.Int64("explore_total", count),
+		attribute.Int("explore_listed", len(repos)),
+		attribute.Int("explore_page", page),
+		attribute.Int("explore_page_size", opts.PageSize),
+		attribute.Int("explore_listed_private_without_access", privateWithoutAccess),
+		attribute.Bool("explore_is_sitemap", isSitemap),
+	)
 	if isSitemap {
 		m := sitemap.NewSitemap()
 		for _, item := range repos {
 			m.Add(sitemap.URL{URL: item.HTMLURL(), LastMod: item.UpdatedUnix.AsTimePtr()})
 		}
 		ctx.Resp.Header().Set("Content-Type", "text/xml")
+		outcome = "sitemap"
 		if _, err := m.WriteTo(ctx.Resp); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			log.Error("Failed writing sitemap: %v", err)
 		}
 		return
@@ -140,6 +182,7 @@ func RenderRepoSearch(ctx *context.Context, opts *RepoSearchOptions) {
 	pager := context.NewPagerBuilder(ctx).TotalCount(count).PerPageLimit(opts.PageSize).CurPage(page).Build()
 	ctx.Data["Page"] = pager
 
+	outcome = "listed"
 	ctx.HTML(http.StatusOK, opts.TplName)
 }
 

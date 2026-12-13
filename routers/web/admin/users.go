@@ -20,6 +20,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/auth/password"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
@@ -36,6 +37,9 @@ import (
 	"gitea.dev/services/mailer"
 	org_service "gitea.dev/services/org"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -386,6 +390,20 @@ func EditUserPost(ctx *context.Context) {
 	}
 
 	form := web.GetForm[*forms.AdminEditUserForm](ctx)
+	_, span := logika.Tracer.Start(ctx, "admin_user_edit", trace.WithAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.Int64("admin_user_id", ctx.Doer.ID),
+		attribute.Bool("user_was_admin", u.IsAdmin),
+		attribute.Bool("user_was_active", u.IsActive),
+		attribute.Bool("requested_is_admin", form.Admin),
+		attribute.Bool("requested_is_active", form.Active),
+		attribute.Bool("requested_password_change", form.Password != ""),
+	))
+	outcome := "refused"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if ctx.HasError() {
 		ctx.HTML(http.StatusOK, tplUserEdit)
 		return
@@ -412,6 +430,8 @@ func EditUserPost(ctx *context.Context) {
 				ctx.Data["Err_UserName"] = true
 				ctx.RenderWithErrDeprecated(ctx.Tr("user.form.name_chars_not_allowed", form.UserName), tplUserEdit, &form)
 			default:
+				outcome = "error"
+				logika.Fail(span, err)
 				ctx.ServerError("RenameUser", err)
 			}
 			return
@@ -458,6 +478,8 @@ func EditUserPost(ctx *context.Context) {
 			ctx.Flash.Error(err.Error())
 			ctx.Redirect(userLink)
 		default:
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("UpdateUser", err)
 		}
 		return
@@ -473,6 +495,8 @@ func EditUserPost(ctx *context.Context) {
 				ctx.Data["Err_Email"] = true
 				ctx.RenderWithErrDeprecated(ctx.Tr("form.email_invalid"), tplUserEdit, &form)
 			default:
+				outcome = "error"
+				logika.Fail(span, err)
 				ctx.ServerError("AddOrSetPrimaryEmailAddress", err)
 			}
 			return
@@ -509,6 +533,8 @@ func EditUserPost(ctx *context.Context) {
 			ctx.Flash.Error(err.Error())
 			ctx.Redirect(userLink)
 		default:
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("UpdateUser", err)
 		}
 		return
@@ -518,9 +544,22 @@ func EditUserPost(ctx *context.Context) {
 
 	if form.Reset2FA {
 		if _, _, err := auth.DisableTwoFactor(ctx, u.ID); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("auth.DisableTwoFactor", err)
 			return
 		}
+	}
+
+	outcome = "updated"
+	if stored, err := user_model.GetUserByID(ctx, u.ID); err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(
+			attribute.Bool("stored_is_admin", stored.IsAdmin),
+			attribute.Bool("stored_is_active", stored.IsActive),
+			attribute.Int64("admins_remaining", user_model.CountUsers(ctx, &user_model.CountUserFilter{IsAdmin: optional.Some(true)})),
+		)
 	}
 
 	ctx.Flash.Success(ctx.Tr("admin.users.update_profile_success"))
@@ -550,14 +589,27 @@ func ImpersonateUser(ctx *context.Context) {
 
 // DeleteUser response for deleting a user
 func DeleteUser(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "admin_user_delete", trace.WithAttributes(
+		attribute.Int64("admin_user_id", ctx.Doer.ID),
+		attribute.Bool("delete_purge", ctx.FormBool("purge")),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	u, err := user_model.GetUserByID(ctx, ctx.PathParamInt64("userid"))
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("GetUserByID", err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("user_id", u.ID), attribute.Bool("user_is_admin", u.IsAdmin))
 
 	// admin should not delete themself
 	if u.ID == ctx.Doer.ID {
+		outcome = "refused_self"
 		ctx.Flash.Error(ctx.Tr("admin.users.cannot_delete_self"))
 		ctx.Redirect(setting.AppSubURL + "/-/admin/users/" + url.PathEscape(ctx.PathParam("userid")))
 		return
@@ -566,22 +618,33 @@ func DeleteUser(ctx *context.Context) {
 	if err = user_service.DeleteUser(ctx, u, ctx.FormBool("purge")); err != nil {
 		switch {
 		case repo_model.IsErrUserOwnRepos(err):
+			outcome = "refused_owns_repos"
 			ctx.Flash.Error(ctx.Tr("admin.users.still_own_repo"))
 			ctx.Redirect(setting.AppSubURL + "/-/admin/users/" + url.PathEscape(ctx.PathParam("userid")))
 		case org_model.IsErrUserHasOrgs(err):
+			outcome = "refused_has_orgs"
 			ctx.Flash.Error(ctx.Tr("admin.users.still_has_org"))
 			ctx.Redirect(setting.AppSubURL + "/-/admin/users/" + url.PathEscape(ctx.PathParam("userid")))
 		case packages_model.IsErrUserOwnPackages(err):
+			outcome = "refused_owns_packages"
 			ctx.Flash.Error(ctx.Tr("admin.users.still_own_packages"))
 			ctx.Redirect(setting.AppSubURL + "/-/admin/users/" + url.PathEscape(ctx.PathParam("userid")))
 		case user_model.IsErrDeleteLastAdminUser(err):
+			outcome = "refused_last_admin"
 			ctx.Flash.Error(ctx.Tr("auth.last_admin"))
 			ctx.Redirect(setting.AppSubURL + "/-/admin/users/" + url.PathEscape(ctx.PathParam("userid")))
 		default:
+			logika.Fail(span, err)
 			ctx.ServerError("DeleteUser", err)
 		}
 		return
 	}
+	outcome = "deleted"
+	_, existsErr := user_model.GetUserByID(ctx, u.ID)
+	span.SetAttributes(
+		attribute.Bool("user_remaining", existsErr == nil),
+		attribute.Int64("admins_remaining", user_model.CountUsers(ctx, &user_model.CountUserFilter{IsAdmin: optional.Some(true)})),
+	)
 	log.Trace("Account deleted by admin (%s): %s", ctx.Doer.Name, u.Name)
 
 	ctx.Flash.Success(ctx.Tr("admin.users.deletion_success"))

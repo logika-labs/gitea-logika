@@ -11,11 +11,14 @@ import (
 
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -180,9 +183,31 @@ func updateMilestone(ctx context.Context, m *Milestone) error {
 }
 
 // UpdateMilestoneCounters calculates NumIssues, NumClosesIssues and Completeness
-func UpdateMilestoneCounters(ctx context.Context, id int64) error {
+func UpdateMilestoneCounters(ctx context.Context, id int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "milestone_counters_update", trace.WithAttributes(attribute.Int64("milestone_id", id)))
+	defer func() {
+		if err == nil {
+			m := &Milestone{}
+			if has, getErr := db.GetEngine(ctx).ID(id).Get(m); getErr == nil && has {
+				span.SetAttributes(
+					attribute.Int64("repo_id", m.RepoID),
+					attribute.Bool("milestone_is_closed", m.IsClosed),
+					attribute.Int64("milestone_issues_stored", int64(m.NumIssues)),
+					attribute.Int64("milestone_issues_closed_stored", int64(m.NumClosedIssues)),
+					attribute.Int64("milestone_completeness_stored", int64(m.Completeness)),
+				)
+			}
+			if n, countErr := db.GetEngine(ctx).Where("milestone_id = ?", id).Count(new(Issue)); countErr == nil {
+				span.SetAttributes(attribute.Int64("milestone_issues_counted", n))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("milestone_id = ? AND is_closed = ?", id, true).Count(new(Issue)); countErr == nil {
+				span.SetAttributes(attribute.Int64("milestone_issues_closed_counted", n))
+			}
+		}
+		endSpan(span, util.Iif(err == nil, "updated", "error"), err)
+	}()
 	e := db.GetEngine(ctx)
-	_, err := e.ID(id).
+	_, err = e.ID(id).
 		Cols("num_issues", "num_closed_issues").
 		SetExpr("num_issues", builder.Select("count(*)").From("issue").Where(
 			builder.Eq{"milestone_id": id},
@@ -229,7 +254,30 @@ func ChangeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) (er
 	})
 }
 
-func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) error {
+func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "milestone_status_change", trace.WithAttributes(
+		attribute.Int64("milestone_id", m.ID),
+		attribute.Int64("repo_id", m.RepoID),
+		attribute.Bool("milestone_closed_requested", isClosed),
+	))
+	outcome := "error"
+	defer func() {
+		if err == nil {
+			stored := &Milestone{}
+			if has, getErr := db.GetEngine(ctx).ID(m.ID).Cols("is_closed").Get(stored); getErr == nil && has {
+				span.SetAttributes(attribute.Bool("milestone_closed_stored", stored.IsClosed))
+			}
+			repo := &repo_model.Repository{}
+			if has, getErr := db.GetEngine(ctx).ID(m.RepoID).Cols("num_milestones", "num_closed_milestones").Get(repo); getErr == nil && has {
+				span.SetAttributes(attribute.Int64("repo_milestone_counter_closed", int64(repo.NumClosedMilestones)))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("repo_id = ? AND is_closed = ?", m.RepoID, true).Count(new(Milestone)); countErr == nil {
+				span.SetAttributes(attribute.Int64("repo_milestone_rows_closed", n))
+			}
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	m.IsClosed = isClosed
 	if isClosed {
 		m.ClosedDateUnix = timeutil.TimeStampNow()
@@ -240,6 +288,7 @@ func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) err
 		return err
 	}
 	if count < 1 {
+		outcome = "skipped_already_in_state"
 		return nil
 	}
 
@@ -247,14 +296,43 @@ func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) err
 		return err
 	}
 
-	return updateRepoMilestoneNum(ctx, m.RepoID)
+	if err := updateRepoMilestoneNum(ctx, m.RepoID); err != nil {
+		return err
+	}
+	outcome = "changed"
+	return nil
 }
 
 // DeleteMilestoneByRepoID deletes a milestone from a repository.
-func DeleteMilestoneByRepoID(ctx context.Context, repoID, id int64) error {
+func DeleteMilestoneByRepoID(ctx context.Context, repoID, id int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "milestone_delete", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("milestone_id", id),
+	))
+	outcome := "error"
+	defer func() {
+		if outcome == "deleted" {
+			if n, countErr := db.GetEngine(ctx).Where("milestone_id = ?", id).Count(new(Issue)); countErr == nil {
+				span.SetAttributes(attribute.Int64("milestone_issues_remaining", n))
+			}
+			if n, countErr := db.GetEngine(ctx).ID(id).Count(new(Milestone)); countErr == nil {
+				span.SetAttributes(attribute.Int64("milestone_rows_remaining", n))
+			}
+			repo := &repo_model.Repository{}
+			if has, getErr := db.GetEngine(ctx).ID(repoID).Cols("num_milestones", "num_closed_milestones").Get(repo); getErr == nil && has {
+				span.SetAttributes(attribute.Int64("repo_milestone_counter_total", int64(repo.NumMilestones)))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("repo_id = ?", repoID).Count(new(Milestone)); countErr == nil {
+				span.SetAttributes(attribute.Int64("repo_milestone_rows_total", n))
+			}
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	m, err := GetMilestoneByRepoID(ctx, repoID, id)
 	if err != nil {
 		if IsErrMilestoneNotExist(err) {
+			outcome = "skipped_not_found"
 			return nil
 		}
 		return err
@@ -291,6 +369,9 @@ func DeleteMilestoneByRepoID(ctx context.Context, repoID, id int64) error {
 		}
 
 		_, err = db.Exec(ctx, "UPDATE `issue` SET milestone_id = 0 WHERE milestone_id = ?", m.ID)
+		if err == nil {
+			outcome = "deleted"
+		}
 		return err
 	})
 }

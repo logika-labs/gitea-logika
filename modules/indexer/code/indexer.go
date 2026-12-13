@@ -20,10 +20,14 @@ import (
 	"gitea.dev/modules/indexer/code/elasticsearch"
 	"gitea.dev/modules/indexer/code/internal"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
+
 	"gitea.dev/modules/util"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -39,9 +43,18 @@ func init() {
 	globalIndexer.Store(&dummyIndexer)
 }
 
-func index(ctx context.Context, indexer internal.Indexer, repoID int64) error {
+func index(ctx context.Context, indexer internal.Indexer, repoID int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "code_indexer_index_repo", trace.WithAttributes(attribute.Int64("repo_id", repoID)))
+	defer span.End()
+	outcome, updates, deletes := "indexed", 0, 0
+	defer func() {
+		span.SetAttributes(attribute.String("code_index_outcome", outcome), attribute.Int64("code_index_updates", int64(updates)),
+			attribute.Int64("code_index_deletes", int64(deletes)))
+		logika.Fail(span, err)
+	}()
 	repo, err := repo_model.GetRepositoryByID(ctx, repoID)
 	if repo_model.IsErrRepoNotExist(err) {
+		outcome = "deleted_repo_gone"
 		return indexer.Delete(ctx, repoID)
 	}
 	if err != nil {
@@ -56,21 +69,25 @@ func index(ctx context.Context, indexer internal.Indexer, repoID int64) error {
 
 	// skip forks from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "forks") && repo.IsFork {
+		outcome = "skipped_fork"
 		return nil
 	}
 
 	// skip mirrors from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "mirrors") && repo.IsMirror {
+		outcome = "skipped_mirror"
 		return nil
 	}
 
 	// skip templates from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "templates") && repo.IsTemplate {
+		outcome = "skipped_template"
 		return nil
 	}
 
 	// skip regular repos from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "sources") && !repo.IsFork && !repo.IsMirror && !repo.IsTemplate {
+		outcome = "skipped_source"
 		return nil
 	}
 
@@ -88,9 +105,12 @@ func index(ctx context.Context, indexer internal.Indexer, repoID int64) error {
 	if err != nil {
 		return err
 	} else if changes == nil {
+		outcome = "up_to_date"
 		return nil
 	}
 
+	updates, deletes = len(changes.Updates), len(changes.RemovedFilenames)
+	span.SetAttributes(attribute.String("git_commit_sha", sha))
 	if err := indexer.Index(ctx, repo, sha, changes); err != nil {
 		return err
 	}

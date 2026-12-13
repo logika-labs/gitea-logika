@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"strings"
 
 	auth_model "gitea.dev/models/auth"
@@ -23,7 +25,7 @@ func microcmdUserCreate() *cli.Command {
 	return &cli.Command{
 		Name:   "create",
 		Usage:  "Create a new user in database",
-		Action: runCreateUser,
+		Action: tracedCommand("user_create", runCreateUser),
 		MutuallyExclusiveFlags: []cli.MutuallyExclusiveFlags{
 			{
 				Flags: [][]cli.Flag{
@@ -107,19 +109,20 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 
 	userType, err := parseUserTypeFlag(c.String("user-type"))
 	if err != nil {
-		return err
+		return refuseCommand(ctx, "user_type", err)
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("admin_user_type", int64(userType)), attribute.Bool("admin_user_admin_requested", c.Bool("admin")))
 	if userType != user_model.UserTypeIndividual {
 		// Some other commands like "change-password" also only support regular user accounts.
 		// It needs to clarify the "password" behavior for bot users in the future.
 		// At the moment, we do not allow setting password for bot users.
 		if c.IsSet("password") || c.IsSet("random-password") {
-			return errors.New("password can only be set for user accounts")
+			return refuseCommand(ctx, "input", errors.New("password can only be set for user accounts"))
 		}
 	}
 
 	if c.IsSet("password") && c.IsSet("random-password") {
-		return errors.New("cannot set both -random-password and -password flags")
+		return refuseCommand(ctx, "password_flags", errors.New("cannot set both -random-password and -password flags"))
 	}
 
 	var username string
@@ -150,7 +153,7 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 		// codeql[disable-next-line=go/clear-text-logging]
 		cprintf(c, "generated random password is '%s'\n", password)
 	} else if userType == user_model.UserTypeIndividual {
-		return errors.New("must set either password or random-password flag")
+		return refuseCommand(ctx, "no_password", errors.New("must set either password or random-password flag"))
 	}
 
 	isAdmin := c.Bool("admin")
@@ -158,7 +161,7 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 	mustChangePassword := userType == user_model.UserTypeIndividual
 	if c.IsSet("must-change-password") {
 		if userType != user_model.UserTypeIndividual {
-			return errors.New("must-change-password flag can only be set for user accounts")
+			return refuseCommand(ctx, "input", errors.New("must-change-password flag can only be set for user accounts"))
 		}
 		// if the flag is set, use the value provided by the user
 		mustChangePassword = c.Bool("must-change-password")
@@ -204,18 +207,18 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 	if c.IsSet("access-token") {
 		accessTokenName = strings.TrimSpace(c.String("access-token-name"))
 		if accessTokenName == "" {
-			return errors.New("access-token-name cannot be empty")
+			return refuseCommand(ctx, "input", errors.New("access-token-name cannot be empty"))
 		}
 		var err error
 		accessTokenScope, err = auth_model.AccessTokenScope(c.String("access-token-scopes")).Normalize()
 		if err != nil {
-			return fmt.Errorf("invalid access token scope provided: %w", err)
+			return refuseCommand(ctx, "input", fmt.Errorf("invalid access token scope provided: %w", err))
 		}
 		if !accessTokenScope.HasPermissionScope() {
-			return errors.New("access token does not have any permission")
+			return refuseCommand(ctx, "input", errors.New("access token does not have any permission"))
 		}
 	} else if c.IsSet("access-token-name") || c.IsSet("access-token-scopes") {
-		return errors.New("access-token-name and access-token-scopes flags are only valid when access-token flag is set")
+		return refuseCommand(ctx, "input", errors.New("access-token-name and access-token-scopes flags are only valid when access-token flag is set"))
 	}
 
 	// arguments should be prepared before creating the user & access token, in case there is anything wrong
@@ -224,6 +227,8 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 	if err := user_model.CreateUser(ctx, u, &user_model.Meta{}, overwriteDefault); err != nil {
 		return fmt.Errorf("CreateUser: %w", err)
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("user_id", u.ID), attribute.Bool("admin_user_admin_created", u.IsAdmin),
+		attribute.Bool("admin_user_must_change_password", u.MustChangePassword), attribute.Int64("admin_user_password_length", int64(len(password))))
 	cprintf(c, "New user '%s' has been successfully created!\n", username)
 
 	// create the access token
@@ -232,6 +237,7 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 		if err := auth_model.NewAccessToken(ctx, t); err != nil {
 			return err
 		}
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("admin_access_token_created", true))
 		cprintf(c, "Access token was successfully created... %s\n", t.Token)
 	}
 	return nil

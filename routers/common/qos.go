@@ -6,6 +6,7 @@ package common
 import (
 	"context"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strings"
 
@@ -76,6 +77,10 @@ func QoS() func(next http.Handler) http.Handler {
 			err := c.Acquire(ctx, int(priority))
 			if err != nil {
 				log.Error("QoS error, dropping request of priority %s: %v", priority, err)
+				recordRefusal(ctx, "refused_overloaded", http.StatusServiceUnavailable,
+					attribute.String("request_priority", priority.String()),
+					attribute.Int("qos_max_in_flight_requests", maxOutstanding),
+					attribute.Int("qos_max_waiting_requests", setting.Service.QoS.MaxWaitingRequests))
 				renderServiceUnavailable(w, req)
 				return
 			}

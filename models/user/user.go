@@ -30,6 +30,7 @@ import (
 	"gitea.dev/modules/htmlutil"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
@@ -39,6 +40,8 @@ import (
 
 	_ "image/jpeg" // Needed for jpeg support
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/text/runes"
 	"golang.org/x/text/transform"
 	"golang.org/x/text/unicode/norm"
@@ -712,9 +715,28 @@ func AdminCreateUser(ctx context.Context, u *User, meta *Meta, overwriteDefault 
 
 // createUser creates record of a new user.
 func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, overwriteDefault ...*CreateUserOverwriteOptions) (err error) {
-	if err = IsUsableUsername(u.Name); err != nil {
-		return err
+	ctx, span := logika.Tracer.Start(ctx, "user_create", trace.WithAttributes(
+		attribute.Bool("user_created_by_admin", createdByAdmin),
+		attribute.Int("user_name_length", len(u.Name)),
+		attribute.Bool("user_password_provided", u.Passwd != ""),
+		attribute.Int("user_password_length", len(u.Passwd)),
+		attribute.Bool("user_signup_confirmation_required", setting.Service.RegisterEmailConfirm || setting.Service.RegisterManualConfirm),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+	usableErr := IsUsableUsername(u.Name)
+	span.SetAttributes(attribute.Bool("user_name_usable", usableErr == nil))
+	if usableErr != nil {
+		outcome = "refused_name_unusable"
+		return usableErr
 	}
+	plainPassword := u.Passwd
 
 	// set system defaults
 	u.KeepEmailPrivate = setting.Service.DefaultKeepEmailPrivate
@@ -732,8 +754,10 @@ func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, o
 	}
 
 	// overwrite defaults if set
+	activeOverridden := false
 	if len(overwriteDefault) != 0 && overwriteDefault[0] != nil {
 		overwrite := overwriteDefault[0]
+		activeOverridden = overwrite.IsActive.Has()
 		if overwrite.KeepEmailPrivate.Has() {
 			u.KeepEmailPrivate = overwrite.KeepEmailPrivate.Value()
 		}
@@ -760,33 +784,47 @@ func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, o
 		}
 	}
 
+	span.SetAttributes(
+		attribute.Bool("user_is_active", u.IsActive),
+		attribute.Bool("user_active_overridden", activeOverridden),
+	)
+
 	// validate data
 	if err := ValidateUser(u); err != nil {
+		outcome = "refused_invalid_user"
 		return err
 	}
 
 	if createdByAdmin {
 		if err := ValidateEmailForAdmin(u.Email); err != nil {
+			outcome = "refused_email_invalid"
 			return err
 		}
 	} else {
 		if err := ValidateEmail(u.Email); err != nil {
+			outcome = "refused_email_invalid"
 			return err
 		}
 	}
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		isExist, err := IsUserExist(ctx, 0, u.Name)
 		if err != nil {
 			return err
-		} else if isExist {
+		}
+		span.SetAttributes(attribute.Bool("user_name_taken", isExist))
+		if isExist {
+			outcome = "refused_name_taken"
 			return ErrUserAlreadyExist{u.Name}
 		}
 
 		isExist, err = IsEmailUsed(ctx, u.Email)
 		if err != nil {
 			return err
-		} else if isExist {
+		}
+		span.SetAttributes(attribute.Bool("user_email_taken", isExist))
+		if isExist {
+			outcome = "refused_email_taken"
 			return ErrEmailAlreadyUsed{
 				Email: u.Email,
 			}
@@ -851,6 +889,16 @@ func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, o
 			IsPrimary:   true,
 		})
 	})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.String("user_password_hash_algo", u.PasswdHashAlgo),
+		attribute.Bool("user_password_stored_plain", plainPassword != "" && u.Passwd == plainPassword),
+	)
+	outcome = "created"
+	return nil
 }
 
 // ErrDeleteLastAdminUser represents a "DeleteLastAdminUser" kind of error.
@@ -975,13 +1023,34 @@ func GenerateUserTimeLimitCode(opts *TimeLimitCodeOptions, u *User) string {
 
 // VerifyUserTimeLimitCode verifies the time-limit code
 func VerifyUserTimeLimitCode(ctx context.Context, opts *TimeLimitCodeOptions, code string) (user *User) {
+	now := time.Now()
+	ctx, span := logika.Tracer.Start(ctx, "time_limit_code_verify", trace.WithAttributes(
+		attribute.String("time_limit_code_purpose", string(opts.Purpose)),
+		attribute.Int("time_limit_code_length", len(code)),
+		attribute.Int("time_limit_code_lives_minutes", setting.Service.ActiveCodeLives),
+	))
+	outcome := "refused_unknown_user"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if user != nil {
+			span.SetAttributes(attribute.Int64("user_id", user.ID))
+		}
+		span.End()
+	}()
+	if len(code) >= 12 {
+		if start, err := time.ParseInLocation("200601021504", code[:12], time.Local); err == nil {
+			span.SetAttributes(attribute.Float64("time_limit_code_age_minutes", now.Sub(start).Minutes()))
+		}
+	}
 	if user = GetVerifyUser(ctx, code); user != nil {
 		// time limit code
 		prefix := code[:base.TimeLimitCodeLength]
 		data := makeTimeLimitCodeHashData(opts, user)
-		if base.VerifyTimeLimitCode(time.Now(), data, setting.Service.ActiveCodeLives, prefix) {
+		if base.VerifyTimeLimitCode(now, data, setting.Service.ActiveCodeLives, prefix) {
+			outcome = "accepted"
 			return user
 		}
+		outcome = "refused_invalid_or_expired"
 	}
 	return nil
 }

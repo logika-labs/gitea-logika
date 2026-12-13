@@ -5,6 +5,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"gitea.dev/actionslib/pkg/exprparser"
@@ -19,12 +20,16 @@ import (
 	"gitea.dev/modules/actions"
 	"gitea.dev/modules/actions/jobparser"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/reqctx"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/audit"
 	gitea_context "gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func EnableOrDisableWorkflow(ctx *gitea_context.APIContext, workflowID string, isEnable bool) error {
@@ -61,7 +66,41 @@ func RecordWorkflowToggle(ctx context.Context, repo *repo_model.Repository, work
 
 // DispatchActionWorkflow manually triggers a workflow_dispatch run.
 // scopedWorkflowSourceRepoID selects the workflow source: 0 means a repo-level workflow in this repo; a non-zero value is the source repo of a scoped workflow.
-func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, repo *repo_model.Repository, gitRepo *git.Repository, workflowID, ref string, scopedWorkflowSourceRepoID int64, processInputs func(model *model.WorkflowDispatch, inputs map[string]any) error) (runID int64, _ error) {
+func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, repo *repo_model.Repository, gitRepo *git.Repository, workflowID, ref string, scopedWorkflowSourceRepoID int64, processInputs func(model *model.WorkflowDispatch, inputs map[string]any) error) (runID int64, err error) {
+	_, span := logika.Tracer.Start(ctx, "actions_workflow_dispatch", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.String("actions_workflow_name", workflowID),
+		attribute.Int("actions_ref_length", len(ref)),
+		attribute.Bool("actions_is_scoped_run", scopedWorkflowSourceRepoID > 0),
+	))
+	var workflowDisabled bool
+	var inputsCount int
+	defer func() {
+		outcome := "dispatched"
+		switch {
+		case err == nil:
+		case errors.Is(err, util.ErrPermissionDenied):
+			outcome = "refused_workflow_disabled"
+		case errors.Is(err, util.ErrNotExist):
+			outcome = "refused_not_found"
+		case errors.Is(err, util.ErrInvalidArgument):
+			outcome = "refused_invalid"
+		default:
+			outcome = "failed"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Bool("actions_workflow_disabled", workflowDisabled),
+			attribute.Int("actions_dispatch_inputs_count", inputsCount),
+			attribute.Int64("actions_run_id", runID),
+		)
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	if workflowID == "" {
 		return 0, util.ErrorWrapTranslatable(
 			util.NewNotExistErrorf("workflowID is empty"),
@@ -80,7 +119,6 @@ func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, re
 
 	cfgUnit := repo.MustGetUnit(ctx, unit.TypeActions)
 	cfg := cfgUnit.ActionsConfig()
-	var workflowDisabled bool
 	if isScoped {
 		var err error
 		if workflowDisabled, err = actions_model.IsScopedWorkflowOptedOut(ctx, cfg, repo.OwnerID, scopedWorkflowSourceRepoID, workflowID); err != nil {
@@ -99,7 +137,6 @@ func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, re
 	// get target commit of run from specified ref
 	refName := git.RefName(ref)
 	var runTargetCommit *git.Commit
-	var err error
 	if refName.IsTag() {
 		runTargetCommit, err = gitRepo.GetTagCommit(ctx, refName.TagName())
 	} else if refName.IsBranch() {
@@ -161,6 +198,7 @@ func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, re
 		return 0, err
 	}
 	coerceDispatchInputTypes(workflowDispatch, inputsWithDefaults)
+	inputsCount = len(inputsWithDefaults)
 
 	// ctx.Req.PostForm -> WorkflowDispatchPayload.Inputs -> ActionRun.EventPayload -> runner: ghc.Event
 	// https://docs.github.com/en/actions/learn-github-actions/contexts#github-context

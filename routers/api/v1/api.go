@@ -78,6 +78,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
@@ -106,6 +107,8 @@ import (
 
 	chi_middleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func sudo() func(ctx *context.APIContext) {
@@ -116,16 +119,28 @@ func sudo() func(ctx *context.APIContext) {
 		}
 
 		if len(sudo) > 0 {
+			sudoSource := util.Iif(ctx.FormString("sudo") != "", "query", "header")
+			sudoAttrs := []attribute.KeyValue{attribute.Bool("doer_is_signed", ctx.IsSigned), attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()), attribute.String("sudo_source", sudoSource)}
+			if ctx.Doer != nil {
+				sudoAttrs = append(sudoAttrs, attribute.Int64("user_id", ctx.Doer.ID))
+			}
+			sudoSpan := func(outcome string, extra ...attribute.KeyValue) {
+				_, span := logika.Tracer.Start(ctx, "api_sudo", trace.WithAttributes(append(append(sudoAttrs, extra...), attribute.String("outcome", outcome))...))
+				span.End()
+			}
 			if ctx.IsSigned && ctx.Doer.IsAdmin {
 				user, err := user_model.GetUserByName(ctx, sudo)
 				if err != nil {
 					if user_model.IsErrUserNotExist(err) {
+						sudoSpan("refused_user_not_found")
 						ctx.APIErrorNotFound()
 					} else {
+						sudoSpan("error")
 						ctx.APIErrorInternal(err)
 					}
 					return
 				}
+				sudoSpan("impersonated", attribute.Int64("sudo_target_user_id", user.ID), attribute.Bool("sudo_target_is_site_admin", user.IsAdmin))
 				log.Trace("Sudo from (%s) to: %s", ctx.Doer.Name, user.Name)
 
 				audit.Record(ctx, audit_model.UserImpersonation, user)
@@ -135,6 +150,7 @@ func sudo() func(ctx *context.APIContext) {
 				ctx.Data[middleware.ContextDataKeyImpersonator] = ctx.Data[middleware.ContextDataKeySignedUser]
 				ctx.Data[middleware.ContextDataKeySignedUser] = user
 			} else {
+				sudoSpan("refused_not_admin")
 				ctx.JSON(http.StatusForbidden, map[string]string{
 					"message": "Only administrators allowed to sudo.",
 				})
@@ -149,6 +165,16 @@ func repoAssignment() func(ctx *context.APIContext) {
 		userName := ctx.PathParam("username")
 		repoName := ctx.PathParam("reponame")
 
+		outcome := "allowed"
+		attrs := []attribute.KeyValue{attribute.Bool("doer_is_signed", ctx.IsSigned), attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin())}
+		defer func() {
+			if ctx.Doer != nil {
+				attrs = append(attrs, attribute.Int64("user_id", ctx.Doer.ID))
+			}
+			_, span := logika.Tracer.Start(ctx, "api_repo_assignment", trace.WithAttributes(append(attrs, attribute.String("outcome", outcome))...))
+			span.End()
+		}()
+
 		var (
 			owner *user_model.User
 			err   error
@@ -162,13 +188,17 @@ func repoAssignment() func(ctx *context.APIContext) {
 			if err != nil {
 				if user_model.IsErrUserNotExist(err) {
 					if redirectUserID, err := user_model.LookupUserRedirect(ctx, userName); err == nil {
+						outcome = "redirected_owner"
 						context.RedirectToUser(ctx.Base, ctx.Doer, userName, redirectUserID)
 					} else if user_model.IsErrUserRedirectNotExist(err) {
+						outcome = "refused_owner_not_found"
 						ctx.APIErrorNotFound()
 					} else {
+						outcome = "error"
 						ctx.APIErrorInternal(err)
 					}
 				} else {
+					outcome = "error"
 					ctx.APIErrorInternal(err)
 				}
 				return
@@ -183,13 +213,17 @@ func repoAssignment() func(ctx *context.APIContext) {
 			if repo_model.IsErrRepoNotExist(err) {
 				redirectRepoID, err := repo_model.LookupRedirect(ctx, owner.ID, repoName)
 				if err == nil {
+					outcome = "redirected_repo"
 					context.RedirectToRepo(ctx.Base, redirectRepoID)
 				} else if repo_model.IsErrRedirectNotExist(err) {
+					outcome = "refused_repo_not_found"
 					ctx.APIErrorNotFound()
 				} else {
+					outcome = "error"
 					ctx.APIErrorInternal(err)
 				}
 			} else {
+				outcome = "error"
 				ctx.APIErrorInternal(err)
 			}
 			return
@@ -197,30 +231,39 @@ func repoAssignment() func(ctx *context.APIContext) {
 
 		repo.Owner = owner
 		ctx.Repo.Repository = repo
+		attrs = append(attrs, attribute.Int64("repo_id", repo.ID), attribute.Bool("repo_is_private", repo.IsPrivate), attribute.Int64("owner_id", owner.ID))
 
 		{
 			needTwoFactor, err := doerNeedTwoFactorAuth(ctx, ctx.Doer)
 			if err != nil {
+				outcome = "error"
 				ctx.APIErrorInternal(err)
 				return
 			}
+			attrs = append(attrs, attribute.Bool("two_factor_missing", needTwoFactor))
 			if needTwoFactor {
 				ctx.Repo.Permission = access_model.PermissionNoAccess()
 			} else {
 				ctx.Repo.Permission, err = access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
 				if err != nil {
+					outcome = "error"
 					ctx.APIErrorInternal(err)
 					return
 				}
 			}
 		}
 
-		if !ctx.Repo.Permission.HasAnyUnitAccessOrPublicAccess() {
+		canAccess := ctx.Repo.Permission.HasAnyUnitAccessOrPublicAccess()
+		tokenCanAccess := ctx.TokenCanAccessRepo(repo)
+		attrs = append(attrs, attribute.Bool("doer_has_any_repo_unit_access", canAccess), attribute.Bool("token_can_access_repo", tokenCanAccess))
+		if !canAccess {
+			outcome = "refused_no_access"
 			ctx.APIErrorNotFound()
 			return
 		}
 
-		if !ctx.TokenCanAccessRepo(repo) {
+		if !tokenCanAccess {
+			outcome = "refused_token_scope"
 			ctx.APIErrorNotFound()
 			return
 		}
@@ -243,7 +286,8 @@ func doerNeedTwoFactorAuth(ctx gocontext.Context, doer *user_model.User) (bool, 
 
 func reqPackageAccess(accessMode perm.AccessMode) func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if ctx.Package.AccessMode < accessMode && !ctx.IsUserSiteAdmin() {
+		if !gate(ctx, "api_gate", "req_package_access", ctx.Package.AccessMode >= accessMode || ctx.IsUserSiteAdmin(), http.StatusForbidden,
+			attribute.Int("package_access_level", int(ctx.Package.AccessMode)), attribute.Int("package_access_level_required", int(accessMode))) {
 			ctx.APIError(http.StatusForbidden, "user should have specific permission or be a site admin")
 			return
 		}
@@ -265,51 +309,57 @@ func checkTokenPublicOnly() func(ctx *context.APIContext) {
 			switch category {
 			case auth_model.AccessTokenScopeCategoryRepository:
 				if !ctx.TokenCanAccessRepo(ctx.Repo.Repository) {
-					ctx.APIError(http.StatusForbidden, "token scope is limited to public repos")
+					denyPublicOnly(ctx, "repos")
 					return
 				}
 			case auth_model.AccessTokenScopeCategoryIssue:
 				if !ctx.TokenCanAccessRepo(ctx.Repo.Repository) {
-					ctx.APIError(http.StatusForbidden, "token scope is limited to public issues")
+					denyPublicOnly(ctx, "issues")
 					return
 				}
 			case auth_model.AccessTokenScopeCategoryOrganization:
 				orgPrivate := ctx.Org.Organization != nil && !ctx.Org.Organization.Visibility.IsPublic()
 				userOrgPrivate := ctx.ContextUser != nil && ctx.ContextUser.IsOrganization() && !ctx.ContextUser.Visibility.IsPublic()
 				if orgPrivate || userOrgPrivate {
-					ctx.APIError(http.StatusForbidden, "token scope is limited to public orgs")
+					denyPublicOnly(ctx, "orgs")
 					return
 				}
 			case auth_model.AccessTokenScopeCategoryUser:
 				if ctx.ContextUser != nil && ctx.ContextUser.IsTokenAccessAllowed() && !ctx.ContextUser.Visibility.IsPublic() {
-					ctx.APIError(http.StatusForbidden, "token scope is limited to public users")
+					denyPublicOnly(ctx, "users")
 					return
 				}
 			case auth_model.AccessTokenScopeCategoryActivityPub:
 				if ctx.ContextUser != nil && ctx.ContextUser.IsTokenAccessAllowed() && !ctx.ContextUser.Visibility.IsPublic() {
-					ctx.APIError(http.StatusForbidden, "token scope is limited to public activitypub")
+					denyPublicOnly(ctx, "activitypub")
 					return
 				}
 			case auth_model.AccessTokenScopeCategoryNotification:
 				if !ctx.TokenCanAccessRepo(ctx.Repo.Repository) {
-					ctx.APIError(http.StatusForbidden, "token scope is limited to public notifications")
+					denyPublicOnly(ctx, "notifications")
 					return
 				}
 			case auth_model.AccessTokenScopeCategoryPackage:
 				// a public-only token must not reach limited-visibility owners either,
 				// matching the org/user public-only enforcement above
 				if ctx.Package != nil && !ctx.Package.Owner.Visibility.IsPublic() {
-					ctx.APIError(http.StatusForbidden, "token scope is limited to public packages")
+					denyPublicOnly(ctx, "packages")
 					return
 				}
 			}
 		}
+		gate(ctx, "api_gate", "check_token_public_only", true, http.StatusForbidden, attribute.Bool("token_public_only", true))
 	}
+}
+
+func denyPublicOnly(ctx *context.APIContext, resource string) {
+	gate(ctx, "api_gate", "check_token_public_only", false, http.StatusForbidden, attribute.Bool("token_public_only", true), attribute.String("public_only_resource", resource))
+	ctx.APIError(http.StatusForbidden, "token scope is limited to public "+resource)
 }
 
 func rejectPublicOnly() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.PublicOnly {
+		if gate(ctx, "api_gate", "reject_public_only", !ctx.PublicOnly, http.StatusForbidden, attribute.Bool("token_public_only", ctx.PublicOnly)) {
 			return
 		}
 
@@ -321,7 +371,8 @@ func authenticatedUserAsContextUser(allowSystemUser bool) func(ctx *context.APIC
 	return func(ctx *context.APIContext) {
 		isIndividualOrBot := ctx.Doer.IsIndividual() || ctx.Doer.IsTypeBot()
 		isSystem := ctx.Doer.ID < 0
-		if !isIndividualOrBot || isSystem && !allowSystemUser {
+		if !gate(ctx, "api_gate", "authenticated_user_as_context_user", isIndividualOrBot && (!isSystem || allowSystemUser), http.StatusForbidden,
+			attribute.Bool("doer_is_individual_or_bot", isIndividualOrBot), attribute.Bool("doer_is_system_user", isSystem), attribute.Bool("system_user_allowed", allowSystemUser)) {
 			ctx.APIError(http.StatusForbidden, "this endpoint is only available for individual user or bot accounts")
 			return
 		}
@@ -353,12 +404,20 @@ func tokenRequiresScopes(requiredScopeCategories ...auth_model.AccessTokenScopeC
 		// get the required scope for the given access level and category
 		requiredScopes := auth_model.GetRequiredScopes(requiredScopeLevel, requiredScopeCategories...)
 		allow, err := scope.HasScope(requiredScopes...)
+		scopeAttrs := []attribute.KeyValue{
+			attribute.String("request_method", ctx.Req.Method),
+			attribute.String("required_scope_level", util.Iif(requiredScopeLevel == auth_model.Write, "write", "read")),
+			attribute.String("token_scope", string(scope)),
+			attribute.StringSlice("required_scopes", scopeStrings(requiredScopes)),
+			attribute.Bool("token_has_required_scope", allow),
+		}
 		if err != nil {
+			gate(ctx, "api_gate", "token_requires_scopes", false, http.StatusForbidden, scopeAttrs...)
 			ctx.APIError(http.StatusForbidden, "checking scope failed: "+err.Error())
 			return
 		}
 
-		if !allow {
+		if !gate(ctx, "api_gate", "token_requires_scopes", allow, http.StatusForbidden, scopeAttrs...) {
 			ctx.APIError(http.StatusForbidden, fmt.Sprintf("token does not have at least one of required scope(s), required=%v, token scope=%v", requiredScopes, scope))
 			return
 		}
@@ -381,7 +440,7 @@ func tokenRequiresScopes(requiredScopeCategories ...auth_model.AccessTokenScopeC
 func reqToken() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
 		// if a real user is signed in, or the user is from a Actions task, we are good
-		if ctx.IsSigned {
+		if gate(ctx, "api_gate", "req_token", ctx.IsSigned, http.StatusUnauthorized) {
 			return
 		}
 		ctx.APIError(http.StatusUnauthorized, "token is required")
@@ -390,7 +449,8 @@ func reqToken() func(ctx *context.APIContext) {
 
 func reqExploreSignIn() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if (setting.Service.RequireSignInViewStrict || setting.Service.Explore.RequireSigninView) && !ctx.IsSigned {
+		signInRequired := setting.Service.RequireSignInViewStrict || setting.Service.Explore.RequireSigninView
+		if !gate(ctx, "api_gate", "req_explore_sign_in", !signInRequired || ctx.IsSigned, http.StatusUnauthorized, attribute.Bool("sign_in_required_by_settings", signInRequired)) {
 			ctx.APIError(http.StatusUnauthorized, "you must be signed in to search for users")
 		}
 	}
@@ -398,7 +458,7 @@ func reqExploreSignIn() func(ctx *context.APIContext) {
 
 func reqUsersExploreEnabled() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if setting.Service.Explore.DisableUsersPage {
+		if !gate(ctx, "api_gate", "req_users_explore_enabled", !setting.Service.Explore.DisableUsersPage, http.StatusNotFound, attribute.Bool("feature_enabled", !setting.Service.Explore.DisableUsersPage)) {
 			ctx.APIErrorNotFound()
 		}
 	}
@@ -409,7 +469,7 @@ func reqBasicOrRevProxyAuth() func(ctx *context.APIContext) {
 		if ctx.IsSigned && setting.Service.EnableReverseProxyAuthAPI && ctx.Data["AuthedMethod"] == auth.ReverseProxyMethodName {
 			return
 		}
-		if !ctx.IsBasicAuth {
+		if !gate(ctx, "api_gate", "req_basic_auth", ctx.IsBasicAuth, http.StatusUnauthorized, attribute.Bool("doer_used_basic_auth", ctx.IsBasicAuth)) {
 			ctx.APIError(http.StatusUnauthorized, "auth required")
 			return
 		}
@@ -419,7 +479,7 @@ func reqBasicOrRevProxyAuth() func(ctx *context.APIContext) {
 // reqSiteAdmin user should be the site admin
 func reqSiteAdmin() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.IsUserSiteAdmin() {
+		if !gate(ctx, "api_gate", "req_site_admin", ctx.IsUserSiteAdmin(), http.StatusForbidden) {
 			ctx.APIError(http.StatusForbidden, "user should be the site admin")
 			return
 		}
@@ -428,7 +488,8 @@ func reqSiteAdmin() func(ctx *context.APIContext) {
 
 func reqRepoDangerZone() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !access_model.CanDoerManageRepoDangerZone(ctx, ctx.Doer, ctx.Repo.Repository, &ctx.Repo.Permission) {
+		canManage := access_model.CanDoerManageRepoDangerZone(ctx, ctx.Doer, ctx.Repo.Repository, &ctx.Repo.Permission)
+		if !gate(ctx, "api_gate", "req_repo_danger_zone", canManage, http.StatusForbidden, attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin())) {
 			ctx.APIError(http.StatusForbidden, "user has no permission to manage the danger zone")
 			return
 		}
@@ -438,7 +499,8 @@ func reqRepoDangerZone() func(ctx *context.APIContext) {
 // reqSelfOrAdmin doer should be the same as the contextUser or site admin
 func reqSelfOrAdmin() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.IsUserSiteAdmin() && ctx.ContextUser != ctx.Doer {
+		isSelf := ctx.ContextUser == ctx.Doer
+		if !gate(ctx, "api_gate", "req_self_or_admin", ctx.IsUserSiteAdmin() || isSelf, http.StatusForbidden, attribute.Bool("doer_is_context_user", isSelf)) {
 			ctx.APIError(http.StatusForbidden, "doer should be the site admin or be same as the target user")
 			return
 		}
@@ -447,7 +509,7 @@ func reqSelfOrAdmin() func(ctx *context.APIContext) {
 
 func reqRepoAdmin() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.IsUserRepoAdmin() && !ctx.IsUserSiteAdmin() {
+		if !gate(ctx, "api_gate", "req_repo_admin", ctx.IsUserRepoAdmin() || ctx.IsUserSiteAdmin(), http.StatusForbidden, attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin())) {
 			ctx.APIError(http.StatusForbidden, "user should be an owner or have admin permission of the repository")
 			return
 		}
@@ -460,7 +522,9 @@ func reqAdmin() func(ctx *context.APIContext) { return reqRepoAdmin() }
 // reqRepoWriter user should have a permission to write to a repo, or be a site admin
 func reqRepoWriter(unitTypes ...unit.Type) func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.IsUserRepoWriter(unitTypes) && !ctx.IsUserRepoAdmin() && !ctx.IsUserSiteAdmin() {
+		isWriter := ctx.IsUserRepoWriter(unitTypes)
+		if !gate(ctx, "api_gate", "req_repo_writer", isWriter || ctx.IsUserRepoAdmin() || ctx.IsUserSiteAdmin(), http.StatusForbidden,
+			attribute.Bool("doer_is_repo_writer", isWriter), attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin())) {
 			ctx.APIError(http.StatusForbidden, "user should have a permission to write to a repo")
 			return
 		}
@@ -470,7 +534,9 @@ func reqRepoWriter(unitTypes ...unit.Type) func(ctx *context.APIContext) {
 // reqRepoReader user should have specific read permission or be a repo admin or a site admin
 func reqRepoReader(unitType unit.Type) func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.Repo.Permission.CanRead(unitType) && !ctx.IsUserRepoAdmin() && !ctx.IsUserSiteAdmin() {
+		canRead := ctx.Repo.Permission.CanRead(unitType)
+		if !gate(ctx, "api_gate", "req_repo_reader", canRead || ctx.IsUserRepoAdmin() || ctx.IsUserSiteAdmin(), http.StatusForbidden,
+			attribute.Bool("doer_can_read_repo_unit", canRead), attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin())) {
 			ctx.APIError(http.StatusForbidden, "user should have specific read permission or be a repo admin or a site admin")
 			return
 		}
@@ -480,7 +546,8 @@ func reqRepoReader(unitType unit.Type) func(ctx *context.APIContext) {
 // reqAnyRepoReader user should have any permission to read repository or permissions of site admin
 func reqAnyRepoReader() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.Repo.Permission.HasAnyUnitAccess() && !ctx.IsUserSiteAdmin() {
+		hasAny := ctx.Repo.Permission.HasAnyUnitAccess()
+		if !gate(ctx, "api_gate", "req_any_repo_reader", hasAny || ctx.IsUserSiteAdmin(), http.StatusForbidden, attribute.Bool("doer_has_any_repo_unit_access", hasAny)) {
 			ctx.APIError(http.StatusForbidden, "user should have any permission to read repository or permissions of site admin")
 			return
 		}
@@ -512,7 +579,7 @@ func reqOrgOwnership() func(ctx *context.APIContext) {
 		if err != nil {
 			ctx.APIErrorInternal(err)
 			return
-		} else if !isOwner {
+		} else if !gate(ctx, "api_gate", "req_org_ownership", isOwner, util.Iif(ctx.Org.Organization != nil, http.StatusForbidden, http.StatusNotFound), attribute.Int64("org_id", orgID), attribute.Bool("doer_is_org_owner", isOwner)) {
 			if ctx.Org.Organization != nil {
 				ctx.APIError(http.StatusForbidden, "Must be an organization owner")
 			} else {
@@ -531,7 +598,8 @@ func reqOrgVisible() func(ctx *context.APIContext) {
 			ctx.APIErrorInternal(errors.New("reqOrgVisible: unprepared context"))
 			return
 		}
-		if !organization.HasOrgOrUserVisible(ctx, ctx.Org.Organization.AsUser(), ctx.Doer) {
+		visible := organization.HasOrgOrUserVisible(ctx, ctx.Org.Organization.AsUser(), ctx.Doer)
+		if !gate(ctx, "api_gate", "req_org_visible", visible, http.StatusNotFound, attribute.Int64("org_id", ctx.Org.Organization.ID), attribute.String("org_visibility", ctx.Org.Organization.Visibility.String())) {
 			ctx.APIErrorNotFound()
 			return
 		}
@@ -582,7 +650,11 @@ func denyNonTeamMember(ctx *context.APIContext, orgID int64) {
 func reqTeamReadAccess() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
 		orgID, privileged, ok := teamAccessPrivileged(ctx)
-		if !ok || privileged {
+		if !ok {
+			return
+		}
+		if privileged {
+			gate(ctx, "api_gate", "req_team_read_access", true, http.StatusForbidden, attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", true), attribute.Bool("team_readable_by_non_member", false))
 			return
 		}
 		if ctx.Org.Organization == nil {
@@ -596,7 +668,7 @@ func reqTeamReadAccess() func(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
-		if !visible {
+		if !gate(ctx, "api_gate", "req_team_read_access", visible, http.StatusForbidden, attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", false), attribute.Bool("team_readable_by_non_member", visible)) {
 			// Not admitted by visibility: 403 for org members, 404 otherwise.
 			denyNonTeamMember(ctx, orgID)
 		}
@@ -607,7 +679,10 @@ func reqTeamReadAccess() func(ctx *context.APIContext) {
 func reqTeamMembership() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
 		orgID, privileged, ok := teamAccessPrivileged(ctx)
-		if !ok || privileged {
+		if !ok {
+			return
+		}
+		if gate(ctx, "api_gate", "req_team_membership", privileged, http.StatusForbidden, attribute.Int64("org_id", orgID), attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", privileged)) {
 			return
 		}
 		denyNonTeamMember(ctx, orgID)
@@ -635,7 +710,7 @@ func reqOrgMembership() func(ctx *context.APIContext) {
 		if isMember, err := organization.IsOrganizationMember(ctx, orgID, ctx.Doer.ID); err != nil {
 			ctx.APIErrorInternal(err)
 			return
-		} else if !isMember {
+		} else if !gate(ctx, "api_gate", "req_org_membership", isMember, util.Iif(ctx.Org.Organization != nil, http.StatusForbidden, http.StatusNotFound), attribute.Int64("org_id", orgID), attribute.Bool("doer_is_org_member", isMember)) {
 			if ctx.Org.Organization != nil {
 				ctx.APIError(http.StatusForbidden, "Must be an organization member")
 			} else {
@@ -648,7 +723,7 @@ func reqOrgMembership() func(ctx *context.APIContext) {
 
 func reqGitHook() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if !ctx.Doer.CanEditGitHook() {
+		if !gate(ctx, "api_gate", "req_git_hook", ctx.Doer.CanEditGitHook(), http.StatusForbidden, attribute.Bool("doer_can_edit_git_hooks", ctx.Doer.CanEditGitHook())) {
 			ctx.APIError(http.StatusForbidden, "must be allowed to edit Git hooks")
 			return
 		}
@@ -658,7 +733,7 @@ func reqGitHook() func(ctx *context.APIContext) {
 // reqWebhooksEnabled requires webhooks to be enabled by admin.
 func reqWebhooksEnabled() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if setting.DisableWebhooks {
+		if !gate(ctx, "api_gate", "req_webhooks_enabled", !setting.DisableWebhooks, http.StatusForbidden, attribute.Bool("feature_enabled", !setting.DisableWebhooks)) {
 			ctx.APIError(http.StatusForbidden, "webhooks disabled by administrator")
 			return
 		}
@@ -668,7 +743,7 @@ func reqWebhooksEnabled() func(ctx *context.APIContext) {
 // reqStarsEnabled requires Starring to be enabled in the config.
 func reqStarsEnabled() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		if setting.Repository.DisableStars {
+		if !gate(ctx, "api_gate", "req_stars_enabled", !setting.Repository.DisableStars, http.StatusForbidden, attribute.Bool("feature_enabled", !setting.Repository.DisableStars)) {
 			ctx.APIError(http.StatusForbidden, "stars disabled by administrator")
 			return
 		}
@@ -736,7 +811,8 @@ func orgAssignment(args ...bool) func(ctx *context.APIContext) {
 }
 
 func mustEnableIssues(ctx *context.APIContext) {
-	if !ctx.Repo.Permission.CanRead(unit.TypeIssues) {
+	canRead := ctx.Repo.Permission.CanRead(unit.TypeIssues)
+	if !gate(ctx, "api_gate", "must_enable_issues", canRead, http.StatusNotFound, attribute.Bool("doer_can_read_repo_unit", canRead)) {
 		if log.IsTrace() {
 			if ctx.IsSigned {
 				log.Trace("Permission Denied: User %-v cannot read %-v in Repo %-v\n"+
@@ -759,7 +835,9 @@ func mustEnableIssues(ctx *context.APIContext) {
 }
 
 func mustAllowPulls(ctx *context.APIContext) {
-	if !(ctx.Repo.Repository.CanEnablePulls() && ctx.Repo.Permission.CanRead(unit.TypePullRequests)) {
+	canRead := ctx.Repo.Permission.CanRead(unit.TypePullRequests)
+	pullsAllowed := ctx.Repo.Repository.CanEnablePulls()
+	if !gate(ctx, "api_gate", "must_allow_pulls", pullsAllowed && canRead, http.StatusNotFound, attribute.Bool("doer_can_read_repo_unit", canRead), attribute.Bool("feature_enabled", pullsAllowed)) {
 		if ctx.Repo.Repository.CanEnablePulls() && log.IsTrace() {
 			if ctx.IsSigned {
 				log.Trace("Permission Denied: User %-v cannot read %-v in Repo %-v\n"+
@@ -782,8 +860,9 @@ func mustAllowPulls(ctx *context.APIContext) {
 }
 
 func mustEnableIssuesOrPulls(ctx *context.APIContext) {
-	if !ctx.Repo.Permission.CanRead(unit.TypeIssues) &&
-		!(ctx.Repo.Repository.CanEnablePulls() && ctx.Repo.Permission.CanRead(unit.TypePullRequests)) {
+	canReadIssues := ctx.Repo.Permission.CanRead(unit.TypeIssues)
+	canReadPulls := ctx.Repo.Repository.CanEnablePulls() && ctx.Repo.Permission.CanRead(unit.TypePullRequests)
+	if !gate(ctx, "api_gate", "must_enable_issues_or_pulls", canReadIssues || canReadPulls, http.StatusNotFound, attribute.Bool("doer_can_read_repo_unit", canReadIssues || canReadPulls)) {
 		if ctx.Repo.Repository.CanEnablePulls() && log.IsTrace() {
 			if ctx.IsSigned {
 				log.Trace("Permission Denied: User %-v cannot read %-v and %-v in Repo %-v\n"+
@@ -808,7 +887,8 @@ func mustEnableIssuesOrPulls(ctx *context.APIContext) {
 }
 
 func mustEnableWiki(ctx *context.APIContext) {
-	if !ctx.Repo.Permission.CanRead(unit.TypeWiki) {
+	canRead := ctx.Repo.Permission.CanRead(unit.TypeWiki)
+	if !gate(ctx, "api_gate", "must_enable_wiki", canRead, http.StatusNotFound, attribute.Bool("doer_can_read_repo_unit", canRead)) {
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -821,7 +901,8 @@ func reqProjectsUnitAccess(accessMode perm.AccessMode) func(ctx *context.APICont
 		// "/users/{username}/projects" also accepts an organization, where checkTokenPublicOnly
 		// does nothing because IsTokenAccessAllowed is false for orgs. Enforce it here, before
 		// the admin bypass, so both spellings of the route answer alike.
-		if ctx.PublicOnly && ctx.ContextUser.IsOrganization() && !ctx.ContextUser.Visibility.IsPublic() {
+		if !gate(ctx, "api_gate", "req_projects_unit_access_public_only", !(ctx.PublicOnly && ctx.ContextUser.IsOrganization() && !ctx.ContextUser.Visibility.IsPublic()), http.StatusForbidden,
+			attribute.Bool("token_public_only", ctx.PublicOnly), attribute.String("context_user_visibility", ctx.ContextUser.Visibility.String())) {
 			ctx.APIError(http.StatusForbidden, "token scope is limited to public orgs")
 			return
 		}
@@ -829,9 +910,12 @@ func reqProjectsUnitAccess(accessMode perm.AccessMode) func(ctx *context.APICont
 			return
 		}
 		// individual visibility is handled by individualPermsChecker
-		if ctx.ContextUser.IsOrganization() &&
-			organization.OrgFromUser(ctx.ContextUser).AnyRepoUnitPermission(ctx, ctx.Doer, unit.TypeProjects) < accessMode {
-			ctx.APIErrorNotFound()
+		if ctx.ContextUser.IsOrganization() {
+			granted := organization.OrgFromUser(ctx.ContextUser).AnyRepoUnitPermission(ctx, ctx.Doer, unit.TypeProjects)
+			if !gate(ctx, "api_gate", "req_projects_unit_access", granted >= accessMode, http.StatusNotFound,
+				attribute.Int("access_mode_required_level", int(accessMode)), attribute.Int("access_mode_granted_level", int(granted))) {
+				ctx.APIErrorNotFound()
+			}
 		}
 	}
 }
@@ -870,7 +954,8 @@ func addProjectRoutes(m *web.Router, writeChecks ...any) {
 // readable while repo-level boards are disallowed, and the web UI then hides them entirely.
 func mustEnableRepoProjects(ctx *context.APIContext) {
 	projectsUnit := ctx.Repo.Repository.MustGetUnit(ctx, unit.TypeProjects)
-	if !projectsUnit.ProjectsConfig().IsProjectsAllowed(repo_model.ProjectsModeRepo) {
+	allowed := projectsUnit.ProjectsConfig().IsProjectsAllowed(repo_model.ProjectsModeRepo)
+	if !gate(ctx, "api_gate", "must_enable_repo_projects", allowed, http.StatusNotFound, attribute.Bool("feature_enabled", allowed)) {
 		ctx.APIErrorNotFound()
 	}
 }
@@ -881,21 +966,21 @@ func mustNotBeArchived(ctx *context.APIContext) {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return
 	}
-	if ctx.Repo.Repository.IsArchived {
+	if !gate(ctx, "api_gate", "must_not_be_archived", !ctx.Repo.Repository.IsArchived, http.StatusLocked, attribute.Bool("repo_is_archived", ctx.Repo.Repository.IsArchived)) {
 		ctx.APIError(http.StatusLocked, "repo is archived")
 		return
 	}
 }
 
 func mustEnableEditor(ctx *context.APIContext) {
-	if !ctx.Repo.Repository.CanContentChange() {
+	if !gate(ctx, "api_gate", "must_enable_editor", ctx.Repo.Repository.CanContentChange(), http.StatusLocked, attribute.Bool("repo_is_archived", ctx.Repo.Repository.IsArchived)) {
 		ctx.APIError(http.StatusLocked, "repo is not allowed to edit")
 		return
 	}
 }
 
 func mustEnableAttachments(ctx *context.APIContext) {
-	if !setting.Attachment.Enabled {
+	if !gate(ctx, "api_gate", "must_enable_attachments", setting.Attachment.Enabled, http.StatusNotFound, attribute.Bool("feature_enabled", setting.Attachment.Enabled)) {
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -929,6 +1014,23 @@ func buildAuthGroup() *auth.Group {
 func apiAuth(authMethod auth.Method) func(*context.APIContext) {
 	return func(ctx *context.APIContext) {
 		ar, err := common.AuthShared(ctx.Base, nil, authMethod)
+		outcome := "anonymous"
+		var doerID int64
+		switch {
+		case err != nil:
+			outcome = "refused_credentials"
+		case ar.Doer != nil:
+			outcome, doerID = "authenticated", ar.Doer.ID
+		}
+		authedMethod, _ := ctx.Data["AuthedMethod"].(string)
+		_, errIsUserMessage := auth.ErrAsUserAuthMessage(err)
+		_, span := logika.Tracer.Start(ctx, "api_auth", trace.WithAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("user_id", doerID),
+			attribute.String("auth_method", authedMethod),
+			attribute.Bool("is_basic_auth", ar.IsBasicAuth),
+			attribute.Bool("auth_error_is_user_message", errIsUserMessage)))
+		span.End()
 		if err != nil {
 			msg, ok := auth.ErrAsUserAuthMessage(err)
 			msg = util.Iif(ok, msg, "invalid username, password or token")
@@ -947,6 +1049,11 @@ func verifyAuthWithOptionsAPI(options *common.VerifyOptions) func(ctx *context.A
 		// Check prohibit login users.
 		if ctx.IsSigned {
 			check := common.CheckSignedInUser(ctx.Doer, nil)
+			accountAttrs := []attribute.KeyValue{
+				attribute.Bool("doer_is_active", ctx.Doer.IsActive), attribute.Bool("doer_login_prohibited", ctx.Doer.ProhibitLogin),
+				attribute.Bool("doer_must_change_password", ctx.Doer.MustChangePassword),
+			}
+			gate(ctx, "api_gate", "verify_auth_account", !check.NeedActivateAccount && !check.LoginIsProhibited && !check.NeedChangePassword, http.StatusForbidden, accountAttrs...)
 			if check.NeedActivateAccount {
 				ctx.JSON(http.StatusForbidden, map[string]string{"message": "This account is not activated."})
 				return
@@ -967,7 +1074,7 @@ func verifyAuthWithOptionsAPI(options *common.VerifyOptions) func(ctx *context.A
 			return
 		}
 
-		if options.SignInRequired && !ctx.IsSigned {
+		if options.SignInRequired && !gate(ctx, "api_gate", "verify_auth_sign_in", ctx.IsSigned, http.StatusForbidden) {
 			// Restrict API calls with error message.
 			ctx.JSON(http.StatusForbidden, map[string]string{
 				"message": "Only signed in user is allowed to call APIs.",
@@ -976,7 +1083,7 @@ func verifyAuthWithOptionsAPI(options *common.VerifyOptions) func(ctx *context.A
 		}
 
 		if options.AdminRequired {
-			if !ctx.Doer.IsAdmin {
+			if !gate(ctx, "api_gate", "verify_auth_admin", ctx.IsUserSiteAdmin(), http.StatusForbidden) {
 				ctx.JSON(http.StatusForbidden, map[string]string{
 					"message": "You have no permission to request for this.",
 				})
@@ -988,7 +1095,9 @@ func verifyAuthWithOptionsAPI(options *common.VerifyOptions) func(ctx *context.A
 
 func individualPermsChecker(ctx *context.APIContext) {
 	// org permissions have been checked in context.OrgAssignment(), but individual permissions haven't been checked.
-	if ctx.ContextUser.IsIndividual() && !user_model.IsUserVisibleToViewer(ctx, ctx.ContextUser, ctx.Doer) {
+	visible := !ctx.ContextUser.IsIndividual() || user_model.IsUserVisibleToViewer(ctx, ctx.ContextUser, ctx.Doer)
+	if !gate(ctx, "api_gate", "individual_perms_checker", visible, http.StatusNotFound, attribute.Bool("context_user_is_individual", ctx.ContextUser.IsIndividual()),
+		attribute.String("context_user_visibility", ctx.ContextUser.Visibility.String()), attribute.Bool("doer_is_context_user", ctx.ContextUser == ctx.Doer)) {
 		ctx.APIErrorNotFound()
 	}
 }

@@ -27,6 +27,8 @@ import (
 	pull_service "gitea.dev/services/pull"
 	release_service "gitea.dev/services/release"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -88,18 +90,35 @@ func Branches(ctx *context.Context) {
 
 func DeleteBranchPost(ctx *context.Context) {
 	branchName := ctx.FormString("name")
+	protected, protectedErr := git_model.IsBranchProtected(ctx, ctx.Repo.Repository.ID, branchName)
+	u := BeginUnit(ctx, "branch_delete_web",
+		attribute.Int64("repo_id", RepoID(ctx)),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.String("branch_name_requested", branchName),
+		attribute.Bool("branch_is_default", branchName == ctx.Repo.Repository.DefaultBranch),
+		attribute.Bool("branch_is_protected", protectedErr == nil && protected),
+		attribute.Bool("branch_exists_before", ctx.Repo.GitRepo.IsBranchExist(ctx, branchName)),
+	)
+	defer u.End()
 	err := repo_service.DeleteBranch(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.GitRepo, branchName)
+	u.Set(attribute.Bool("branch_exists_after", ctx.Repo.GitRepo.IsBranchExist(ctx, branchName)))
 	switch {
 	case err == nil:
+		u.Outcome("deleted")
 		ctx.Flash.Success(ctx.Tr("repo.branch.deletion_success", branchName))
 		ctx.JSONRedirect("")
 	case git.IsErrBranchNotExist(err):
+		u.Outcome("refused_not_found")
 		ctx.JSONError(ctx.Tr("repo.branch.deletion_failed", branchName))
 	case errors.Is(err, repo_service.ErrBranchIsDefault):
+		u.Outcome("refused_default_branch")
 		ctx.JSONError(ctx.Tr("repo.branch.default_deletion_failed", branchName))
 	case errors.Is(err, git_model.ErrBranchIsProtected):
+		u.Outcome("refused_protected")
 		ctx.JSONError(ctx.Tr("repo.branch.protected_deletion_failed", branchName))
 	default:
+		u.Outcome("error")
+		u.Fail(err)
 		log.Error("DeleteBranch: %v", err)
 		ctx.JSONError(ctx.Tr("repo.branch.deletion_failed", branchName))
 	}
@@ -151,12 +170,24 @@ func RestoreBranchPost(ctx *context.Context) {
 // CreateBranch creates new branch in repository
 func CreateBranch(ctx *context.Context) {
 	form := web.GetForm[*forms.NewBranchForm](ctx)
-	if !ctx.Repo.CanCreateBranch() {
+	canCreate := ctx.Repo.CanCreateBranch()
+	u := BeginUnit(ctx, "branch_create",
+		attribute.Int64("repo_id", RepoID(ctx)),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.Bool("doer_can_create_branch", canCreate),
+		attribute.Bool("branch_create_is_tag", form.CreateTag),
+		attribute.String("branch_create_source_kind", string(ctx.Repo.RefFullName.RefType())),
+		attribute.String("branch_name_requested", form.NewBranchName),
+	)
+	defer u.End()
+	if !canCreate {
+		u.Outcome("refused_not_allowed")
 		ctx.NotFound(nil)
 		return
 	}
 
 	if ctx.HasError() {
+		u.Outcome("refused_invalid_form")
 		ctx.Flash.Error(ctx.GetErrMsg())
 		ctx.Redirect(ctx.Repo.RepoLink + "/src/" + ctx.Repo.RefTypeNameSubURL())
 		return
@@ -164,6 +195,11 @@ func CreateBranch(ctx *context.Context) {
 
 	var err error
 
+	existedBefore := ctx.Repo.GitRepo.IsBranchExist(ctx, form.NewBranchName)
+	if form.CreateTag {
+		existedBefore = ctx.Repo.GitRepo.IsTagExist(ctx, form.NewBranchName)
+	}
+	u.Set(attribute.Bool("branch_exists_before", existedBefore))
 	if form.CreateTag {
 		target := ctx.Repo.CommitID
 		if ctx.Repo.RefFullName.IsBranch() {
@@ -177,27 +213,32 @@ func CreateBranch(ctx *context.Context) {
 	}
 	if err != nil {
 		if release_service.IsErrProtectedTagName(err) {
+			u.Outcome("refused_protected_tag")
 			ctx.Flash.Error(ctx.Tr("repo.release.tag_name_protected"))
 			ctx.Redirect(ctx.Repo.RepoLink + "/src/" + ctx.Repo.RefTypeNameSubURL())
 			return
 		}
 
 		if e, ok := err.(release_service.ErrTagAlreadyExists); ok {
+			u.Outcome("refused_tag_exists")
 			ctx.Flash.Error(ctx.Tr("repo.branch.tag_collision", e.TagName))
 			ctx.Redirect(ctx.Repo.RepoLink + "/src/" + ctx.Repo.RefTypeNameSubURL())
 			return
 		}
 		if git_model.IsErrBranchAlreadyExists(err) || git.IsErrPushOutOfDate(err) {
+			u.Outcome("refused_exists")
 			ctx.Flash.Error(ctx.Tr("repo.branch.branch_already_exists", form.NewBranchName))
 			ctx.Redirect(ctx.Repo.RepoLink + "/src/" + ctx.Repo.RefTypeNameSubURL())
 			return
 		}
 		if e, ok := err.(git_model.ErrBranchNameConflict); ok {
+			u.Outcome("refused_name_conflict")
 			ctx.Flash.Error(ctx.Tr("repo.branch.branch_name_conflict", form.NewBranchName, e.BranchName))
 			ctx.Redirect(ctx.Repo.RepoLink + "/src/" + ctx.Repo.RefTypeNameSubURL())
 			return
 		}
 		if e, ok := err.(*git.ErrPushRejected); ok {
+			u.Outcome("push_rejected")
 			if len(e.Message) == 0 {
 				ctx.Flash.Error(ctx.Tr("repo.editor.push_rejected_no_message"))
 			} else {
@@ -216,10 +257,17 @@ func CreateBranch(ctx *context.Context) {
 			return
 		}
 
+		u.Fail(err)
 		ctx.ServerError("CreateNewBranch", err)
 		return
 	}
 
+	u.Outcome("created")
+	createdExists := ctx.Repo.GitRepo.IsBranchExist(ctx, form.NewBranchName)
+	if form.CreateTag {
+		createdExists = ctx.Repo.GitRepo.IsTagExist(ctx, form.NewBranchName)
+	}
+	u.Set(attribute.Bool("branch_exists_after", createdExists))
 	if form.CreateTag {
 		ctx.Flash.Success(ctx.Tr("repo.tag.create_success", form.NewBranchName))
 		ctx.Redirect(ctx.Repo.RepoLink + "/src/tag/" + util.PathEscapeSegments(form.NewBranchName))

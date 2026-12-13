@@ -10,12 +10,16 @@ import (
 
 	"gitea.dev/models/organization"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	shared_user "gitea.dev/routers/web/shared/user"
 	"gitea.dev/services/context"
 	org_service "gitea.dev/services/org"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -80,32 +84,50 @@ func Members(ctx *context.Context) {
 
 // MembersAction response for operation to a member of organization
 func MembersAction(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "org_member_action", trace.WithAttributes(
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("org_action", ctx.PathParam("action")),
+		attribute.Bool("doer_is_org_owner", ctx.Org.IsOwner),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	member, err := user_model.GetUserByID(ctx, ctx.FormInt64("uid"))
 	if errors.Is(err, util.ErrNotExist) {
+		outcome = "refused_not_found"
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	} else if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("GetUserByID", err)
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("org_member_id", member.ID), attribute.Bool("doer_is_target", ctx.Doer.ID == member.ID))
 	org := ctx.Org.Organization
 
 	switch ctx.PathParam("action") {
 	case "private":
 		if ctx.Doer.ID != member.ID && !ctx.Org.IsOwner {
+			outcome = "refused_not_permitted"
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
 		err = organization.ChangeOrgUserStatus(ctx, org.ID, member.ID, false)
 	case "public":
 		if ctx.Doer.ID != member.ID && !ctx.Org.IsOwner {
+			outcome = "refused_not_permitted"
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
 		err = organization.ChangeOrgUserStatus(ctx, org.ID, member.ID, true)
 	case "remove":
 		if !ctx.Org.IsOwner {
+			outcome = "refused_not_permitted"
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
@@ -113,6 +135,7 @@ func MembersAction(ctx *context.Context) {
 	case "leave":
 		err = org_service.RemoveOrgUser(ctx, org, ctx.Doer)
 		if err == nil {
+			outcome = "done"
 			ctx.Flash.Success(ctx.Tr("form.organization_leave_success", org.DisplayName()))
 			ctx.JSONRedirect(setting.AppSubURL + "/")
 			return
@@ -120,14 +143,17 @@ func MembersAction(ctx *context.Context) {
 	}
 
 	if err == nil {
+		outcome = "done"
 		ctx.JSONOK()
 		return
 	}
 
 	if organization.IsErrLastOrgOwner(err) {
+		outcome = "refused_last_owner"
 		ctx.JSONError(ctx.Tr("form.last_org_owner"))
 		return
 	}
 
+	logika.Fail(span, err)
 	ctx.JSONErrorAuto(err)
 }

@@ -7,6 +7,7 @@ package repo
 import (
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"slices"
 	"strconv"
@@ -1153,6 +1154,13 @@ func Delete(ctx *context.APIContext) {
 
 	owner := ctx.Repo.Owner
 	repo := ctx.Repo.Repository
+
+	span := utils.StartAction(ctx, "api_repo_delete",
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin()),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()))
+	defer utils.EndAction(ctx, span)
 
 	if ctx.Repo.GitRepo != nil {
 		ctx.Repo.GitRepo.Close()

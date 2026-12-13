@@ -9,7 +9,11 @@ import (
 	"time"
 
 	"gitea.dev/models/db"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // UpdateRepositoryOwnerNames updates repository owner_names (this should only be used when the ownerName has changed case)
@@ -105,11 +109,23 @@ func (err ErrRepoFilesAlreadyExist) Unwrap() error {
 }
 
 // UpdateRepoSize updates the repository size, calculating it using getDirectorySize
-func UpdateRepoSize(ctx context.Context, repoID, gitSize, lfsSize int64) error {
-	_, err := db.GetEngine(ctx).ID(repoID).Cols("size", "git_size", "lfs_size").NoAutoTime().Update(&Repository{
+func UpdateRepoSize(ctx context.Context, repoID, gitSize, lfsSize int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_size_update", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("repo_git_size_bytes", gitSize),
+		attribute.Int64("repo_lfs_size_bytes", lfsSize),
+		attribute.Int64("repo_size_bytes_requested", gitSize+lfsSize),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(err == nil, "updated", "failed")))
+		logika.Fail(span, err)
+		span.End()
+	}()
+	n, err := db.GetEngine(ctx).ID(repoID).Cols("size", "git_size", "lfs_size").NoAutoTime().Update(&Repository{
 		Size:    gitSize + lfsSize,
 		GitSize: gitSize,
 		LFSSize: lfsSize,
 	})
+	span.SetAttributes(attribute.Int64("repo_rows_updated", n))
 	return err
 }

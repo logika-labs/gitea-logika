@@ -4,6 +4,7 @@
 package common
 
 import (
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strings"
 
@@ -25,6 +26,10 @@ func BlockExpensive() func(next http.Handler) http.Handler {
 			ret := determineRequestPriority(reqctx.FromContext(req.Context()))
 			if !ret.SignedIn {
 				if ret.Expensive || ret.LongPolling {
+					recordRefusal(req.Context(), "refused_anonymous_expensive", http.StatusSeeOther,
+						attribute.Bool("doer_is_signed", ret.SignedIn),
+						attribute.Bool("route_is_expensive", ret.Expensive),
+						attribute.Bool("route_is_long_polling", ret.LongPolling))
 					http.Redirect(w, req, middleware.RedirectLinkUserLogin(req), http.StatusSeeOther)
 					return
 				}

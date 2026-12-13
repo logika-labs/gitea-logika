@@ -20,11 +20,14 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
 	"github.com/dlclark/regexp2/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -759,11 +762,38 @@ func (pr *PullRequest) Mergeable(ctx context.Context) bool {
 }
 
 // HasEnoughApprovals returns true if pr has enough granted approvals.
-func HasEnoughApprovals(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) bool {
+func HasEnoughApprovals(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) (enough bool) {
+	ctx, span := logika.Tracer.Start(ctx, "pull_approvals_check", trace.WithAttributes(
+		attribute.Int64("pull_request_id", pr.ID),
+		attribute.Int64("issue_id", pr.IssueID),
+		attribute.Int64("pull_approvals_required", protectBranch.RequiredApprovals),
+		attribute.Bool("pull_approvals_ignore_stale", protectBranch.IgnoreStaleApprovals),
+	))
+	outcome := "not_enough"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if protectBranch.RequiredApprovals == 0 {
+		outcome = "not_required"
 		return true
 	}
-	return GetGrantedApprovalsCount(ctx, protectBranch, pr) >= protectBranch.RequiredApprovals
+	granted := GetGrantedApprovalsCount(ctx, protectBranch, pr)
+	sess := db.GetEngine(ctx).Table("review").Where("issue_id = ?", pr.IssueID).
+		And("type = ?", ReviewTypeApprove).And("official = ?", true).And("dismissed = ?", false)
+	if protectBranch.IgnoreStaleApprovals {
+		sess = sess.And("stale = ?", false)
+	}
+	var reviewers []int64
+	if err := sess.Distinct("reviewer_id").Find(&reviewers); err == nil {
+		span.SetAttributes(attribute.Int64("pull_approval_reviewers_distinct", int64(len(reviewers))))
+	}
+	span.SetAttributes(attribute.Int64("pull_approvals_granted", granted))
+	if granted >= protectBranch.RequiredApprovals {
+		outcome = "enough"
+		return true
+	}
+	return false
 }
 
 // GetGrantedApprovalsCount returns the number of granted approvals for pr. A granted approval must be authored by a user in an approval whitelist.

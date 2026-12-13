@@ -41,7 +41,7 @@ func toExternalLoginUser(authSourceID int64, user *user_model.User, gothUser got
 }
 
 // LinkAccountToUser link the gothUser to the user
-func LinkAccountToUser(ctx context.Context, authSourceID int64, user *user_model.User, gothUser goth.User) error {
+func linkAccountToUser(ctx context.Context, authSourceID int64, user *user_model.User, gothUser goth.User) error {
 	externalLoginUser := toExternalLoginUser(authSourceID, user, gothUser)
 
 	if err := user_model.LinkExternalToUser(ctx, user, externalLoginUser); err != nil {

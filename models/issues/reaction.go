@@ -13,10 +13,13 @@ import (
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -219,14 +222,47 @@ type ReactionOptions struct {
 }
 
 // CreateReaction creates reaction for issue or comment.
-func CreateReaction(ctx context.Context, opts *ReactionOptions) (*Reaction, error) {
+func CreateReaction(ctx context.Context, opts *ReactionOptions) (_ *Reaction, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "reaction_create", trace.WithAttributes(
+		attribute.Int64("user_id", opts.DoerID),
+		attribute.Int64("issue_id", opts.IssueID),
+		attribute.Int64("comment_id", opts.CommentID),
+		attribute.Int64("reaction_type_length", int64(len(opts.Type))),
+		attribute.Bool("reaction_type_allowed", setting.UI.ReactionsLookup.Contains(opts.Type)),
+	))
+	outcome := "error"
+	defer func() {
+		if outcome == "created" {
+			findOpts := FindReactionsOptions{IssueID: opts.IssueID, CommentID: opts.CommentID, Reaction: opts.Type, UserID: opts.DoerID}
+			if findOpts.CommentID == 0 {
+				findOpts.CommentID = -1
+			}
+			if rows, _, findErr := FindReactions(ctx, findOpts); findErr == nil {
+				span.SetAttributes(attribute.Int64("reaction_rows_after", int64(len(rows))))
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	if !setting.UI.ReactionsLookup.Contains(opts.Type) {
+		outcome = "refused_type_not_allowed"
 		return nil, ErrForbiddenIssueReaction{opts.Type}
 	}
 
-	return db.WithTx2(ctx, func(ctx context.Context) (*Reaction, error) {
+	reaction, err := db.WithTx2(ctx, func(ctx context.Context) (*Reaction, error) {
 		return createReaction(ctx, opts)
 	})
+	switch {
+	case err == nil:
+		outcome = "created"
+	case IsErrReactionAlreadyExist(err):
+		outcome = "skipped_already_exists"
+	}
+	return reaction, err
 }
 
 // DeleteReaction deletes reaction for issue or comment.

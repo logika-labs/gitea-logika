@@ -11,6 +11,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	"gitea.dev/services/repository/files"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func NewDiffPatch(ctx *context.Context) {
@@ -26,11 +28,14 @@ func NewDiffPatch(ctx *context.Context) {
 
 // NewDiffPatchPost response for sending patch page
 func NewDiffPatchPost(ctx *context.Context) {
-	parsed := prepareEditorCommitSubmittedForm[*forms.EditRepoFileForm](ctx)
+	u := BeginUnit(ctx, "repo_file_commit", attribute.Int64("repo_id", RepoID(ctx)), attribute.Int64("user_id", DoerID(ctx)))
+	defer u.End()
+	parsed := prepareEditorCommitSubmittedForm[*forms.EditRepoFileForm](ctx, u)
 	if ctx.Written() {
 		return
 	}
 
+	u.Set(attribute.String("file_commit_operation", "apply_patch"))
 	defaultCommitMessage := ctx.Locale.TrString("repo.editor.patch")
 	_, err := files.ApplyDiffPatch(ctx, ctx.Repo.Repository, ctx.Doer, &files.ApplyDiffPatchOptions{
 		LastCommitID: parsed.form.LastCommit,
@@ -45,8 +50,10 @@ func NewDiffPatchPost(ctx *context.Context) {
 		err = util.ErrorWrapTranslatable(err, "repo.editor.fail_to_apply_patch")
 	}
 	if err != nil {
-		editorHandleFileOperationError(ctx, parsed.NewBranchName, err)
+		editorHandleFileOperationError(ctx, u, parsed.NewBranchName, err)
 		return
 	}
+	u.Outcome("committed")
+	u.Set(attribute.Bool("file_commit_branch_exists_after", ctx.Repo.GitRepo.IsBranchExist(ctx, parsed.NewBranchName)))
 	redirectForCommitChoice(ctx, parsed, parsed.form.TreePath)
 }

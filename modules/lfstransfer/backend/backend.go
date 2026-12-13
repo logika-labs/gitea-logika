@@ -14,9 +14,12 @@ import (
 
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/lfs"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 
 	"github.com/charmbracelet/git-lfs-transfer/transfer"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Version is the git-lfs-transfer protocol version number.
@@ -50,7 +53,22 @@ func New(ctx context.Context, reqPath, op, token string, logger transfer.Logger)
 }
 
 // Batch implements transfer.Backend
-func (g *GiteaBackend) Batch(_ string, pointers []transfer.BatchItem, args transfer.Args) ([]transfer.BatchItem, error) {
+func (g *GiteaBackend) Batch(_ string, pointers []transfer.BatchItem, args transfer.Args) (out []transfer.BatchItem, err error) {
+	_, span := logika.Tracer.Start(g.ctx, "lfs_ssh_batch", trace.WithAttributes(
+		attribute.String("lfs_operation", g.op), attribute.Int64("lfs_objects_requested", int64(len(pointers)))))
+	defer span.End()
+	defer func() {
+		present := 0
+		for _, item := range out {
+			if item.Present {
+				present++
+			}
+		}
+		if err == nil {
+			span.SetAttributes(attribute.Int64("lfs_objects_answered", int64(len(out))), attribute.Int64("lfs_objects_present", int64(present)))
+		}
+		logika.Fail(span, err)
+	}()
 	reqBody := lfs.BatchRequest{Operation: g.op}
 	if transfer, ok := args[argTransfer]; ok {
 		reqBody.Transfers = []string{transfer}

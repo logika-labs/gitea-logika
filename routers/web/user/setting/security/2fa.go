@@ -16,6 +16,7 @@ import (
 	"gitea.dev/models/auth"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/session"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/web"
@@ -25,6 +26,8 @@ import (
 
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // RegenerateScratchTwoFactor regenerates the user's 2FA scratch code.
@@ -67,6 +70,15 @@ func RegenerateScratchTwoFactor(ctx *context.Context) {
 
 // DisableTwoFactor deletes the user's 2FA settings.
 func DisableTwoFactor(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "web_two_factor_disable", trace.WithAttributes(
+		attribute.Int64("user_id", ctx.Doer.ID),
+	))
+	outcome := "refused"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageMFA) {
 		ctx.HTTPError(http.StatusNotFound)
 		return
@@ -78,9 +90,12 @@ func DisableTwoFactor(ctx *context.Context) {
 	t, err := auth.GetTwoFactorByUID(ctx, ctx.Doer.ID)
 	if err != nil {
 		if auth.IsErrTwoFactorNotEnrolled(err) {
+			outcome = "refused_not_enrolled"
 			ctx.Flash.Error(ctx.Tr("settings.twofa_not_enrolled"))
 			ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 		} else {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("SettingsTwoFactor: Failed to GetTwoFactorByUID", err)
 		}
 		return
@@ -89,14 +104,20 @@ func DisableTwoFactor(ctx *context.Context) {
 	if err = auth.DeleteTwoFactorByID(ctx, t.ID, ctx.Doer.ID); err != nil {
 		if auth.IsErrTwoFactorNotEnrolled(err) {
 			// There is a potential DB race here - we must have been disabled by another request in the intervening period
+			outcome = "refused_not_enrolled"
 			ctx.Flash.Success(ctx.Tr("settings.twofa_disabled"))
 			ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 		} else {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("SettingsTwoFactor: Failed to DeleteTwoFactorByID", err)
 		}
 		return
 	}
 
+	outcome = "disabled"
+	_, stillEnrolled := auth.GetTwoFactorByUID(ctx, ctx.Doer.ID)
+	span.SetAttributes(attribute.Bool("two_factor_remaining", stillEnrolled == nil))
 	audit.Record(ctx, audit_model.UserTwoFactorDisable, ctx.Doer, "two_factor_id", t.ID)
 
 	ctx.Flash.Success(ctx.Tr("settings.twofa_disabled"))
@@ -199,6 +220,15 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 	}
 
 	form := web.GetForm[*forms.TwoFactorAuthForm](ctx)
+	_, span := logika.Tracer.Start(ctx, "web_two_factor_enroll", trace.WithAttributes(
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int("two_factor_code_length", len(form.Passcode)),
+	))
+	outcome := "refused"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	ctx.Data["Title"] = ctx.Tr("settings_title")
 	ctx.Data["PageIsSettingsSecurity"] = true
 	ctx.Data["ShowTwoFactorRequiredMessage"] = false
@@ -211,6 +241,8 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 		return
 	}
 	if err != nil && !auth.IsErrTwoFactorNotEnrolled(err) {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("SettingsTwoFactor: Failed to check if already enrolled with GetTwoFactorByUID", err)
 		return
 	}
@@ -230,7 +262,10 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 		return
 	}
 
-	if !totp.Validate(form.Passcode, secret) {
+	passcodeValid := totp.Validate(form.Passcode, secret)
+	span.SetAttributes(attribute.Bool("two_factor_code_valid", passcodeValid))
+	if !passcodeValid {
+		outcome = "refused_code_invalid"
 		if !twofaGenerateSecretAndQr(ctx) {
 			return
 		}
@@ -244,11 +279,15 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 	}
 	err = t.SetSecret(secret)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("SettingsTwoFactor: Failed to set secret", err)
 		return
 	}
 	token, err := t.GenerateScratchToken()
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("SettingsTwoFactor: Failed to generate scratch token", err)
 		return
 	}
@@ -275,10 +314,15 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 	if newTwoFactorErr != nil {
 		// FIXME: We need to handle a unique constraint fail here it's entirely possible that another request has beaten us.
 		// If there is a unique constraint fail we should just tolerate the error
+		outcome = "error"
+		logika.Fail(span, newTwoFactorErr)
 		ctx.ServerError("SettingsTwoFactor: Failed to save two factor", newTwoFactorErr)
 		return
 	}
 
+	outcome = "enrolled"
+	_, enrolledErr := auth.GetTwoFactorByUID(ctx, ctx.Doer.ID)
+	span.SetAttributes(attribute.Bool("two_factor_stored", enrolledErr == nil))
 	audit.Record(ctx, audit_model.UserTwoFactorEnable, ctx.Doer)
 
 	ctx.Flash.Success(ctx.Tr("settings.twofa_enrolled", token))

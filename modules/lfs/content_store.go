@@ -4,6 +4,7 @@
 package lfs
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,7 +13,11 @@ import (
 	"os"
 
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/storage"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -45,16 +50,34 @@ func (s *ContentStore) Get(pointer Pointer) (storage.Object, error) {
 }
 
 // Put takes a Meta object and an io.Reader and writes the content to the store.
-func (s *ContentStore) Put(pointer Pointer, r io.Reader) error {
+func (s *ContentStore) Put(pointer Pointer, r io.Reader) (err error) {
 	p := pointer.RelativePath()
+	_, span := logika.Tracer.Start(context.Background(), "lfs_object_put", trace.WithAttributes(
+		attribute.String("lfs_oid", pointer.Oid), attribute.Int64("lfs_size_expected", pointer.Size)))
+	defer span.End()
+	outcome, written, cleanupFailed := "stored", int64(-1), false
+	var wrappedRd *hashingReader
+	defer func() {
+		computed := ""
+		if wrappedRd != nil {
+			computed = hex.EncodeToString(wrappedRd.hash.Sum(nil))
+		}
+		span.SetAttributes(attribute.String("lfs_put_outcome", outcome), attribute.Int64("lfs_size_written", written),
+			attribute.Int64("lfs_size_read", wrappedRd.size()), attribute.String("lfs_oid_computed", computed),
+			attribute.Bool("lfs_cleanup_failed", cleanupFailed))
+		if outcome != "stored" {
+			logika.Fail(span, err)
+		}
+	}()
 
 	// Wrap the provided reader with an inline hashing and size checker
-	wrappedRd := newHashingReader(pointer.Size, pointer.Oid, r)
+	wrappedRd = newHashingReader(pointer.Size, pointer.Oid, r)
 
 	// now pass the wrapped reader to Save - if there is a size mismatch or hash mismatch then
 	// the errors returned by the newHashingReader should percolate up to here
-	written, err := s.ObjectStorage.Save(p, wrappedRd, pointer.Size)
+	written, err = s.ObjectStorage.Save(p, wrappedRd, pointer.Size)
 	if err != nil {
+		outcome = putFailureOutcome(err)
 		log.Error("Whilst putting LFS OID[%s]: Failed to copy to tmpPath: %s Error: %v", pointer.Oid, p, err)
 		return err
 	}
@@ -69,12 +92,32 @@ func (s *ContentStore) Put(pointer Pointer, r io.Reader) error {
 
 	// if the upload failed, try to delete the file
 	if err != nil {
+		outcome = putFailureOutcome(err)
 		if errDel := s.ObjectStorage.Delete(p); errDel != nil {
+			cleanupFailed = true
 			log.Error("Cleaning the LFS OID[%s] failed: %v", pointer.Oid, errDel)
 		}
 	}
 
 	return err
+}
+
+func putFailureOutcome(err error) string {
+	switch {
+	case errors.Is(err, ErrHashMismatch):
+		return "refused_hash_mismatch"
+	case errors.Is(err, ErrSizeMismatch):
+		return "refused_size_mismatch"
+	default:
+		return "failed_save"
+	}
+}
+
+func (r *hashingReader) size() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.currentSize
 }
 
 func (s *ContentStore) Stat(pointer Pointer) (os.FileInfo, error) {

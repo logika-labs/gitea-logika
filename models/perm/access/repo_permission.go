@@ -21,8 +21,12 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Permission contains all the permissions related variables to a repository for a user
@@ -424,11 +428,31 @@ func GetDoerRepoPermission(ctx context.Context, repo *repo_model.Repository, use
 // In most request paths, callers should use GetDoerRepoPermission instead.
 // Unlike GetDoerRepoPermission, this helper does not resolve Actions task users.
 func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repository, user *user_model.User) (perm Permission, err error) {
+	var doerID int64
+	if user != nil {
+		doerID = user.ID
+	}
+	ctx, span := logika.Tracer.Start(ctx, "repo_permission", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.Int64("repo_owner_id", repo.OwnerID),
+		attribute.Bool("doer_is_site_admin", user != nil && user.IsAdmin),
+		attribute.Bool("doer_is_restricted", user != nil && user.IsRestricted),
+	))
+	basis := "failed"
 	defer func() {
 		if err == nil {
 			finalProcessRepoUnitPermission(user, &perm)
 		}
 		log.Trace("Permission Loaded for user %-v in repo %-v, permissions: %-+v", user, repo, perm)
+		span.SetAttributes(
+			attribute.String("outcome", basis),
+			attribute.Int("repo_access_mode", int(perm.AccessMode)),
+			attribute.Int("repo_permission_units", len(perm.units)),
+		)
+		logika.Fail(span, err)
+		span.End()
 	}()
 
 	if err = repo.LoadUnits(ctx); err != nil {
@@ -438,6 +462,7 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 
 	// anonymous user visit private repo.
 	if user == nil && repo.IsPrivate {
+		basis = "refused_anonymous_private"
 		perm.AccessMode = perm_model.AccessModeNone
 		return perm, nil
 	}
@@ -449,27 +474,34 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 			return perm, err
 		}
 	}
+	span.SetAttributes(attribute.Bool("doer_is_collaborator", isCollaborator))
 
 	if err = repo.LoadOwner(ctx); err != nil {
 		return perm, err
 	}
+	span.SetAttributes(attribute.Bool("repo_owner_is_org", repo.Owner.IsOrganization()))
 
 	// Prevent strangers from checking out public repo of private organization/users
 	// Allow user if they are a collaborator of a repo within a private user or a private organization but not a member of the organization itself
 	// TODO: rename it to "IsOwnerVisibleToDoer"
-	if !organization.HasOrgOrUserVisible(ctx, repo.Owner, user) && !isCollaborator {
+	ownerVisible := organization.HasOrgOrUserVisible(ctx, repo.Owner, user)
+	span.SetAttributes(attribute.Bool("repo_owner_visible_to_doer", ownerVisible))
+	if !ownerVisible && !isCollaborator {
+		basis = "refused_owner_hidden"
 		perm.AccessMode = perm_model.AccessModeNone
 		return perm, nil
 	}
 
 	// anonymous visit public repo
 	if user == nil {
+		basis = "anonymous_public"
 		perm.AccessMode = perm_model.AccessModeRead
 		return perm, nil
 	}
 
 	// Admin or the owner has super access to the repository
 	if user.IsAdmin || user.ID == repo.OwnerID {
+		basis = "site_admin_or_owner"
 		perm.AccessMode = perm_model.AccessModeOwner
 		return perm, nil
 	}
@@ -479,8 +511,10 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 	if err != nil {
 		return perm, err
 	}
+	span.SetAttributes(attribute.Int("repo_base_access_mode", int(perm.AccessMode)))
 
 	if !repo.Owner.IsOrganization() {
+		basis = "user_repo_access_row"
 		return perm, nil
 	}
 
@@ -493,7 +527,9 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 	if err != nil {
 		return perm, err
 	}
+	span.SetAttributes(attribute.Int("doer_repo_team_count", len(perm.orgRepoTeams)))
 	if len(perm.orgRepoTeams) == 0 {
+		basis = "org_no_team"
 		return perm, nil
 	}
 
@@ -509,6 +545,7 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 	// Apply repository-level access from teams.
 	for _, team := range perm.orgRepoTeams {
 		if team.IsOwnerTeam() || team.AccessMode == perm_model.AccessModeOwner {
+			basis = "org_owner_team"
 			perm.AccessMode = perm_model.AccessModeOwner
 			perm.unitsMode = nil
 			return perm, nil
@@ -526,6 +563,7 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 		}
 	}
 
+	basis = "org_team"
 	return perm, err
 }
 

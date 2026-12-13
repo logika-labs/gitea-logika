@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/auth/password"
@@ -21,7 +23,7 @@ func microcmdUserChangePassword() *cli.Command {
 	return &cli.Command{
 		Name:   "change-password",
 		Usage:  "Change a user's password",
-		Action: runChangePassword,
+		Action: tracedCommand("user_change_password", runChangePassword),
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:     "username",
@@ -56,6 +58,8 @@ func runChangePassword(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("user_id", user.ID), attribute.Int64("admin_password_length", int64(len(c.String("password")))),
+		attribute.Int64("admin_password_min_length", int64(setting.MinPasswordLength)))
 	opts := &user_service.UpdateAuthOptions{
 		Password:           optional.Some(c.String("password")),
 		MustChangePassword: optional.Some(c.Bool("must-change-password")),
@@ -63,9 +67,9 @@ func runChangePassword(ctx context.Context, c *cli.Command) error {
 	if err := user_service.UpdateAuth(ctx, user, opts); err != nil {
 		switch {
 		case errors.Is(err, password.ErrMinLength):
-			return fmt.Errorf("password is not long enough, needs to be at least %d characters", setting.MinPasswordLength)
+			return refuseCommand(ctx, "password_policy", fmt.Errorf("password is not long enough, needs to be at least %d characters", setting.MinPasswordLength))
 		case errors.Is(err, password.ErrComplexity):
-			return errors.New("password does not meet complexity requirements")
+			return refuseCommand(ctx, "password_policy", errors.New("password does not meet complexity requirements"))
 		case errors.Is(err, password.ErrIsPwned):
 			return errors.New("the password is in a list of stolen passwords previously exposed in public data breaches, please try again with a different password, to see more details: https://haveibeenpwned.com/Passwords")
 		default:

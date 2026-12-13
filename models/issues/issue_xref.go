@@ -13,8 +13,11 @@ import (
 	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/references"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -191,17 +194,37 @@ func (issue *Issue) updateCrossReferenceList(list []*crossReference, xref *cross
 // verifyReferencedIssue will check if the referenced issue exists, and whether the doer has permission to do what
 func (issue *Issue) verifyReferencedIssue(stdCtx context.Context, ctx *crossReferencesContext, repo *repo_model.Repository,
 	ref references.IssueReference,
-) (*Issue, references.XRefAction, error) {
-	refAction := ref.Action
+) (refIssue *Issue, refAction references.XRefAction, err error) {
+	stdCtx, span := logika.Tracer.Start(stdCtx, "issue_reference_verify", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", doerIDOf(ctx.Doer)),
+		attribute.Int64("reference_repo_id", repo.ID),
+		attribute.Int64("reference_issue_index", ref.Index),
+		attribute.Int64("reference_action", int64(ref.Action)),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.Int64("reference_action_applied", int64(refAction)))
+		endSpan(span, outcome, err)
+	}()
+
+	refAction = ref.Action
 	refIssue, has, err := db.Get[Issue](stdCtx, builder.Eq{"repo_id": repo.ID, "`index`": ref.Index})
 	if err != nil {
 		return nil, references.XRefActionNone, err
 	} else if !has {
+		outcome = "skipped_issue_not_found"
 		return nil, references.XRefActionNone, nil
 	}
 	if err := refIssue.LoadRepo(stdCtx); err != nil {
 		return nil, references.XRefActionNone, err
 	}
+	span.SetAttributes(
+		attribute.Int64("reference_target_issue_id", refIssue.ID),
+		attribute.Bool("reference_target_is_pull", refIssue.IsPull),
+		attribute.Bool("reference_cross_repo", refIssue.RepoID != ctx.OrigIssue.RepoID),
+	)
 
 	// Close/reopen actions can only be set from pull requests, reopen only to issues
 	if !issue.IsPull || (refIssue.IsPull && refAction == references.XRefActionReopens) {
@@ -219,10 +242,16 @@ func (issue *Issue) verifyReferencedIssue(stdCtx context.Context, ctx *crossRefe
 		if err != nil {
 			return nil, references.XRefActionNone, err
 		}
-		if !perm.CanReadIssuesOrPulls(refIssue.IsPull) {
+		canRead := perm.CanReadIssuesOrPulls(refIssue.IsPull)
+		span.SetAttributes(attribute.Bool("doer_can_read_issues", canRead), attribute.Bool("doer_can_write_issues", perm.CanWriteIssuesOrPulls(refIssue.IsPull)))
+		if !canRead {
+			outcome = "refused_cannot_read"
 			return nil, references.XRefActionNone, nil
 		}
-		if user_model.IsUserBlockedBy(stdCtx, ctx.Doer, refIssue.PosterID, refIssue.Repo.OwnerID) {
+		blocked := user_model.IsUserBlockedBy(stdCtx, ctx.Doer, refIssue.PosterID, refIssue.Repo.OwnerID)
+		span.SetAttributes(attribute.Bool("doer_blocked_by_poster_or_owner", blocked))
+		if blocked {
+			outcome = "refused_blocked_user"
 			return nil, references.XRefActionNone, nil
 		}
 
@@ -238,6 +267,7 @@ func (issue *Issue) verifyReferencedIssue(stdCtx context.Context, ctx *crossRefe
 		}
 	}
 
+	outcome = "verified"
 	return refIssue, refAction, nil
 }
 

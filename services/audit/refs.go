@@ -107,3 +107,12 @@ func scopeRef(scope any) audit_model.EntityRef {
 		return ScopeSystem()
 	}
 }
+
+// scopeSupported reports whether scopeRef understands the scope's type instead of falling back to the system scope.
+func scopeSupported(scope any) bool {
+	switch scope.(type) {
+	case nil, audit_model.EntityRef, *user_model.User, *repository_model.Repository:
+		return true
+	}
+	return false
+}

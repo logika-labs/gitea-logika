@@ -7,6 +7,9 @@ import (
 	"context"
 	"fmt"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	activities_model "gitea.dev/models/activities"
 	issues_model "gitea.dev/models/issues"
 	access_model "gitea.dev/models/perm/access"
@@ -15,6 +18,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 )
@@ -119,7 +123,33 @@ func mailIssueCommentToParticipants(ctx context.Context, comment *mailComment, m
 	return nil
 }
 
-func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*user_model.User, visited container.Set[int64], fromMention bool, customWatchers container.Set[int64]) error {
+func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*user_model.User, visited container.Set[int64], fromMention bool, customWatchers container.Set[int64]) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "mail_issue_recipients", trace.WithAttributes(
+		attribute.Int64("issue_id", comment.Issue.ID),
+		attribute.Int64("repo_id", comment.Issue.RepoID),
+		attribute.Int64("user_id", comment.Doer.ID),
+		attribute.Bool("mail_from_mention", fromMention),
+		attribute.Bool("mail_issue_is_pull", comment.Issue.IsPull),
+		attribute.Int("mail_candidates", len(users)),
+		attribute.Bool("mail_doer_wants_own", comment.Doer.EmailNotificationsPreference == user_model.EmailNotificationsAndYourOwn),
+		attribute.Bool("mail_doer_forced", comment.ForceDoerNotification),
+	))
+	var unmailable, byPreference, alreadyVisited, noAccess, chosen, composed int
+	doerChosen := false
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("mail_skipped_unmailable", unmailable),
+			attribute.Int("mail_skipped_preference", byPreference),
+			attribute.Int("mail_skipped_visited", alreadyVisited),
+			attribute.Int("mail_skipped_no_access", noAccess),
+			attribute.Int("mail_recipients_chosen", chosen),
+			attribute.Bool("mail_doer_chosen", doerChosen),
+			attribute.Int("mail_messages_composed", composed),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	checkUnit := unit.TypeIssues
 	if comment.Issue.IsPull {
 		checkUnit = unit.TypePullRequests
@@ -128,6 +158,7 @@ func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*u
 	langMap := make(map[string][]*user_model.User)
 	for _, user := range users {
 		if !user.IsMailable() {
+			unmailable++
 			continue
 		}
 		// At this point we exclude:
@@ -135,19 +166,24 @@ func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*u
 		if !(user.EmailNotificationsPreference == user_model.EmailNotificationsEnabled ||
 			user.EmailNotificationsPreference == user_model.EmailNotificationsAndYourOwn ||
 			user.EmailNotificationsPreference == user_model.EmailNotificationsOnMention && (fromMention || customWatchers.Contains(user.ID))) {
+			byPreference++
 			continue
 		}
 
 		// if we have already visited this user we exclude them
 		if !visited.Add(user.ID) {
+			alreadyVisited++
 			continue
 		}
 
 		// test if this user is allowed to see the issue/pull
 		if !access_model.CheckRepoUnitUser(ctx, comment.Issue.Repo, user, checkUnit) {
+			noAccess++
 			continue
 		}
 
+		chosen++
+		doerChosen = doerChosen || user.ID == comment.Doer.ID
 		langMap[user.Language] = append(langMap[user.Language], user)
 	}
 
@@ -160,6 +196,7 @@ func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*u
 			if err != nil {
 				return err
 			}
+			composed += len(msgs)
 			SendAsync(msgs...)
 			receivers = receivers[:i]
 		}

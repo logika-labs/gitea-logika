@@ -16,6 +16,7 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/auth/pam"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/web"
@@ -27,6 +28,9 @@ import (
 	"gitea.dev/services/auth/source/sspi"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -440,21 +444,37 @@ func EditAuthSourcePost(ctx *context.Context) {
 
 // DeleteAuthSource response for deleting an auth source
 func DeleteAuthSource(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "admin_auth_source_delete", trace.WithAttributes(
+		attribute.Int64("admin_user_id", ctx.Doer.ID),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	source, err := auth.GetSourceByID(ctx, ctx.PathParamInt64("authid"))
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("auth.GetSourceByID", err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("auth_source_id", source.ID), attribute.String("auth_source_type", source.TypeName()))
 
 	if err = auth_service.DeleteSource(ctx, source); err != nil {
 		if auth.IsErrSourceInUse(err) {
+			outcome = "refused_in_use"
 			ctx.Flash.Error(ctx.Tr("admin.auths.still_in_used"))
 		} else {
+			logika.Fail(span, err)
 			ctx.Flash.Error(fmt.Sprintf("auth_service.DeleteSource: %v", err))
 		}
 		ctx.JSONRedirect(setting.AppSubURL + "/-/admin/auths/" + url.PathEscape(ctx.PathParam("authid")))
 		return
 	}
+	outcome = "deleted"
+	_, getErr := auth.GetSourceByID(ctx, source.ID)
+	span.SetAttributes(attribute.Bool("auth_source_remaining", getErr == nil))
 	log.Trace("Authentication deleted by admin(%s): %d", ctx.Doer.Name, source.ID)
 
 	ctx.Flash.Success(ctx.Tr("admin.auths.deletion_success"))

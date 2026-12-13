@@ -5,6 +5,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -15,10 +16,13 @@ import (
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -305,7 +309,28 @@ func FindRenamedBranch(ctx context.Context, repoID int64, from string) (branch *
 
 // RenameBranch rename a branch
 func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to string, gitAction func(ctx context.Context, isDefault bool) error) (err error) {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := logika.Tracer.Start(ctx, "branch_record_rename", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int("branch_from_length", len(from)),
+		attribute.Int("branch_to_length", len(to)),
+		attribute.Bool("branch_names_equal", from == to),
+	))
+	outcome := "failed"
+	defer func() {
+		if IsErrBranchNotExist(err) {
+			outcome = "refused_source_missing"
+		} else if IsErrBranchAlreadyExists(err) {
+			outcome = "refused_target_exists"
+		} else if errors.Is(err, ErrBranchIsProtected) {
+			outcome = "refused_protected"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		sess := db.GetEngine(ctx)
 
 		// check whether from branch exist
@@ -359,6 +384,7 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 				return err
 			}
 		}
+		span.SetAttributes(attribute.Bool("branch_from_was_default", isDefault), attribute.Bool("branch_default_is_target", repo.DefaultBranch == to))
 
 		// 3. Update protected branch if needed
 		protectedBranch, err := GetProtectedBranchRuleByName(ctx, repo.ID, from)
@@ -390,7 +416,7 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 		}
 
 		// 4. Update all not merged pull request base branch name
-		_, err = sess.Table("pull_request").Where("base_repo_id=? AND base_branch=? AND has_merged=?",
+		basePRs, err := sess.Table("pull_request").Where("base_repo_id=? AND base_branch=? AND has_merged=?",
 			repo.ID, from, false).
 			Update(map[string]any{"base_branch": to})
 		if err != nil {
@@ -398,11 +424,13 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 		}
 
 		// 4.1 Update all not merged pull request head branch name
-		if _, err = sess.Table("pull_request").Where("head_repo_id=? AND head_branch=? AND has_merged=?",
+		headPRs, err := sess.Table("pull_request").Where("head_repo_id=? AND head_branch=? AND has_merged=?",
 			repo.ID, from, false).
-			Update(map[string]any{"head_branch": to}); err != nil {
+			Update(map[string]any{"head_branch": to})
+		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("branch_open_prs_rebased", basePRs+headPRs))
 
 		// 5. insert renamed branch record
 		if err = db.Insert(ctx, &RenamedBranch{
@@ -416,6 +444,10 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 		// 6. do git action
 		return gitAction(ctx, isDefault)
 	})
+	if err == nil {
+		outcome = "renamed"
+	}
+	return err
 }
 
 type FindRecentlyPushedNewBranchesOptions struct {

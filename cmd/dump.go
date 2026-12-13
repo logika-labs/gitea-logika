@@ -6,6 +6,8 @@ package cmd
 
 import (
 	"context"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"os"
 	"path"
 	"path/filepath"
@@ -28,7 +30,7 @@ func newDumpCommand() *cli.Command {
 		Name:        "dump",
 		Usage:       "Dump Gitea files and database",
 		Description: `Dump compresses all related files and database into zip file. It can be used for backup and capture Gitea server image to send to maintainer`,
-		Action:      runDump,
+		Action:      tracedCommand("dump", runDump),
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:    "file",
@@ -111,6 +113,7 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 		fatal("Option --quiet and --verbose cannot both be set")
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("admin_dump_verbose", verbose))
 	// outFileName is either "-" or a file name (will be made absolute)
 	outFileName, outType := dump.PrepareFileNameAndType(cmd.String("file"), cmd.String("type"))
 	if outType == "" {

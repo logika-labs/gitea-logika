@@ -7,12 +7,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	admin_model "gitea.dev/models/admin"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	base "gitea.dev/modules/migration"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/secret"
@@ -56,13 +62,51 @@ func handler(items ...*admin_model.Task) []*admin_model.Task {
 }
 
 // MigrateRepository add migration repository to task
-func MigrateRepository(ctx context.Context, doer, u *user_model.User, opts base.MigrateOptions) error {
+func MigrateRepository(ctx context.Context, doer, u *user_model.User, opts base.MigrateOptions) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "migrate_task_create", trace.WithAttributes(
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int64("owner_id", u.ID),
+		attribute.String("migrate_service", opts.GitServiceType.Name()),
+	))
+	outcome := "failed_create"
+	secretsInPayload := false
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Bool("migrate_payload_has_plain_secret", secretsInPayload),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	task, err := CreateMigrateTask(ctx, doer, u, opts)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("migrate_task_id", task.ID), attribute.Int64("repo_id", task.RepoID))
+	secretsInPayload = payloadHoldsSecret(task.PayloadContent, opts)
 
-	return taskQueue.Push(task)
+	outcome = "failed_enqueue"
+	if err = taskQueue.Push(task); err != nil {
+		return err
+	}
+	outcome = "queued"
+	return nil
+}
+
+// payloadHoldsSecret reports whether the stored payload still carries a credential the user supplied in the clear.
+func payloadHoldsSecret(payload string, opts base.MigrateOptions) bool {
+	secrets := []string{opts.AuthPassword, opts.AuthToken, opts.AWSSecretAccessKey}
+	if u, err := url.Parse(opts.CloneAddr); err == nil && u.User != nil {
+		password, _ := u.User.Password()
+		secrets = append(secrets, password)
+	}
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(payload, secret) {
+			return true
+		}
+	}
+	return false
 }
 
 // CreateMigrateTask creates a migrate task

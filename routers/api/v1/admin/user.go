@@ -7,6 +7,7 @@ package admin
 import (
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 
 	asymkey_model "gitea.dev/models/asymkey"
@@ -81,6 +82,12 @@ func CreateUser(ctx *context.APIContext) {
 
 	form := web.GetForm[*api.CreateUserOption](ctx)
 
+	span := utils.StartAction(ctx, "api_admin_user_create",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int("password_length", len(form.Password)),
+		attribute.Int("password_min_length", setting.MinPasswordLength))
+	defer utils.EndAction(ctx, span)
+
 	u := &user_model.User{
 		Name:               form.Username,
 		FullName:           form.FullName,
@@ -99,6 +106,7 @@ func CreateUser(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("login_type_is_plain", u.LoginType == auth.Plain))
 	if u.LoginType == auth.Plain {
 		if len(form.Password) < setting.MinPasswordLength {
 			ctx.APIError(http.StatusBadRequest, "PasswordIsRequired")
@@ -146,6 +154,7 @@ func CreateUser(ctx *context.APIContext) {
 		ctx.Resp.Header().Add("X-Gitea-Warning", fmt.Sprintf("the domain of user email %s conflicts with EMAIL_DOMAIN_ALLOWLIST or EMAIL_DOMAIN_BLOCKLIST", u.Email))
 	}
 
+	span.SetAttributes(attribute.Int64("created_user_id", u.ID))
 	audit.Record(ctx, audit_model.UserCreate, u)
 
 	log.Trace("Account created by admin (%s): %s", ctx.Doer.Name, u.Name)
@@ -288,6 +297,14 @@ func DeleteUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+
+	span := utils.StartAction(ctx, "api_admin_user_delete",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("target_user_id", ctx.ContextUser.ID),
+		attribute.Bool("target_is_organization", ctx.ContextUser.IsOrganization()),
+		attribute.Bool("target_is_doer", ctx.ContextUser.ID == ctx.Doer.ID),
+		attribute.Bool("purge", ctx.FormBool("purge")))
+	defer utils.EndAction(ctx, span)
 
 	if ctx.ContextUser.IsOrganization() {
 		ctx.APIError(http.StatusUnprocessableEntity, "target is an organization but not user")

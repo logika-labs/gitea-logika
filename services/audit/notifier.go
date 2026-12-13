@@ -7,11 +7,15 @@ import (
 	"context"
 	"fmt"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	audit_model "gitea.dev/models/audit"
 	issues_model "gitea.dev/models/issues"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	notify_service "gitea.dev/services/notify"
 )
 
@@ -57,9 +61,20 @@ func issueLabel(issue *issues_model.Issue) string {
 	return fmt.Sprintf("#%d", issue.Index)
 }
 
+// recordDropped says an event was not recorded because the entity it belongs to could not be resolved.
+func recordDropped(ctx context.Context, reason string, issueID int64, err error) {
+	_, span := logika.Tracer.Start(ctx, "audit_dropped", trace.WithAttributes(
+		attribute.String("audit_drop_reason", reason),
+		attribute.Int64("issue_id", issueID),
+	))
+	logika.Fail(span, err)
+	span.End()
+}
+
 func loadIssueRepo(ctx context.Context, issue *issues_model.Issue) *repo_model.Repository {
 	if issue.Repo == nil {
 		if err := issue.LoadRepo(ctx); err != nil {
+			recordDropped(ctx, "load_issue_repo", issue.ID, err)
 			log.Error("audit: LoadRepo for issue %d: %v", issue.ID, err)
 			return nil
 		}
@@ -69,6 +84,7 @@ func loadIssueRepo(ctx context.Context, issue *issues_model.Issue) *repo_model.R
 
 func loadPullRequestRepo(ctx context.Context, pr *issues_model.PullRequest) *repo_model.Repository {
 	if err := pr.LoadIssue(ctx); err != nil {
+		recordDropped(ctx, "load_pull_request_issue", pr.IssueID, err)
 		log.Error("audit: LoadIssue for pull request %d: %v", pr.ID, err)
 		return nil
 	}

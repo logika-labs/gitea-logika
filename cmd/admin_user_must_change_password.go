@@ -6,6 +6,8 @@ package cmd
 import (
 	"context"
 	"errors"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/setting"
@@ -17,7 +19,7 @@ func microcmdUserMustChangePassword() *cli.Command {
 	return &cli.Command{
 		Name:   "must-change-password",
 		Usage:  "Set the must change password flag for the provided users or all users",
-		Action: runMustChangePassword,
+		Action: tracedCommand("user_must_change_password", runMustChangePassword),
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:    "all",
@@ -39,7 +41,7 @@ func microcmdUserMustChangePassword() *cli.Command {
 
 func runMustChangePassword(ctx context.Context, c *cli.Command) error {
 	if c.NArg() == 0 && !c.IsSet("all") {
-		return errors.New("either usernames or --all must be provided")
+		return refuseCommand(ctx, "no_selector", errors.New("either usernames or --all must be provided"))
 	}
 
 	mustChangePassword := !c.Bool("unset")
@@ -57,6 +59,8 @@ func runMustChangePassword(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("admin_users_updated", n), attribute.Bool("admin_all_users", all),
+		attribute.Int64("admin_users_named", int64(c.NArg())), attribute.Int64("admin_users_excluded", int64(len(exclude))))
 	// codeql[disable-next-line=go/clear-text-logging]
 	cprintf(c, "Updated %d users setting MustChangePassword to %t\n", n, mustChangePassword)
 	return nil

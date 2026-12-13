@@ -19,6 +19,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func attachmentReadScope(unitType unit.Type) (auth_model.AccessTokenScope, bool) {
@@ -107,31 +109,50 @@ func DeletePendingAttachment(ctx *context.Context) {
 
 // ServeAttachment serve attachments with the given UUID
 func ServeAttachment(ctx *context.Context, uuid string) {
+	u := BeginUnit(ctx, "attachment_serve", attribute.Bool("doer_is_signed", ctx.IsSigned))
+	defer u.End()
+	if ctx.IsSigned {
+		u.Set(attribute.Int64("user_id", DoerID(ctx)))
+	}
 	attach, err := repo_model.GetAttachmentByUUID(ctx, uuid)
 	if err != nil {
 		if repo_model.IsErrAttachmentNotExist(err) {
+			u.Outcome("refused_not_found")
 			ctx.HTTPError(http.StatusNotFound)
 		} else {
+			u.Fail(err)
 			ctx.ServerError("GetAttachmentByUUID", err)
 		}
 		return
 	}
 
 	unitType, repoID, err := repo_service.GetAttachmentLinkedTypeAndRepoID(ctx, attach)
+	u.Set(attribute.Int64("attachment_id", attach.ID),
+		attribute.Int64("attachment_uploader_user_id", attach.UploaderID),
+		attribute.Int64("attachment_release_id", attach.ReleaseID),
+		attribute.Int64("attachment_linked_unit_type", int64(unitType)),
+		attribute.Bool("attachment_is_linked", unitType != unit.TypeInvalid))
 	if err != nil {
+		u.Fail(err)
 		ctx.ServerError("GetAttachmentLinkedTypeAndRepoID", err)
 		return
 	}
 	if repoID == 0 {
 		repoID = attach.RepoID
 	}
+	u.Set(attribute.Int64("attachment_repo_id", repoID))
+	if ctx.Repo.Repository != nil {
+		u.Set(attribute.Int64("repo_id", RepoID(ctx)))
+	}
 	if ctx.Repo.Repository != nil && repoID != 0 && ctx.Repo.Repository.ID != repoID {
+		u.Outcome("refused_other_repo")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
 
 	if unitType == unit.TypeInvalid { // unlinked attachment can only be accessed by the uploader
 		if !(ctx.IsSigned && attach.UploaderID == ctx.Doer.ID) { // We block if not the uploader
+			u.Outcome("refused_not_uploader")
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
@@ -143,11 +164,13 @@ func ServeAttachment(ctx *context.Context, uuid string) {
 		if repo == nil {
 			repo, err = repo_model.GetRepositoryByID(ctx, repoID)
 			if err != nil {
+				u.Fail(err)
 				ctx.ServerError("GetRepositoryByID", err)
 				return
 			}
 			perm, err = access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
 			if err != nil {
+				u.Fail(err)
 				ctx.ServerError("GetDoerRepoPermission", err)
 				return
 			}
@@ -155,7 +178,10 @@ func ServeAttachment(ctx *context.Context, uuid string) {
 			perm = ctx.Repo.Permission
 		}
 
+		u.Set(attribute.Bool("doer_can_read_linked_unit", perm.CanRead(unitType)),
+			attribute.Bool("doer_can_write_releases", perm.CanWrite(unit.TypeReleases)))
 		if !perm.CanRead(unitType) {
+			u.Outcome("refused_no_read_access")
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
@@ -167,10 +193,13 @@ func ServeAttachment(ctx *context.Context, uuid string) {
 		if unitType == unit.TypeReleases && attach.ReleaseID != 0 && !perm.CanWrite(unit.TypeReleases) {
 			rel, err := repo_model.GetReleaseByID(ctx, attach.ReleaseID)
 			if err != nil {
+				u.Fail(err)
 				ctx.ServerError("GetReleaseByID", err)
 				return
 			}
+			u.Set(attribute.Bool("attachment_release_is_draft", rel.IsDraft))
 			if rel.IsDraft {
+				u.Outcome("refused_draft_release")
 				ctx.HTTPError(http.StatusNotFound)
 				return
 			}
@@ -179,12 +208,16 @@ func ServeAttachment(ctx *context.Context, uuid string) {
 		if requiredScope, ok := attachmentReadScope(unitType); ok {
 			context.CheckTokenScopes(ctx, repo, requiredScope)
 			if ctx.Written() {
+				u.Outcome("refused_token_scope")
 				return
 			}
 		}
 	}
 
+	u.Outcome("served")
 	if err := attach.IncreaseDownloadCount(ctx); err != nil {
+		u.Outcome("error")
+		u.Fail(err)
 		ctx.ServerError("IncreaseDownloadCount", err)
 		return
 	}
@@ -206,6 +239,8 @@ func ServeAttachment(ctx *context.Context, uuid string) {
 	// If we have matched and access to release or issue
 	fr, err := storage.Attachments.Open(attach.RelativePath())
 	if err != nil {
+		u.Outcome("error")
+		u.Fail(err)
 		ctx.ServerError("Open", err)
 		return
 	}

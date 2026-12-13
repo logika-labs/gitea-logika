@@ -36,7 +36,11 @@ import (
 	"gitea.dev/modelmigration/v29"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"xorm.io/xorm/names"
 )
@@ -504,33 +508,55 @@ func migrationIDNumberToDBVersion(idNumber int64) int64 {
 }
 
 // Migrate database to current version
-func Migrate(ctx context.Context, x base.EngineMigration) error {
+func Migrate(ctx context.Context, x base.EngineMigration) (err error) {
 	migrations := prepareMigrationTasks()
 	maxDBVer := calcDBVersion(migrations)
+
+	ctx, span := logika.Tracer.Start(ctx, "db_migrate", trace.WithAttributes(attribute.Int64("db_version_expected", maxDBVer)))
+	defer span.End()
+	outcome, applied := "migrated", 0
+	var versionBefore int64 = -1
+	versionAfter := int64(-1)
+	defer func() {
+		span.SetAttributes(attribute.String("db_migrate_outcome", outcome), attribute.Int64("db_migrations_applied", int64(applied)),
+			attribute.Int64("db_version_before", versionBefore), attribute.Int64("db_version_after", versionAfter))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+	}()
+	fail := func(e error) error {
+		outcome, err = "failed", e
+		return e
+	}
 
 	// Set a new clean the default mapper to GonicMapper as that is the default for Gitea.
 	x.SetMapper(names.GonicMapper{})
 	if err := x.Sync(new(Version)); err != nil {
-		return fmt.Errorf("sync: %w", err)
+		return fail(fmt.Errorf("sync: %w", err))
 	}
 
 	currentVersion := &Version{ID: 1}
 	has, err := x.Get(currentVersion)
 	if err != nil {
-		return fmt.Errorf("get: %w", err)
+		return fail(fmt.Errorf("get: %w", err))
 	} else if !has {
 		// If the version record does not exist, it is a fresh installation, and we can skip all migrations.
 		// XORM model framework will create all tables when initializing.
+		outcome = "fresh_install"
 		currentVersion.ID = 0
 		currentVersion.Version = maxDBVer
 		if _, err = x.Insert(currentVersion); err != nil {
-			return fmt.Errorf("insert: %w", err)
+			return fail(fmt.Errorf("insert: %w", err))
 		}
 	}
 
 	curDBVer := currentVersion.Version
+	versionBefore, versionAfter = curDBVer, curDBVer
 	// Outdated Gitea database version is not supported
 	if curDBVer < minDBVersion {
+		outcome = "refused_too_old"
+		span.SetAttributes(attribute.String("db_migrate_outcome", outcome), attribute.Int64("db_version_before", curDBVer), attribute.Int64("db_version_after", curDBVer))
+		span.End()
 		log.Fatal(`Gitea no longer supports auto-migration from your previously installed version.
 Please try upgrading to a lower version first (suggested v1.6.4), then upgrade to this version.`)
 		return nil
@@ -538,18 +564,21 @@ Please try upgrading to a lower version first (suggested v1.6.4), then upgrade t
 
 	// Downgrading Gitea's database version not supported
 	if maxDBVer < curDBVer {
+		outcome = "refused_newer_database"
 		msg := fmt.Sprintf("Your database (migration version: %d) is for a newer Gitea, you can not use the newer database for this old Gitea release (%d).", curDBVer, maxDBVer)
 		msg += "\nGitea will exit to keep your database safe and unchanged. Please use the correct Gitea release, do not change the migration version manually (incorrect manual operation may lose data)."
 		if !setting.IsProd {
 			msg += fmt.Sprintf("\nIf you are in development and really know what you're doing, you can force changing the migration version by executing: UPDATE version SET version=%d WHERE id=1;", maxDBVer)
 		}
+		span.SetAttributes(attribute.String("db_migrate_outcome", outcome), attribute.Int64("db_version_before", curDBVer), attribute.Int64("db_version_after", curDBVer))
+		span.End()
 		log.Fatal("Migration Error: %s", msg)
 		return nil
 	}
 
 	// Some migration tasks depend on the git command
 	if err = git.InitSimple(); err != nil {
-		return err
+		return fail(err)
 	}
 
 	// Migrate
@@ -558,12 +587,17 @@ Please try upgrading to a lower version first (suggested v1.6.4), then upgrade t
 		// Reset the mapper between each migration - migrations are not supposed to depend on each other
 		x.SetMapper(names.GonicMapper{})
 		if err = m.Migrate(ctx, x); err != nil {
-			return fmt.Errorf("migration[%d]: %s failed: %w", m.idNumber, m.description, err)
+			return fail(fmt.Errorf("migration[%d]: %s failed: %w", m.idNumber, m.description, err))
 		}
 		currentVersion.Version = migrationIDNumberToDBVersion(m.idNumber)
 		if _, err = x.ID(1).Update(currentVersion); err != nil {
-			return err
+			return fail(err)
 		}
+		versionAfter = currentVersion.Version
+		applied++
+	}
+	if applied == 0 && outcome == "migrated" {
+		outcome = "up_to_date"
 	}
 	return nil
 }

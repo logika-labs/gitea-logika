@@ -12,11 +12,14 @@ import (
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -417,15 +420,20 @@ func changeProjectStatus(ctx context.Context, p *Project, isClosed bool) error {
 
 // DeleteProjectByID deletes a project from a repository. if it's not in a database
 // transaction, it will start a new database transaction
-func DeleteProjectByID(ctx context.Context, id int64) error {
+func DeleteProjectByID(ctx context.Context, id int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "project_delete", trace.WithAttributes(attribute.Int64("project_id", id)))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		p, err := GetProjectByID(ctx, id)
 		if err != nil {
 			if IsErrProjectNotExist(err) {
+				outcome = "skipped_not_found"
 				return nil
 			}
 			return err
 		}
+		span.SetAttributes(attribute.Int64("repo_id", p.RepoID))
 
 		if err := deleteProjectIssuesByProjectID(ctx, id); err != nil {
 			return err
@@ -439,7 +447,12 @@ func DeleteProjectByID(ctx context.Context, id int64) error {
 			return err
 		}
 
-		return updateRepositoryProjectCount(ctx, p.RepoID)
+		if err := updateRepositoryProjectCount(ctx, p.RepoID); err != nil {
+			return err
+		}
+		recordProjectRemains(ctx, span, p)
+		outcome = "deleted"
+		return nil
 	})
 }
 

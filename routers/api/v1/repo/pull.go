@@ -6,6 +6,7 @@ package repo
 import (
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"math"
 	"net/http"
 	"strconv"
@@ -923,6 +924,15 @@ func MergePullRequest(ctx *context.APIContext) {
 
 	form := web.GetForm[*forms.MergePullRequestForm](ctx)
 
+	span := utils.StartAction(ctx, "api_pull_merge",
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Int64("pull_request_index", ctx.PathParamInt64("index")),
+		attribute.String("merge_style", form.Do),
+		attribute.Bool("force_merge", form.ForceMerge),
+		attribute.Bool("merge_when_checks_succeed", form.MergeWhenChecksSucceed),
+		attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin()))
+	defer utils.EndAction(ctx, span)
+
 	pr, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
@@ -939,6 +949,7 @@ func MergePullRequest(ctx *context.APIContext) {
 		return
 	}
 	pr.Issue.Repo = ctx.Repo.Repository
+	span.SetAttributes(attribute.Int64("pull_request_id", pr.ID), attribute.Bool("pull_request_was_merged", pr.HasMerged), attribute.Bool("pull_request_was_closed", pr.Issue.IsClosed))
 
 	if ctx.IsSigned {
 		// Update issue-user.

@@ -493,7 +493,7 @@ func UpdateTaskByState(ctx context.Context, runnerID int64, state *runnerv1.Task
 		} else if !has {
 			return util.ErrNotExist
 		} else if runnerID != task.RunnerID {
-			return errors.New("invalid runner for task")
+			return util.ErrorWrap(util.ErrPermissionDenied, "invalid runner for task")
 		}
 
 		if task.Status.IsDone() {

@@ -8,9 +8,12 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -112,14 +115,31 @@ func IsWatchingRepo(ctx context.Context, userID, repoID int64) bool {
 }
 
 func watchRepoByMode(ctx context.Context, watch *Watch, mode WatchMode) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_watch_change", trace.WithAttributes(
+		attribute.Int64("repo_id", watch.RepoID),
+		attribute.Int64("user_id", watch.UserID),
+		attribute.Int("repo_watch_mode_before", int(watch.Mode)),
+		attribute.Int("repo_watch_mode_requested", int(mode)),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	if watch.UserID <= 0 {
+		outcome = "skipped_anonymous"
 		return nil
 	}
 	if watch.Mode == mode {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 	if mode == WatchModeAuto && (watch.Mode == WatchModeDont || IsWatchModeWatching(watch.Mode)) {
 		// Don't auto watch if already watching or deliberately not watching
+		outcome = "skipped_auto_kept_choice"
 		return nil
 	}
 
@@ -151,8 +171,25 @@ func watchRepoByMode(ctx context.Context, watch *Watch, mode WatchMode) (err err
 	}
 	if repoWatchDelta != 0 {
 		_, err = db.GetEngine(ctx).Exec("UPDATE `repository` SET num_watches = num_watches + ? WHERE id = ?", repoWatchDelta, watch.RepoID)
+		if err != nil {
+			return err
+		}
 	}
-	return err
+	var stored int64
+	if _, err = db.GetEngine(ctx).Table("repository").Where("id = ?", watch.RepoID).Cols("num_watches").Get(&stored); err != nil {
+		return err
+	}
+	rows, err := db.GetEngine(ctx).Where("repo_id = ? AND mode <> ? AND mode <> ?", watch.RepoID, WatchModeNone, WatchModeDont).Count(&Watch{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int("repo_watch_delta", repoWatchDelta),
+		attribute.Int64("repo_num_watches_stored", stored),
+		attribute.Int64("repo_watch_rows", rows),
+	)
+	outcome = "changed"
+	return nil
 }
 
 // WatchRepoAuto watch or unwatch repository.

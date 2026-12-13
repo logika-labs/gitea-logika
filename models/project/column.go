@@ -11,10 +11,13 @@ import (
 	"regexp"
 
 	"gitea.dev/models/db"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -175,17 +178,27 @@ func DeleteColumnByID(ctx context.Context, columnID int64) error {
 // leave the project without a landing column.
 var errColumnIsDefault = util.ErrorWrap(util.ErrUnprocessableContent, "cannot delete the default column")
 
-func deleteColumnByID(ctx context.Context, columnID int64) error {
+func deleteColumnByID(ctx context.Context, columnID int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "project_column_delete", trace.WithAttributes(attribute.Int64("project_column_id", columnID)))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
+
 	column, err := GetColumn(ctx, columnID)
 	if err != nil {
 		if IsErrProjectColumnNotExist(err) {
+			outcome = "skipped_not_found"
 			return nil
 		}
 
 		return err
 	}
+	span.SetAttributes(
+		attribute.Int64("project_id", column.ProjectID),
+		attribute.Bool("project_column_is_default", column.Default),
+	)
 
 	if column.Default {
+		outcome = "refused_default_column"
 		return errColumnIsDefault
 	}
 
@@ -203,9 +216,20 @@ func deleteColumnByID(ctx context.Context, columnID int64) error {
 		return err
 	}
 
+	issuesBefore, countErr := db.GetEngine(ctx).Where("project_id = ? AND project_board_id = ?", column.ProjectID, column.ID).Count(new(ProjectIssue))
+	if countErr == nil {
+		span.SetAttributes(attribute.Int64("project_column_issues_before", issuesBefore))
+	}
 	if _, err := db.GetEngine(ctx).ID(column.ID).NoAutoCondition().Delete(column); err != nil {
 		return err
 	}
+	if n, countErr := db.GetEngine(ctx).Where("project_id = ? AND project_board_id = ?", column.ProjectID, column.ID).Count(new(ProjectIssue)); countErr == nil {
+		span.SetAttributes(attribute.Int64("project_column_issues_remaining", n))
+	}
+	if n, countErr := db.GetEngine(ctx).Where("project_id = ? AND project_board_id = ?", column.ProjectID, defaultColumn.ID).Count(new(ProjectIssue)); countErr == nil {
+		span.SetAttributes(attribute.Int64("project_default_column_issues_after", n))
+	}
+	outcome = "deleted"
 	return nil
 }
 

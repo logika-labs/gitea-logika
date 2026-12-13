@@ -131,7 +131,7 @@ func Init(ctx context.Context) error {
 }
 
 // UpdateRepository updates a repository
-func UpdateRepository(ctx context.Context, repo *repo_model.Repository, visibilityChanged bool) (err error) {
+func updateRepositoryTx(ctx context.Context, repo *repo_model.Repository, visibilityChanged bool) (err error) {
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		if err = updateRepository(ctx, repo, visibilityChanged); err != nil {
 			return fmt.Errorf("updateRepository: %w", err)

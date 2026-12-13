@@ -15,16 +15,45 @@ import (
 	auth_module "gitea.dev/modules/auth"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/audit"
 	source_service "gitea.dev/services/auth/source"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Sync causes this ldap source to synchronize its users with the db
-func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
+func (source *Source) Sync(ctx context.Context, updateExisting bool) (syncErr error) {
 	log.Trace("Doing: SyncExternalUsers[%s]", source.AuthSource.Name)
+
+	ctx, span := logika.Tracer.Start(ctx, "ldap_sync", trace.WithAttributes(
+		attribute.Int64("auth_source_id", source.AuthSource.ID),
+		attribute.Bool("ldap_sync_update_existing", updateExisting),
+		attribute.Bool("ldap_sync_allow_deactivate_all", source.AllowDeactivateAll),
+	))
+	outcome := "error"
+	var usersKnown, entriesFound, usersKept, created, createFailed, updateFailed, deactivated, deactivateFailed int
+	defer func() {
+		if syncErr != nil {
+			logika.Fail(span, syncErr)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("ldap_sync_users_known", usersKnown),
+			attribute.Int("ldap_sync_entries_found", entriesFound),
+			attribute.Int("ldap_sync_users_kept", usersKept),
+			attribute.Int("ldap_sync_users_created", created),
+			attribute.Int("ldap_sync_create_failed", createFailed),
+			attribute.Int("ldap_sync_update_failed", updateFailed),
+			attribute.Int("ldap_sync_users_deactivated", deactivated),
+			attribute.Int("ldap_sync_deactivate_failed", deactivateFailed),
+		)
+		span.End()
+	}()
 
 	// everything this sync changes is attributed to the authentication source,
 	// not to a signed-in user
@@ -39,8 +68,10 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 		log.Error("SyncExternalUsers: %v", err)
 		return err
 	}
+	usersKnown = len(users)
 	select {
 	case <-ctx.Done():
+		outcome = "cancelled"
 		log.Warn("SyncExternalUsers: Cancelled before update of %s", source.AuthSource.Name)
 		return db.ErrCancelledf("Before update of %s", source.AuthSource.Name)
 	default:
@@ -57,12 +88,16 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 
 	sr, err := source.SearchEntries()
 	if err != nil {
+		outcome = "skipped_search_failed"
+		logika.Fail(span, err)
 		log.Error("SyncExternalUsers LDAP source failure [%s], skipped", source.AuthSource.Name)
 		return nil
 	}
+	entriesFound = len(sr)
 
 	if len(sr) == 0 {
 		if !source.AllowDeactivateAll {
+			outcome = "refused_empty_result"
 			log.Error("LDAP search found no entries but did not report an error. Refusing to deactivate all users")
 			return nil
 		}
@@ -80,6 +115,7 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 	for _, su := range sr {
 		select {
 		case <-ctx.Done():
+			outcome = "cancelled"
 			log.Warn("SyncExternalUsers: Cancelled at update of %s before completed update of users", source.AuthSource.Name)
 			// Rewrite authorized_keys file if LDAP Public SSH Key attribute is set and any key was added or removed
 			if sshKeysNeedUpdate {
@@ -104,6 +140,9 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 		}
 
 		if usr != nil {
+			if !keepActiveUsers.Contains(usr.ID) {
+				usersKept++
+			}
 			keepActiveUsers.Add(usr.ID)
 		} else if su.Username == "" {
 			// we cannot create the user if su.Username is empty
@@ -136,8 +175,10 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 
 			err = user_model.CreateUser(ctx, usr, &user_model.Meta{}, overwriteDefault)
 			if err != nil {
+				createFailed++
 				log.Error("SyncExternalUsers[%s]: Error creating user %s: %v", source.AuthSource.Name, su.Username, err)
 			} else {
+				created++
 				audit.Record(ctx, audit_model.UserCreate, usr)
 			}
 
@@ -178,6 +219,7 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 				}
 
 				if err := user_service.UpdateUser(ctx, usr, opts); err != nil {
+					updateFailed++
 					log.Error("SyncExternalUsers[%s]: Error updating user %s: %v", source.AuthSource.Name, usr.Name, err)
 				}
 
@@ -211,6 +253,7 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 
 	select {
 	case <-ctx.Done():
+		outcome = "cancelled"
 		log.Warn("SyncExternalUsers: Cancelled during update of %s before delete users", source.AuthSource.Name)
 		return db.ErrCancelledf("During update of %s before delete users", source.AuthSource.Name)
 	default:
@@ -229,9 +272,16 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 				IsActive: optional.Some(false),
 			}
 			if err := user_service.UpdateUser(ctx, usr, opts); err != nil {
+				deactivateFailed++
 				log.Error("SyncExternalUsers[%s]: Error deactivating user %s: %v", source.AuthSource.Name, usr.Name, err)
+			} else {
+				deactivated++
 			}
 		}
+	}
+	outcome = "synced"
+	if createFailed+updateFailed+deactivateFailed > 0 {
+		outcome = "partial"
 	}
 	return nil
 }

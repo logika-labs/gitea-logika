@@ -15,12 +15,16 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/container"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/references"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -48,8 +52,38 @@ func (err ErrIssueIsClosed) Error() string {
 	return fmt.Sprintf("%s [id: %d, repo_id: %d, index: %d] is already closed", util.Iif(err.IsPull, "Pull Request", "Issue"), err.ID, err.RepoID, err.Index)
 }
 
-func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, isMergePull bool) (*Comment, error) {
+// openDependencies counts the issues the given one still waits on; the close check answers only yes or no.
+func openDependencies(ctx context.Context, issueID int64) (int64, error) {
+	return db.GetEngine(ctx).Table("issue_dependency").
+		Join("INNER", "issue", "issue.id = issue_dependency.dependency_id").
+		Where("issue_dependency.issue_id = ?", issueID).
+		And("issue.is_closed = ?", false).
+		Count()
+}
+
+func startStatusChange(ctx context.Context, issue *Issue, doer *user_model.User, action string) (context.Context, trace.Span) {
+	return logika.Tracer.Start(ctx, "issue_status_set", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("user_id", doerIDOf(doer)),
+		attribute.String("issue_status_transition", action),
+		attribute.Bool("issue_is_closed_before", issue.IsClosed),
+	))
+}
+
+func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, isMergePull bool) (_ *Comment, err error) {
+	ctx, span := startStatusChange(ctx, issue, doer, util.Iif(isMergePull, "merge", "close"))
+	outcome := "error"
+	defer func() {
+		if outcome == "closed" {
+			RecordRepoIssueCounters(ctx, span, issue.RepoID, issue.IsPull)
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	if issue.IsClosed {
+		outcome = "refused_already_closed"
 		return nil, ErrIssueIsClosed{
 			ID:     issue.ID,
 			RepoID: issue.RepoID,
@@ -59,14 +93,20 @@ func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, 
 	}
 
 	// Check for open dependencies
-	if issue.Repo.IsDependenciesEnabled(ctx) {
+	depsEnabled := issue.Repo.IsDependenciesEnabled(ctx)
+	span.SetAttributes(attribute.Bool("issue_dependencies_enabled", depsEnabled))
+	if depsEnabled {
 		// only check if dependencies are enabled and we're about to close an issue, otherwise reopening an issue would fail when there are unsatisfied dependencies
 		noDeps, err := IssueNoDependenciesLeft(ctx, issue)
 		if err != nil {
 			return nil, err
 		}
+		if open, countErr := openDependencies(ctx, issue.ID); countErr == nil {
+			span.SetAttributes(attribute.Int64("issue_dependencies_open", open))
+		}
 
 		if !noDeps {
+			outcome = "refused_dependencies_left"
 			return nil, ErrDependenciesLeft{issue.ID}
 		}
 	}
@@ -79,10 +119,15 @@ func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, 
 		Update(issue); err != nil {
 		return nil, err
 	} else if cnt != 1 {
+		outcome = "refused_changed_concurrently"
 		return nil, ErrIssueAlreadyChanged
 	}
 
-	return updateIssueNumbers(ctx, issue, doer, util.Iif(isMergePull, CommentTypeMergePull, CommentTypeClose))
+	comment, err := updateIssueNumbers(ctx, issue, doer, util.Iif(isMergePull, CommentTypeMergePull, CommentTypeClose))
+	if err == nil {
+		outcome = "closed"
+	}
+	return comment, err
 }
 
 // ErrIssueIsOpen is used when reopen an opened issue
@@ -97,8 +142,18 @@ func (err ErrIssueIsOpen) Error() string {
 	return fmt.Sprintf("%s [id: %d, repo_id: %d, index: %d] is already open", util.Iif(err.IsPull, "Pull Request", "Issue"), err.ID, err.RepoID, err.Index)
 }
 
-func setIssueAsReopen(ctx context.Context, issue *Issue, doer *user_model.User) (*Comment, error) {
+func setIssueAsReopen(ctx context.Context, issue *Issue, doer *user_model.User) (_ *Comment, err error) {
+	ctx, span := startStatusChange(ctx, issue, doer, "reopen")
+	outcome := "error"
+	defer func() {
+		if outcome == "reopened" {
+			RecordRepoIssueCounters(ctx, span, issue.RepoID, issue.IsPull)
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	if !issue.IsClosed {
+		outcome = "refused_already_open"
 		return nil, ErrIssueIsOpen{
 			ID:     issue.ID,
 			RepoID: issue.RepoID,
@@ -115,10 +170,15 @@ func setIssueAsReopen(ctx context.Context, issue *Issue, doer *user_model.User) 
 		Update(issue); err != nil {
 		return nil, err
 	} else if cnt != 1 {
+		outcome = "refused_changed_concurrently"
 		return nil, ErrIssueAlreadyChanged
 	}
 
-	return updateIssueNumbers(ctx, issue, doer, CommentTypeReopen)
+	comment, err := updateIssueNumbers(ctx, issue, doer, CommentTypeReopen)
+	if err == nil {
+		outcome = "reopened"
+	}
+	return comment, err
 }
 
 func updateIssueNumbers(ctx context.Context, issue *Issue, doer *user_model.User, cmtType CommentType) (*Comment, error) {
@@ -314,6 +374,15 @@ func UpdateIssueAttachments(ctx context.Context, issueID int64, uuids []string) 
 
 // ChangeIssueContent changes issue content, as the given user.
 func ChangeIssueContent(ctx context.Context, issue *Issue, doer *user_model.User, content string, contentVersion int) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_content_change", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("user_id", doerIDOf(doer)),
+		attribute.Int64("issue_content_version_read", int64(contentVersion)),
+		attribute.Int64("issue_content_version_loaded", int64(issue.ContentVersion)),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		hasContentHistory, err := HasIssueContentHistory(ctx, issue.ID, 0)
 		if err != nil {
@@ -334,6 +403,7 @@ func ChangeIssueContent(ctx context.Context, issue *Issue, doer *user_model.User
 			return err
 		}
 		if affected == 0 {
+			outcome = "refused_changed_concurrently"
 			return ErrIssueAlreadyChanged
 		}
 
@@ -345,6 +415,10 @@ func ChangeIssueContent(ctx context.Context, issue *Issue, doer *user_model.User
 		if err = issue.AddCrossReferences(ctx, doer, true); err != nil {
 			return fmt.Errorf("addCrossReferences: %w", err)
 		}
+		if versions, countErr := db.GetEngine(ctx).Where("issue_id = ? AND comment_id = 0", issue.ID).Count(new(ContentHistory)); countErr == nil {
+			span.SetAttributes(attribute.Int64("issue_content_history_rows", versions))
+		}
+		outcome = "changed"
 		return nil
 	})
 }
@@ -359,6 +433,30 @@ type NewIssueOptions struct {
 
 // NewIssueWithIndex creates issue with given index
 func NewIssueWithIndex(ctx context.Context, doer *user_model.User, opts NewIssueOptions) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_insert", trace.WithAttributes(
+		attribute.Int64("repo_id", opts.Repo.ID),
+		attribute.Int64("user_id", doerIDOf(doer)),
+		attribute.Bool("issue_is_pull", opts.Issue.IsPull),
+		attribute.Int64("issue_milestone_id_requested", opts.Issue.MilestoneID),
+		attribute.Int64("issue_labels_requested", int64(len(container.SetOf(opts.LabelIDs...)))),
+		attribute.Int64("issue_attachments_requested", int64(len(opts.Attachments))),
+	))
+	outcome := "error"
+	defer func() {
+		if outcome == "created" {
+			span.SetAttributes(attribute.Int64("issue_id", opts.Issue.ID), attribute.Int64("issue_index", opts.Issue.Index))
+			RecordRepoIssueCounters(ctx, span, opts.Repo.ID, opts.Issue.IsPull)
+			if n, countErr := db.GetEngine(ctx).Where("issue_id = ?", opts.Issue.ID).Count(new(IssueLabel)); countErr == nil {
+				span.SetAttributes(attribute.Int64("issue_labels_stored", n))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("issue_id = ?", opts.Issue.ID).Count(new(repo_model.Attachment)); countErr == nil {
+				span.SetAttributes(attribute.Int64("issue_attachments_stored", n))
+			}
+			span.SetAttributes(attribute.Int64("issue_milestone_id_stored", opts.Issue.MilestoneID))
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	e := db.GetEngine(ctx)
 	opts.Issue.Title = strings.TrimSpace(opts.Issue.Title)
 
@@ -366,6 +464,10 @@ func NewIssueWithIndex(ctx context.Context, doer *user_model.User, opts NewIssue
 		milestone, err := GetMilestoneByRepoID(ctx, opts.Issue.RepoID, opts.Issue.MilestoneID)
 		if err != nil && !IsErrMilestoneNotExist(err) {
 			return fmt.Errorf("getMilestoneByID: %w", err)
+		}
+		span.SetAttributes(attribute.Bool("issue_milestone_found", milestone != nil))
+		if milestone != nil {
+			span.SetAttributes(attribute.Int64("issue_milestone_found_repo_id", milestone.RepoID))
 		}
 
 		// Assume milestone is invalid and drop silently.
@@ -422,9 +524,12 @@ func NewIssueWithIndex(ctx context.Context, doer *user_model.User, opts NewIssue
 			return err
 		}
 
+		span.SetAttributes(attribute.Int64("issue_labels_found", int64(len(labels))))
+		droppedLabels := 0
 		for _, label := range labels {
 			// Silently drop invalid labels.
 			if label.RepoID != opts.Repo.ID && label.OrgID != opts.Repo.OwnerID {
+				droppedLabels++
 				continue
 			}
 
@@ -432,6 +537,7 @@ func NewIssueWithIndex(ctx context.Context, doer *user_model.User, opts NewIssue
 				return fmt.Errorf("addLabel [id: %d]: %w", label.ID, err)
 			}
 		}
+		span.SetAttributes(attribute.Int64("issue_labels_dropped_foreign", int64(droppedLabels)))
 	}
 
 	if err = NewIssueUsers(ctx, opts.Repo, opts.Issue); err != nil {
@@ -446,7 +552,11 @@ func NewIssueWithIndex(ctx context.Context, doer *user_model.User, opts NewIssue
 		return err
 	}
 
-	return opts.Issue.AddCrossReferences(ctx, doer, false)
+	if err = opts.Issue.AddCrossReferences(ctx, doer, false); err != nil {
+		return err
+	}
+	outcome = "created"
+	return nil
 }
 
 // NewIssue creates new issue with labels for repository.

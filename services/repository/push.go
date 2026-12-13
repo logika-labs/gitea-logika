@@ -59,7 +59,7 @@ func pushQueueHandler(items ...[]*repo_module.PushUpdateOptions) [][]*repo_modul
 }
 
 // pushQueueHandleUpdates generates push action history feeds for push updating multiple refs
-func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) error {
+func handlePushUpdates(optsList []*repo_module.PushUpdateOptions) error {
 	if len(optsList) == 0 {
 		return nil
 	}

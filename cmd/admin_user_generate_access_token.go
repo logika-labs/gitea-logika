@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	auth_model "gitea.dev/models/auth"
 	user_model "gitea.dev/models/user"
@@ -40,7 +42,7 @@ func newUserGenerateAccessTokenCommand() *cli.Command {
 				Usage: `Comma separated list of scopes to apply to access token, examples: "all", "public-only,read:issue", "write:repository,write:user"`,
 			},
 		},
-		Action: runGenerateAccessToken,
+		Action: tracedCommand("user_generate_access_token", runGenerateAccessToken),
 	}
 }
 
@@ -58,6 +60,7 @@ func runGenerateAccessToken(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("user_id", user.ID))
 	// construct token with name and user so we can make sure it is unique
 	t := &auth_model.AccessToken{
 		Name: c.String("token-name"),
@@ -69,16 +72,16 @@ func runGenerateAccessToken(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 	if exist {
-		return errors.New("access token name has been used already")
+		return refuseCommand(ctx, "token_name_used", errors.New("access token name has been used already"))
 	}
 
 	// make sure the scopes are valid
 	accessTokenScope, err := auth_model.AccessTokenScope(c.String("scopes")).Normalize()
 	if err != nil {
-		return fmt.Errorf("invalid access token scope provided: %w", err)
+		return refuseCommand(ctx, "token_scope", fmt.Errorf("invalid access token scope provided: %w", err))
 	}
 	if !accessTokenScope.HasPermissionScope() {
-		return errors.New("access token does not have any permission")
+		return refuseCommand(ctx, "token_scope", errors.New("access token does not have any permission"))
 	}
 	t.Scope = accessTokenScope
 
@@ -87,6 +90,7 @@ func runGenerateAccessToken(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("admin_access_token_created", true), attribute.String("admin_access_token_scope", string(accessTokenScope)))
 	if c.Bool("raw") {
 		cprintln(c, t.Token)
 	} else {

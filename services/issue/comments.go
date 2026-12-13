@@ -17,10 +17,14 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 	git_service "gitea.dev/services/git"
 	notify_service "gitea.dev/services/notify"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -60,9 +64,31 @@ func CreateRefComment(ctx context.Context, doer *user_model.User, repo *repo_mod
 }
 
 // CreateIssueComment creates a plain issue comment.
-func CreateIssueComment(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, issue *issues_model.Issue, content string, attachments []string) (*issues_model.Comment, error) {
-	if user_model.IsUserBlockedBy(ctx, doer, issue.PosterID, repo.OwnerID) {
-		if !access_model.IsUserRepoAdmin(ctx, repo, doer) {
+func CreateIssueComment(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, issue *issues_model.Issue, content string, attachments []string) (_ *issues_model.Comment, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_comment_post", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("repo_owner_id", repo.OwnerID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int64("issue_poster_id", issue.PosterID),
+		attribute.Int64("comment_attachments_requested", int64(len(attachments))),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
+	blocked := user_model.IsUserBlockedBy(ctx, doer, issue.PosterID, repo.OwnerID)
+	span.SetAttributes(attribute.Bool("doer_blocked_by_poster_or_owner", blocked))
+	if blocked {
+		isAdmin := access_model.IsUserRepoAdmin(ctx, repo, doer)
+		span.SetAttributes(attribute.Bool("doer_is_repo_admin", isAdmin))
+		if !isAdmin {
+			outcome = "refused_blocked_user"
 			return nil, user_model.ErrBlockedUser
 		}
 	}
@@ -90,13 +116,39 @@ func CreateIssueComment(ctx context.Context, doer *user_model.User, repo *repo_m
 		return nil, err
 	}
 
+	span.SetAttributes(
+		attribute.Int64("comment_id", comment.ID),
+		attribute.Int64("comment_mention_count", int64(len(mentions))),
+		attribute.Int64("issue_num_comments_stored", int64(issue.NumComments)),
+	)
+	if n, countErr := db.GetEngine(ctx).Where("comment_id = ?", comment.ID).Count(new(repo_model.Attachment)); countErr == nil {
+		span.SetAttributes(attribute.Int64("comment_attachments_stored", n))
+	}
 	notify_service.CreateIssueComment(ctx, doer, repo, issue, comment, mentions)
 
+	outcome = "posted"
 	return comment, nil
 }
 
 // UpdateComment updates information of comment.
-func UpdateComment(ctx context.Context, c *issues_model.Comment, contentVersion int, doer *user_model.User, oldContent string) error {
+func UpdateComment(ctx context.Context, c *issues_model.Comment, contentVersion int, doer *user_model.User, oldContent string) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_comment_edit", trace.WithAttributes(
+		attribute.Int64("comment_id", c.ID),
+		attribute.Int64("issue_id", c.IssueID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int64("comment_poster_id", c.PosterID),
+		attribute.Int64("comment_type", int64(c.Type)),
+		attribute.Int64("issue_content_version_read", int64(contentVersion)),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	if err := c.LoadIssue(ctx); err != nil {
 		return err
 	}
@@ -104,8 +156,13 @@ func UpdateComment(ctx context.Context, c *issues_model.Comment, contentVersion 
 		return err
 	}
 
-	if user_model.IsUserBlockedBy(ctx, doer, c.Issue.PosterID, c.Issue.Repo.OwnerID) {
-		if !access_model.IsUserRepoAdmin(ctx, c.Issue.Repo, doer) {
+	blocked := user_model.IsUserBlockedBy(ctx, doer, c.Issue.PosterID, c.Issue.Repo.OwnerID)
+	span.SetAttributes(attribute.Bool("doer_blocked_by_poster_or_owner", blocked))
+	if blocked {
+		isAdmin := access_model.IsUserRepoAdmin(ctx, c.Issue.Repo, doer)
+		span.SetAttributes(attribute.Bool("doer_is_repo_admin", isAdmin))
+		if !isAdmin {
+			outcome = "refused_blocked_user"
 			return user_model.ErrBlockedUser
 		}
 	}
@@ -124,7 +181,11 @@ func UpdateComment(ctx context.Context, c *issues_model.Comment, contentVersion 
 		}
 	}
 
+	span.SetAttributes(attribute.Bool("comment_content_changed", c.Content != oldContent))
 	if err := issues_model.UpdateComment(ctx, c, contentVersion, doer); err != nil {
+		if errors.Is(err, issues_model.ErrCommentAlreadyChanged) {
+			outcome = "refused_changed_concurrently"
+		}
 		return err
 	}
 
@@ -135,8 +196,14 @@ func UpdateComment(ctx context.Context, c *issues_model.Comment, contentVersion 
 		}
 	}
 
+	if needsContentHistory {
+		if n, countErr := db.GetEngine(ctx).Where("comment_id = ?", c.ID).Count(new(issues_model.ContentHistory)); countErr == nil {
+			span.SetAttributes(attribute.Int64("issue_content_history_rows", n))
+		}
+	}
 	notify_service.UpdateComment(ctx, doer, c, oldContent)
 
+	outcome = "edited"
 	return nil
 }
 
@@ -199,7 +266,31 @@ func LoadCommentPushCommits(ctx context.Context, c *issues_model.Comment) error 
 }
 
 // FilterReadableComments drops comments pointing at issues doer cannot read and loads RefRepo of the rest
-func FilterReadableComments(ctx context.Context, doer *user_model.User, perm access_model.Permission, issue *issues_model.Issue, comments issues_model.CommentList) (issues_model.CommentList, error) {
+func FilterReadableComments(ctx context.Context, doer *user_model.User, perm access_model.Permission, issue *issues_model.Issue, comments issues_model.CommentList) (_ issues_model.CommentList, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "comment_visibility_filter", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("user_id", func() int64 {
+			if doer == nil {
+				return 0
+			}
+			return doer.ID
+		}()),
+		attribute.Int64("timeline_comments_in", int64(len(comments))),
+	))
+	dropped := 0
+	var kept issues_model.CommentList
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("timeline_comments_dropped", int64(dropped)),
+				attribute.Int64("timeline_comments_out", int64(len(kept))),
+				attribute.Int64("timeline_comments_unreadable_refs", unreadableRefs(ctx, doer, kept)),
+			)
+		}
+		endSpan(span, util.Iif(err == nil, "filtered", "error"), err)
+	}()
+
 	type refTarget struct {
 		repo *repo_model.Repository
 		perm access_model.Permission
@@ -238,6 +329,7 @@ func FilterReadableComments(ctx context.Context, doer *user_model.User, perm acc
 				return nil, err
 			}
 			if !target.perm.CanReadIssuesOrPulls(refIsPull) {
+				dropped++
 				continue
 			}
 			c.RefRepo = target.repo
@@ -247,5 +339,51 @@ func FilterReadableComments(ctx context.Context, doer *user_model.User, perm acc
 		}
 		readable = append(readable, c)
 	}
+	kept = readable
 	return readable, nil
+}
+
+// unreadableRefs counts the comments that point at another repository the doer cannot read, checked again without the
+// filter's per-repository cache.
+func unreadableRefs(ctx context.Context, doer *user_model.User, comments issues_model.CommentList) int64 {
+	var n int64
+	readable := map[int64]bool{}
+	for _, c := range comments {
+		refRepoID, refIsPull := c.RefRepoID, c.RefIsPull
+		if !issues_model.CommentTypeIsRef(c.Type) {
+			if c.DependentIssue == nil {
+				continue
+			}
+			refRepoID, refIsPull = c.DependentIssue.RepoID, c.DependentIssue.IsPull
+		}
+		if refRepoID == 0 {
+			continue
+		}
+		key := refRepoID*2 + util.Iif(refIsPull, int64(1), 0)
+		ok, seen := readable[key]
+		if !seen {
+			repo, err := repo_model.GetRepositoryByID(ctx, refRepoID)
+			if err != nil {
+				continue
+			}
+			repoPerm, err := access_model.GetDoerRepoPermission(ctx, repo, doer)
+			if err != nil {
+				continue
+			}
+			ok = repoPerm.CanReadIssuesOrPulls(refIsPull)
+			readable[key] = ok
+		}
+		if !ok {
+			n++
+		}
+	}
+	return n
+}
+
+func endSpan(span trace.Span, outcome string, err error) {
+	span.SetAttributes(attribute.String("outcome", outcome))
+	if outcome == "error" {
+		logika.Fail(span, err)
+	}
+	span.End()
 }

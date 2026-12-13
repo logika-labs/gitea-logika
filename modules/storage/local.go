@@ -69,6 +69,10 @@ func (l *LocalStorage) Open(path string) (Object, error) {
 
 // Save a file
 func (l *LocalStorage) Save(path string, r io.Reader, size int64) (int64, error) {
+	return tracedSave("local", path, size, func() (int64, error) { return l.save(path, r, size) })
+}
+
+func (l *LocalStorage) save(path string, r io.Reader, size int64) (int64, error) {
 	p := l.buildLocalPath(path)
 	if err := os.MkdirAll(filepath.Dir(p), os.ModePerm); err != nil {
 		return 0, err

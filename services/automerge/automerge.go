@@ -21,6 +21,7 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/timeutil"
@@ -28,6 +29,9 @@ import (
 	notify_service "gitea.dev/services/notify"
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Init runs the task queue to that handles auto merges
@@ -129,7 +133,26 @@ func handleAutoMergeItem(item automergequeue.AutoMergeItem) {
 }
 
 // handlePullRequestAutoMerge merge the pull request if all checks are successful
-func handlePullRequestAutoMerge(ctx context.Context, pr *issues_model.PullRequest, expectedHeadCommitID string) error {
+func handlePullRequestAutoMerge(ctx context.Context, pr *issues_model.PullRequest, expectedHeadCommitID string) (retErr error) {
+	ctx, span := logika.Tracer.Start(ctx, "pull_automerge", trace.WithAttributes(
+		attribute.Int64("pull_request_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.String("automerge_expected_head_commit_id", expectedHeadCommitID),
+	))
+	outcome := "merged"
+	defer func() {
+		if retErr != nil {
+			if errors.Is(retErr, errSkipAutoMerge) {
+				outcome = "skipped"
+				span.SetAttributes(attribute.String("automerge_skip_reason", retErr.Error()))
+			} else {
+				outcome = "error"
+				logika.Fail(span, retErr)
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	_ = pr.LoadIssue(ctx)
 	if (pr.Issue != nil && pr.Issue.IsClosed) || pr.HasMerged {
 		// if the PR has been closed or merged, delete the automerge record and skip
@@ -137,6 +160,7 @@ func handlePullRequestAutoMerge(ctx context.Context, pr *issues_model.PullReques
 		if err != nil {
 			return errors.Join(errSkipAutoMerge, err)
 		}
+		outcome = "dropped_closed_or_merged"
 		return nil
 	}
 
@@ -172,6 +196,7 @@ func handlePullRequestAutoMerge(ctx context.Context, pr *issues_model.PullReques
 	if err != nil {
 		return fmt.Errorf("failed to get ref commit ID: %w", err)
 	}
+	span.SetAttributes(attribute.String("automerge_head_commit_id", headCommitID))
 	if headCommitID != expectedHeadCommitID {
 		return errors.Join(errSkipAutoMerge, errors.New("head commit ID changed"))
 	}
@@ -203,6 +228,7 @@ func handlePullRequestAutoMerge(ctx context.Context, pr *issues_model.PullReques
 	if err != nil {
 		return fmt.Errorf("failed to check pull commit status: %w", err)
 	}
+	span.SetAttributes(attribute.Bool("automerge_status_checks_pass", pass))
 	if !pass {
 		return errors.Join(errSkipAutoMerge, errors.New("unsuccessful status checks"))
 	}

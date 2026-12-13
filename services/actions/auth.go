@@ -4,6 +4,7 @@
 package actions
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,9 +13,12 @@ import (
 
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 
 	"github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type actionsClaims struct {
@@ -88,7 +92,16 @@ func ParseAuthorizationToken(req *http.Request) (int64, error) {
 }
 
 // TokenToTaskID returns the TaskID associated with the provided JWT token
-func TokenToTaskID(token string) (int64, error) {
+func TokenToTaskID(token string) (taskID int64, err error) {
+	_, span := logika.Tracer.Start(context.Background(), "actions_task_token_verify", trace.WithAttributes(attribute.Int("actions_task_token_length", len(token))))
+	defer func() {
+		outcome := "valid"
+		if err != nil {
+			outcome = "refused_invalid"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int64("actions_task_id", taskID))
+		span.End()
+	}()
 	parsedToken, err := jwt.ParseWithClaims(token, &actionsClaims{}, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])

@@ -21,11 +21,15 @@ import (
 	"gitea.dev/modules/indexer/issues/internal"
 	"gitea.dev/modules/indexer/issues/meilisearch"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // IndexerMetadata is used to send data to the queue, so it contains only the ids.
@@ -164,37 +168,52 @@ func InitIssueIndexer(syncReindex bool) {
 }
 
 func getIssueIndexerQueueHandler(ctx context.Context) func(items ...*IndexerMetadata) []*IndexerMetadata {
-	return func(items ...*IndexerMetadata) []*IndexerMetadata {
-		var unhandled []*IndexerMetadata
+	return func(items ...*IndexerMetadata) (unhandled []*IndexerMetadata) {
+		ctx, span := logika.Tracer.Start(ctx, "issue_indexer_handle", trace.WithAttributes(attribute.Int64("indexer_items_in", int64(len(items)))))
+		defer span.End()
+		indexed, deleted, missingDeleted := 0, 0, 0
+		defer func() {
+			span.SetAttributes(attribute.Int64("indexer_items_indexed", int64(indexed)), attribute.Int64("indexer_items_deleted", int64(deleted)),
+				attribute.Int64("indexer_items_gone_from_db", int64(missingDeleted)), attribute.Int64("indexer_items_unhandled", int64(len(unhandled))))
+		}()
 
 		indexer := *globalIndexer.Load()
 		for _, item := range items {
 			log.Trace("IndexerMetadata Process: %d %v %t", item.ID, item.IDs, item.IsDelete)
 			if item.IsDelete {
 				if err := indexer.Delete(ctx, item.IDs...); err != nil {
+					logika.Fail(span, err)
 					log.Error("Issue indexer handler: failed to from index: %v Error: %v", item.IDs, err)
 					unhandled = append(unhandled, item)
+				} else {
+					deleted++
 				}
 				continue
 			}
 			data, existed, err := getIssueIndexerData(ctx, item.ID)
 			if err != nil {
+				logika.Fail(span, err)
 				log.Error("Issue indexer handler: failed to get issue data of %d: %v", item.ID, err)
 				unhandled = append(unhandled, item)
 				continue
 			}
 			if !existed {
 				if err := indexer.Delete(ctx, item.ID); err != nil {
+					logika.Fail(span, err)
 					log.Error("Issue indexer handler: failed to delete issue %d from index: %v", item.ID, err)
 					unhandled = append(unhandled, item)
+				} else {
+					missingDeleted++
 				}
 				continue
 			}
 			if err := indexer.Index(ctx, data); err != nil {
+				logika.Fail(span, err)
 				log.Error("Issue indexer handler: failed to index issue %d: %v", item.ID, err)
 				unhandled = append(unhandled, item)
 				continue
 			}
+			indexed++
 		}
 
 		return unhandled
@@ -282,8 +301,23 @@ const (
 )
 
 // SearchIssues search issues by options.
-func SearchIssues(ctx context.Context, opts *SearchOptions) ([]int64, int64, error) {
+func SearchIssues(ctx context.Context, opts *SearchOptions) (ids []int64, total int64, err error) {
 	ix := *globalIndexer.Load()
+
+	ctx, span := logika.Tracer.Start(ctx, "issue_search", trace.WithAttributes(
+		attribute.Int64("issue_search_keyword_length", int64(len(opts.Keyword))), attribute.Int64("issue_search_repo_ids", int64(len(opts.RepoIDs))),
+		attribute.Bool("issue_search_all_public", opts.AllPublic)))
+	defer span.End()
+	usedDB := false
+	defer func() {
+		pageSize := int64(0)
+		if opts.Paginator != nil {
+			pageSize = int64(opts.Paginator.PageSize)
+		}
+		span.SetAttributes(attribute.Bool("issue_search_used_db", usedDB), attribute.Int64("issue_search_hits", int64(len(ids))),
+			attribute.Int64("issue_search_total", total), attribute.Int64("issue_search_page_size", pageSize))
+		logika.Fail(span, err)
+	}()
 
 	if opts.Keyword == "" || opts.IsKeywordNumeric() {
 		// This is a conservative shortcut.
@@ -293,6 +327,7 @@ func SearchIssues(ctx context.Context, opts *SearchOptions) ([]int64, int64, err
 		// Even worse, the external indexer like elastic search may not be available for a while,
 		// and the user may not be able to list issues completely until it is available again.
 		ix = db.GetIndexer()
+		usedDB = true
 	}
 
 	result, err := ix.Search(ctx, opts)

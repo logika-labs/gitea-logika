@@ -11,10 +11,13 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -166,7 +169,21 @@ func GetTrackedSeconds(ctx context.Context, opts FindTrackedTimesOptions) (track
 }
 
 // AddTime will add the given time (in seconds) to the issue
-func AddTime(ctx context.Context, user *user_model.User, issue *Issue, amount int64, created time.Time) (*TrackedTime, error) {
+func AddTime(ctx context.Context, user *user_model.User, issue *Issue, amount int64, created time.Time) (_ *TrackedTime, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "tracked_time_add", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", doerIDOf(user)),
+		attribute.Int64("tracked_time_seconds_requested", amount),
+	))
+	defer func() {
+		if err == nil {
+			total, sumErr := db.GetEngine(ctx).Where("issue_id = ? AND deleted = ?", issue.ID, false).SumInt(new(TrackedTime), "time")
+			if sumErr == nil {
+				span.SetAttributes(attribute.Int64("issue_tracked_seconds_total", total))
+			}
+		}
+		endSpan(span, util.Iif(err == nil, "added", "error"), err)
+	}()
 	return db.WithTx2(ctx, func(ctx context.Context) (*TrackedTime, error) {
 		t, err := addTime(ctx, user, issue, amount, created)
 		if err != nil {
@@ -190,6 +207,10 @@ func AddTime(ctx context.Context, user *user_model.User, issue *Issue, amount in
 			return nil, err
 		}
 
+		stored := &TrackedTime{}
+		if has, getErr := db.GetEngine(ctx).ID(t.ID).Get(stored); getErr == nil && has {
+			span.SetAttributes(attribute.Int64("tracked_time_seconds_stored", stored.Time))
+		}
 		return t, nil
 	})
 }

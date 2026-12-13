@@ -17,11 +17,14 @@ import (
 	"gitea.dev/modules/globallock"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/translation"
 
 	"github.com/go-co-op/gocron/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -78,13 +81,30 @@ func getCronTaskLockKey(name string) string {
 
 // RunWithUser will run the task incrementing the cron counter at the time with User
 func (t *Task) RunWithUser(doer *user_model.User, config Config) {
+	doerID := int64(0)
+	if doer != nil && doer.ID != -1 {
+		doerID = doer.ID
+	}
+	_, span := logika.Tracer.Start(context.Background(), "cron_task", trace.WithNewRoot(), trace.WithAttributes(
+		attribute.String("cron_task_name", t.Name),
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("cron_task_manual", doerID != 0),
+	))
+	outcome := "failed_lock"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	locked, releaser, err := globallock.TryLock(graceful.GetManager().ShutdownContext(), getCronTaskLockKey(t.Name))
 	if err != nil {
+		logika.Fail(span, err)
 		log.Error("Failed to acquire lock for cron task %q: %v", t.Name, err)
 		return
 	}
 	if !locked {
 		log.Trace("a cron task %q is already running", t.Name)
+		outcome = "skipped_already_running"
 		return
 	}
 	defer releaser()
@@ -96,11 +116,14 @@ func (t *Task) RunWithUser(doer *user_model.User, config Config) {
 	t.ExecTimes++
 	t.lock.Unlock()
 
+	outcome = "not_run"
 	graceful.GetManager().RunWithShutdownContext(func(baseCtx context.Context) {
 		defer func() {
 			if err := recover(); err != nil {
 				// Recover a panic within the execution of the task.
 				combinedErr := fmt.Errorf("%s\n%s", err, log.Stack(2))
+				outcome = "failed_panic"
+				logika.Fail(span, fmt.Errorf("panic in cron task %s: %v", t.Name, err))
 				log.Error("PANIC whilst running task: %s Value: %v", t.Name, combinedErr)
 			}
 		}()
@@ -125,9 +148,12 @@ func (t *Task) RunWithUser(doer *user_model.User, config Config) {
 			if errCancelled, ok := err.(db.ErrCancelled); ok {
 				status = "cancelled"
 				message = errCancelled.Message
+				outcome = "cancelled"
 			} else {
 				status = "error"
 				message = err.Error()
+				outcome = "failed"
+				logika.Fail(span, err)
 			}
 
 			t.lock.Lock()
@@ -137,6 +163,7 @@ func (t *Task) RunWithUser(doer *user_model.User, config Config) {
 			t.lock.Unlock()
 
 			if err := system_model.CreateNotice(ctx, system_model.NoticeTask, config.FormatMessage(translation.NewLocale("en-US"), t.Name, "cancelled", doerName, message)); err != nil {
+				logika.Fail(span, err)
 				log.Error("CreateNotice: %v", err)
 			}
 			return
@@ -147,9 +174,11 @@ func (t *Task) RunWithUser(doer *user_model.User, config Config) {
 		t.LastMessage = ""
 		t.LastDoer = doerName
 		t.lock.Unlock()
+		outcome = "finished"
 
 		if config.DoNoticeOnSuccess() {
 			if err := system_model.CreateNotice(ctx, system_model.NoticeTask, config.FormatMessage(translation.NewLocale("en-US"), t.Name, "finished", doerName)); err != nil {
+				logika.Fail(span, err)
 				log.Error("CreateNotice: %v", err)
 			}
 		}

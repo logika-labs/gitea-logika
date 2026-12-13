@@ -4,6 +4,7 @@
 package private
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -20,6 +21,9 @@ import (
 	"gitea.dev/services/agit"
 	gitea_context "gitea.dev/services/context"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type preReceiveContext struct {
@@ -30,6 +34,25 @@ type preReceiveContext struct {
 	// this context should only contain shared variables, mutable variables like "current branch name" shouldn't be put here
 	canWriteCodeUnitCached *bool
 	protectedTags          []*git_model.ProtectedTag
+
+	// the check of the ref being judged; set per ref, unlike the shared variables above
+	check *checkSpan
+}
+
+// chk is the check of the ref being judged; a context built without one (a caller that judges a single ref) records to a span nobody sees
+func (ctx *preReceiveContext) chk() *checkSpan {
+	if ctx.check == nil {
+		ctx.check = &checkSpan{ctx: ctx.PrivateContext, span: trace.SpanFromContext(context.Background()), outcome: "allowed"}
+	}
+	return ctx.check
+}
+
+func (ctx *preReceiveContext) refuse(outcome string, format string, args ...any) {
+	ctx.chk().refuse(outcome, http.StatusForbidden, format, args...)
+}
+
+func (ctx *preReceiveContext) internal(format string, args ...any) {
+	ctx.chk().internal(format, args...)
 }
 
 func (ctx *preReceiveContext) canWriteCodeUnit() bool {
@@ -53,20 +76,24 @@ func (ctx *preReceiveContext) canWriteCodeRef(refFullName git.RefName) bool {
 
 // assertCanWriteRef returns true if pusher can write to the code ref, otherwise it responds with 403 Forbidden and returns false
 func (ctx *preReceiveContext) assertCanWriteRef(refFullName git.RefName) bool {
-	if !ctx.canWriteCodeRef(refFullName) {
+	canWriteCode := ctx.canWriteCodeUnit()
+	canWriteRef := ctx.canWriteCodeRef(refFullName)
+	ctx.chk().set(attribute.Bool("can_write_code", canWriteCode), attribute.Bool("can_write_ref", canWriteRef))
+	if !canWriteRef {
 		if ctx.Written() {
 			return false
 		}
-		ctx.PrivateUserErrorf(http.StatusForbidden, "User permission denied for writing.")
+		ctx.refuse("refused_no_write", "User permission denied for writing.")
 		return false
 	}
 	return true
 }
 
-func assertCanCreatePullRequest(ctx *gitea_context.PrivateContext, opts *private.HookOptions) bool {
+func assertCanCreatePullRequest(ctx *gitea_context.PrivateContext, opts *private.HookOptions, check *checkSpan) bool {
 	canReadPullRequests := ctx.Repo.Permission.CanRead(unit.TypePullRequests)
+	check.set(attribute.Bool("can_read_pull_requests", canReadPullRequests))
 	if !canReadPullRequests || opts.IsWiki {
-		ctx.PrivateUserErrorf(http.StatusForbidden, "%s", util.Iif(canReadPullRequests, "Pull requests are not supported on the wiki.", "User permission denied for creating pull-request."))
+		check.refuse(util.Iif(canReadPullRequests, "refused_wiki_pull_request", "refused_no_pull_request_access"), http.StatusForbidden, "%s", util.Iif(canReadPullRequests, "Pull requests are not supported on the wiki.", "User permission denied for creating pull-request."))
 		return false
 	}
 	return true
@@ -91,16 +118,34 @@ func HookPreReceive(ctx *gitea_context.PrivateContext) {
 		newCommitID := opts.NewCommitIDs[i]
 		refFullName := opts.RefFullNames[i]
 
+		refKind := "other"
 		switch {
 		case refFullName.IsBranch():
-			preReceiveBranch(ourCtx, oldCommitID, newCommitID, refFullName)
+			refKind = "branch"
 		case refFullName.IsTag():
-			preReceiveTag(ourCtx, refFullName)
+			refKind = "tag"
 		case git.DefaultFeatures().SupportProcReceive && refFullName.IsFor():
+			refKind = "for"
+		}
+		ourCtx.check = startCheck(ctx, "git_push_ref_check",
+			attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+			attribute.Int64("user_id", opts.UserID),
+			attribute.String("ref_kind", refKind),
+			attribute.Bool("is_wiki", opts.IsWiki),
+			attribute.Bool("is_deploy_key", opts.UserID == user_model.DeployKeyUserID),
+			attribute.Bool("is_deletion", newCommitID == ourCtx.Repo.GetObjectFormat().EmptyObjectID().String()),
+			attribute.Int64("pull_request_id", opts.PullRequestID))
+		switch refKind {
+		case "branch":
+			preReceiveBranch(ourCtx, oldCommitID, newCommitID, refFullName)
+		case "tag":
+			preReceiveTag(ourCtx, refFullName)
+		case "for":
 			preReceiveFor(ourCtx, refFullName)
 		default:
 			ourCtx.assertCanWriteRef(refFullName)
 		}
+		ourCtx.check.end()
 		if ctx.Written() {
 			return
 		}
@@ -124,22 +169,30 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 	if ctx.opts.IsWiki && repo.DefaultWikiBranch != "" {
 		defaultBranch = repo.DefaultWikiBranch
 	}
-	if branchName == defaultBranch && newCommitID == objectFormat.EmptyObjectID().String() {
-		ctx.PrivateUserErrorf(http.StatusForbidden, "Branch %s is the default branch and cannot be deleted", branchName)
+	isDefaultBranch := branchName == defaultBranch
+	ctx.chk().set(attribute.Bool("is_default_branch", isDefaultBranch))
+	if isDefaultBranch && newCommitID == objectFormat.EmptyObjectID().String() {
+		ctx.refuse("refused_default_branch_delete", "Branch %s is the default branch and cannot be deleted", branchName)
 		return
 	}
 
 	protectBranch, err := git_model.GetFirstMatchProtectedBranchRule(ctx, repo.ID, branchName)
 	if err != nil {
-		ctx.PrivateInternalErrorf("Unable to get protected branch: %v", err)
+		ctx.internal("Unable to get protected branch: %v", err)
 		return
 	}
 
+	ctx.chk().set(attribute.Bool("protected_rule_found", protectBranch != nil))
 	// Allow pushes to non-protected branches
 	if protectBranch == nil {
 		return
 	}
 	protectBranch.Repo = repo
+	ctx.chk().set(
+		attribute.Bool("protected_rule_allows_force_push", protectBranch.CanForcePush),
+		attribute.Bool("requires_signed_commits", protectBranch.RequireSignedCommits),
+		attribute.Bool("unprotected_files_only", false),
+		attribute.Bool("is_force_push", false))
 
 	// This ref is a protected branch.
 	//
@@ -147,7 +200,7 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 	//
 	// 1. Detect and prevent deletion of the branch
 	if newCommitID == objectFormat.EmptyObjectID().String() {
-		ctx.PrivateUserErrorf(http.StatusForbidden, "Branch %s is protected from deletion", branchName)
+		ctx.refuse("refused_protected_delete", "Branch %s is protected from deletion", branchName)
 		return
 	}
 
@@ -159,13 +212,14 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 			AddDynamicArguments(oldCommitID, "^"+newCommitID).
 			WithEnv(ctx.env).WithRepo(repo).RunStdString(ctx)
 		if err != nil {
-			ctx.PrivateInternalErrorf("Unable to detect force push between %s and %s in %s: %v", oldCommitID, newCommitID, repo.FullName(), err)
+			ctx.internal("Unable to detect force push between %s and %s in %s: %v", oldCommitID, newCommitID, repo.FullName(), err)
 			return
 		} else if len(output) > 0 {
+			ctx.chk().set(attribute.Bool("is_force_push", true))
 			if protectBranch.CanForcePush {
 				isForcePush = true
 			} else {
-				ctx.PrivateUserErrorf(http.StatusForbidden, "Branch %s is protected from force push", branchName)
+				ctx.refuse("refused_force_push", "Branch %s is protected from force push", branchName)
 				return
 			}
 		}
@@ -173,14 +227,16 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 
 	// 3. Enforce require signed commits
 	if protectBranch.RequireSignedCommits {
+		ctx.chk().set(attribute.Bool("unsigned_commit_found", false))
 		err := verifyCommits(ctx, oldCommitID, newCommitID, gitRepo, ctx.env)
 		if err != nil {
 			errUnverified, ok := err.(*errUnverifiedCommit)
 			if !ok {
-				ctx.PrivateInternalErrorf("Unable to check commits from %s to %s: %v", oldCommitID, newCommitID, err)
+				ctx.internal("Unable to check commits from %s to %s: %v", oldCommitID, newCommitID, err)
 				return
 			}
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Branch %s is protected from unverified commit %s", branchName, errUnverified.sha)
+			ctx.chk().set(attribute.Bool("unsigned_commit_found", true))
+			ctx.refuse("refused_unsigned_commit", "Branch %s is protected from unverified commit %s", branchName, errUnverified.sha)
 			return
 		}
 	}
@@ -197,12 +253,13 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 		if err != nil {
 			errFilePathProtected, ok := errors.AsType[pull_service.ErrFilePathProtected](err)
 			if !ok {
-				ctx.PrivateInternalErrorf("Unable to check file protection for commits from %s to %s: %v", oldCommitID, newCommitID, err)
+				ctx.internal("Unable to check file protection for commits from %s to %s: %v", oldCommitID, newCommitID, err)
 				return
 			}
 
 			changedProtectedfiles = true
 			protectedFilePath = errFilePathProtected.Path
+			ctx.chk().set(attribute.Bool("changed_protected_files", true))
 		}
 	}
 
@@ -223,6 +280,7 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 		}
 	}
 
+	ctx.chk().set(attribute.Bool("can_push", canPush))
 	// 6. If we're not allowed to push directly
 	if !canPush {
 		// Is this is a merge from the UI/API?
@@ -231,7 +289,7 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 			//
 			// We are changing a protected file, and we're not allowed to do that
 			if changedProtectedfiles {
-				ctx.PrivateUserErrorf(http.StatusForbidden, "Branch %s is protected from changing file %s", branchName, protectedFilePath)
+				ctx.refuse("refused_protected_file", "Branch %s is protected from changing file %s", branchName, protectedFilePath)
 				return
 			}
 
@@ -240,21 +298,22 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 			if len(globs) > 0 {
 				unprotectedFilesOnly, err := pull_service.CheckUnprotectedFiles(ctx, gitRepo, branchName, oldCommitID, newCommitID, globs, ctx.env)
 				if err != nil {
-					ctx.PrivateInternalErrorf("Unable to check file protection for commits from %s to %s: %v", oldCommitID, newCommitID, err)
+					ctx.internal("Unable to check file protection for commits from %s to %s: %v", oldCommitID, newCommitID, err)
 					return
 				}
 				if unprotectedFilesOnly {
 					// Commit only touches unprotected files, this is allowed
+					ctx.chk().set(attribute.Bool("unprotected_files_only", true))
 					return
 				}
 			}
 
 			// Or we're simply not able to push to this protected branch
 			if isForcePush {
-				ctx.PrivateUserErrorf(http.StatusForbidden, "Not allowed to force-push to protected branch %s", branchName)
+				ctx.refuse("refused_not_allowed_push", "Not allowed to force-push to protected branch %s", branchName)
 				return
 			}
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Not allowed to push to protected branch %s", branchName)
+			ctx.refuse("refused_not_allowed_push", "Not allowed to push to protected branch %s", branchName)
 			return
 		}
 		// 6b. Merge (from UI or API)
@@ -262,7 +321,7 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 		// Get the PR, user and permissions for the user in the repository
 		pr, err := issues_model.GetPullRequestByID(ctx, ctx.opts.PullRequestID)
 		if err != nil {
-			ctx.PrivateInternalErrorf("Unable to get PullRequest %d Error: %v", ctx.opts.PullRequestID, err)
+			ctx.internal("Unable to get PullRequest %d Error: %v", ctx.opts.PullRequestID, err)
 			return
 		}
 
@@ -270,12 +329,13 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 		// Note: we can use ctx.perm and ctx.user directly as they will have been loaded above
 		allowedMerge, err := pull_service.IsUserAllowedToMerge(ctx, pr, ctx.Repo.Permission, ctx.Doer)
 		if err != nil {
-			ctx.PrivateInternalErrorf("Error calculating if allowed to merge: %v", err)
+			ctx.internal("Error calculating if allowed to merge: %v", err)
 			return
 		}
 
+		ctx.chk().set(attribute.Bool("pr_allowed_to_merge", allowedMerge))
 		if !allowedMerge {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Not allowed to push to protected branch %s", branchName)
+			ctx.refuse("refused_pr_merge_not_allowed", "Not allowed to push to protected branch %s", branchName)
 			return
 		}
 
@@ -286,17 +346,17 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 
 		// Now if we're not an admin - we can't overwrite protected files so fail now
 		if changedProtectedfiles {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Branch %s is protected from changing file %s", branchName, protectedFilePath)
+			ctx.refuse("refused_protected_file", "Branch %s is protected from changing file %s", branchName, protectedFilePath)
 			return
 		}
 
 		// Check all status checks and reviews are ok
 		if err := pull_service.CheckPullBranchProtections(ctx, pr, true); err != nil {
 			if errors.Is(err, pull_service.ErrNotReadyToMerge) {
-				ctx.PrivateUserErrorf(http.StatusForbidden, "Not allowed to push to protected branch %s and pr #%d is not ready to be merged: %s", branchName, ctx.opts.PullRequestID, err.Error())
+				ctx.refuse("refused_pr_not_ready", "Not allowed to push to protected branch %s and pr #%d is not ready to be merged: %s", branchName, ctx.opts.PullRequestID, err.Error())
 				return
 			}
-			ctx.PrivateInternalErrorf("Unable to get status of pull request %d: %v", ctx.opts.PullRequestID, err)
+			ctx.internal("Unable to get status of pull request %d: %v", ctx.opts.PullRequestID, err)
 			return
 		}
 	}
@@ -313,33 +373,36 @@ func preReceiveTag(ctx *preReceiveContext, refFullName git.RefName) {
 		var err error
 		ctx.protectedTags, err = git_model.GetProtectedTags(ctx, ctx.Repo.Repository.ID)
 		if err != nil {
-			ctx.PrivateInternalErrorf("Unable to get protected tags: %v", err)
+			ctx.internal("Unable to get protected tags: %v", err)
 			return
 		}
 		ctx.protectedTags = util.SliceNilAsEmpty(ctx.protectedTags)
 	}
 
+	ctx.chk().set(attribute.Int("protected_tag_rules", len(ctx.protectedTags)))
 	isAllowed, err := git_model.IsUserAllowedToControlTag(ctx, ctx.protectedTags, tagName, ctx.opts.UserID)
 	if err != nil {
-		ctx.PrivateInternalErrorf("unable to check allowed tags: %v", err)
+		ctx.internal("unable to check allowed tags: %v", err)
 		return
 	}
+	ctx.chk().set(attribute.Bool("tag_allowed", isAllowed))
 	if !isAllowed {
-		ctx.PrivateUserErrorf(http.StatusForbidden, "Tag %s is protected", tagName)
+		ctx.refuse("refused_tag_protected", "Tag %s is protected", tagName)
 		return
 	}
 }
 
 func preReceiveFor(ctx *preReceiveContext, refFullName git.RefName) {
-	if !assertCanCreatePullRequest(ctx.PrivateContext, ctx.opts) {
+	ctx.chk().set(attribute.Bool("repo_is_empty", ctx.Repo.Repository.IsEmpty))
+	if !assertCanCreatePullRequest(ctx.PrivateContext, ctx.opts, ctx.chk()) {
 		return
 	} else if ctx.Repo.Repository.IsEmpty {
-		ctx.PrivateUserErrorf(http.StatusForbidden, "Can't create pull request for an empty repository.")
+		ctx.refuse("refused_empty_repo", "Can't create pull request for an empty repository.")
 	} else if _, _, err := agit.GetAgitBranchInfo(ctx, ctx.Repo.Repository.ID, refFullName.ForBranchName()); err != nil {
 		if errors.Is(err, util.ErrNotExist) {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Unexpected ref: %s", refFullName)
+			ctx.refuse("refused_unexpected_ref", "Unexpected ref: %s", refFullName)
 		} else {
-			ctx.PrivateInternalErrorf("Unable to get branch info for ref %s: %v", refFullName, err)
+			ctx.internal("Unable to get branch info for ref %s: %v", refFullName, err)
 		}
 	}
 }

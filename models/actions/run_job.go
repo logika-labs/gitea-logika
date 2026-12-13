@@ -16,10 +16,13 @@ import (
 	"gitea.dev/modules/actions/jobparser"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -517,6 +520,33 @@ func UpdateRunJob(ctx context.Context, job *ActionRunJob, cond builder.Cond, col
 	return affected, nil
 }
 
+// traceStatusRefresh records, as a moment, the job counts an attempt's status was aggregated from beside the status it got.
+func traceStatusRefresh(ctx context.Context, runID, runAttemptID int64, jobs []*ActionRunJob, newStatus Status) {
+	var unfinished, failed, cancelled int
+	for _, job := range jobs {
+		if !job.Status.IsDone() {
+			unfinished++
+		}
+		if job.Status == StatusFailure && !job.ContinueOnError {
+			failed++
+		}
+		if job.Status == StatusCancelled {
+			cancelled++
+		}
+	}
+	_, span := logika.Tracer.Start(ctx, "actions_run_status_refresh", trace.WithAttributes(
+		attribute.Int64("actions_run_id", runID),
+		attribute.Int64("actions_run_attempt_id", runAttemptID),
+		attribute.Int("actions_jobs_total", len(jobs)),
+		attribute.Int("actions_jobs_unfinished", unfinished),
+		attribute.Int("actions_jobs_failed", failed),
+		attribute.Int("actions_jobs_in_cancelled_status", cancelled),
+		attribute.String("actions_run_status_new", newStatus.String()),
+		attribute.Bool("actions_run_status_done", newStatus.IsDone()),
+	))
+	span.End()
+}
+
 // refreshRunStatus recomputes the status of an attempt from the jobs currently stored and persists it.
 // The latest attempt propagates its status to its run, an older one only updates itself.
 // noJobsStatus settles an attempt without any job, which AggregateJobStatus cannot conclude on its own.
@@ -536,6 +566,7 @@ func refreshRunStatus(ctx context.Context, repoID, runID, runAttemptID int64, no
 		if len(jobs) == 0 {
 			attempt.Status = noJobsStatus
 		}
+		traceStatusRefresh(ctx, runID, runAttemptID, jobs, attempt.Status)
 		if err := UpdateRunAttempt(ctx, attempt, "status"); err != nil {
 			return fmt.Errorf("update run attempt %d: %w", attempt.ID, err)
 		}
@@ -560,6 +591,7 @@ func refreshRunStatus(ctx context.Context, repoID, runID, runAttemptID int64, no
 	if len(jobs) == 0 {
 		run.Status = noJobsStatus
 	}
+	traceStatusRefresh(ctx, runID, runAttemptID, jobs, run.Status)
 	if run.Started.IsZero() && run.Status.IsRunning() {
 		run.Started = timeutil.TimeStampNow()
 	}

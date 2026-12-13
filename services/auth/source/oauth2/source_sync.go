@@ -11,8 +11,11 @@ import (
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 
 	"github.com/markbates/goth"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
 )
 
@@ -45,8 +48,19 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 	})
 }
 
-func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *user_model.ExternalLoginUser) error {
+func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *user_model.ExternalLoginUser) (err error) {
 	log.Trace("Syncing login_source_id=%d external_id=%s expiration=%s", u.LoginSourceID, u.ExternalID, u.ExpiresAt)
+
+	ctx, span := logika.Tracer.Start(ctx, "oauth2_user_refresh", trace.WithAttributes(
+		attribute.Int64("auth_source_id", u.LoginSourceID),
+	))
+	outcome := "error"
+	userDisabled := false
+	defer func() {
+		logika.Fail(span, err)
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Bool("oauth2_refresh_user_disabled", userDisabled))
+		span.End()
+	}()
 
 	shouldDisable := false
 
@@ -56,9 +70,11 @@ func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *us
 			// this signals that the token is not valid and the user should be disabled
 			shouldDisable = true
 		} else {
+			outcome = "error_provider"
 			return err
 		}
 	}
+	span.SetAttributes(attribute.Bool("oauth2_refresh_grant_rejected", shouldDisable))
 
 	user, hasUser, err := user_model.GetIndividualUserByLoginSource(ctx, auth.OAuth2, u.LoginSourceID, u.ExternalID)
 	if err != nil {
@@ -70,6 +86,11 @@ func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *us
 	// recognizes them as a valid user, they will be able to login
 	// via their provider and reactivate their account.
 	if shouldDisable {
+		defer func() {
+			if err == nil {
+				outcome = "grant_rejected"
+			}
+		}()
 		return db.WithTx(ctx, func(ctx context.Context) error {
 			if hasUser {
 				log.Info("SyncExternalUsers[%s] disabling user %d", source.AuthSource.Name, user.ID)
@@ -77,6 +98,7 @@ func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *us
 				if err := user_model.UpdateUserCols(ctx, user, "is_active"); err != nil {
 					return err
 				}
+				userDisabled = true
 			}
 
 			// HINT: OAUTH-AUTO-SYNC-USER-ACTIVATION
@@ -100,6 +122,9 @@ func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *us
 	}
 
 	err = user_model.UpdateExternalUserByExternalID(ctx, u)
+	if err == nil {
+		outcome = "refreshed"
+	}
 
 	return err
 }

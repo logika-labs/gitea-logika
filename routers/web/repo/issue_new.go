@@ -34,6 +34,8 @@ import (
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/forms"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Tries to load and set an issue template. The first return value indicates if a template was loaded.
@@ -211,15 +213,27 @@ func NewIssueChooseTemplate(ctx *context.Context) {
 
 // DeleteIssue deletes an issue
 func DeleteIssue(ctx *context.Context) {
+	u := BeginUnit(ctx, "issue_delete",
+		attribute.Int64("repo_id", RepoID(ctx)),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.Bool("doer_is_repo_admin", ctx.Repo.Permission.IsAdmin()),
+		attribute.Int("issue_ids_requested", 1),
+	)
+	defer u.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
 	}
+	u.Set(attribute.Int("issues_found", 1))
 
 	if err := issue_service.DeleteIssue(ctx, ctx.Doer, issue); err != nil {
+		u.Set(attribute.Int("issues_deleted", 0))
+		u.Fail(err)
 		ctx.ServerError("DeleteIssueByID", err)
 		return
 	}
+	u.Outcome("deleted")
+	u.Set(attribute.Int("issues_deleted", 1), attribute.Int("issues_remaining", issuesRemaining(ctx, issues_model.IssueList{issue})))
 
 	if issue.IsPull {
 		ctx.Redirect(ctx.Repo.Repository.Link()+"/pulls", http.StatusSeeOther)
@@ -326,15 +340,27 @@ func NewIssuePost(ctx *context.Context) {
 
 	repo := ctx.Repo.Repository
 
+	u := BeginUnit(ctx, "issue_create",
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.Int("issue_title_length", len(strings.TrimSpace(form.Title))),
+	)
+	defer u.End()
 	validateRet := ValidateRepoMetasForNewIssue(ctx, *form, false)
 	if ctx.Written() {
 		return
 	}
 
 	labelIDs, assigneeIDs, milestoneID, projectIDs := validateRet.LabelIDs, validateRet.AssigneeIDs, validateRet.MilestoneID, validateRet.ProjectIDs
+	u.Set(attribute.Int("issue_labels_requested", len(labelIDs)),
+		attribute.Int("issue_assignees_requested", len(assigneeIDs)),
+		attribute.Int("issue_projects_requested", len(projectIDs)),
+		attribute.Int64("issue_milestone_id_requested", milestoneID),
+		attribute.Bool("doer_can_read_projects", ctx.Repo.Permission.CanRead(unit.TypeProjects)))
 
 	if len(projectIDs) > 0 {
 		if !ctx.Repo.Permission.CanRead(unit.TypeProjects) {
+			u.Outcome("refused_projects_not_readable")
 			// User must also be able to see the project.
 			ctx.HTTPError(http.StatusBadRequest, "user hasn't permissions to read projects")
 			return
@@ -345,8 +371,10 @@ func NewIssuePost(ctx *context.Context) {
 	if setting.Attachment.Enabled {
 		attachments = form.Files
 	}
+	u.Set(attribute.Int("issue_attachments_requested", len(attachments)))
 
 	if ctx.HasError() {
+		u.Outcome("refused_invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
@@ -371,16 +399,23 @@ func NewIssuePost(ctx *context.Context) {
 
 	if err := issue_service.NewIssue(ctx, repo, issue, labelIDs, attachments, assigneeIDs, projectIDs); err != nil {
 		if repo_model.IsErrUserDoesNotHaveAccessToRepo(err) {
+			u.Outcome("refused_no_repo_access")
 			ctx.HTTPError(http.StatusBadRequest, "UserDoesNotHaveAccessToRepo", err.Error())
 		} else if errors.Is(err, user_model.ErrBlockedUser) {
+			u.Outcome("refused_blocked_user")
 			ctx.JSONError(ctx.Tr("repo.issues.new.blocked_user"))
 		} else {
+			u.Fail(err)
 			ctx.ServerError("NewIssue", err)
 		}
 		return
 	}
 
 	log.Trace("Issue created: %d/%d", repo.ID, issue.ID)
+	u.Outcome("created")
+	u.Set(attribute.Int64("issue_id", issue.ID))
+	labels, assignees, files := storedIssueMetas(ctx, issue.ID)
+	u.Set(attribute.Int("issue_labels_stored", labels), attribute.Int("issue_assignees_stored", assignees), attribute.Int("issue_attachments_stored", files))
 	if ctx.FormString("redirect_after_creation") == "project" && len(projectIDs) > 0 {
 		// When issue is in multiple projects, redirect to first project from form order.
 		project, err := project_model.GetProjectByID(ctx, projectIDs[0])
@@ -394,4 +429,23 @@ func NewIssuePost(ctx *context.Context) {
 		}
 	}
 	ctx.JSONRedirect(issue.Link())
+}
+
+// storedIssueMetas counts the labels, assignees and attachments the issue holds as stored, -1 each when unreadable.
+func storedIssueMetas(ctx *context.Context, issueID int64) (labels, assignees, attachments int) {
+	issue, err := issues_model.GetIssueByID(ctx, issueID)
+	if err != nil {
+		return -1, -1, -1
+	}
+	labels, assignees, attachments = -1, -1, -1
+	if issue.LoadLabels(ctx) == nil {
+		labels = len(issue.Labels)
+	}
+	if issue.LoadAssignees(ctx) == nil {
+		assignees = len(issue.Assignees)
+	}
+	if issue.LoadAttachments(ctx) == nil {
+		attachments = len(issue.Attachments)
+	}
+	return labels, assignees, attachments
 }

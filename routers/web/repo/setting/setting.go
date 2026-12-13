@@ -42,6 +42,8 @@ import (
 	wiki_service "gitea.dev/services/wiki"
 
 	"xorm.io/xorm/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -164,7 +166,19 @@ func SettingsPost(ctx *context.Context) {
 	ctx.Data["SigningSettings"] = setting.Repository.Signing
 	ctx.Data["IsRepoIndexerEnabled"] = setting.Indexer.RepoIndexerEnabled
 
-	switch ctx.FormString("action") {
+	action := ctx.FormString("action")
+	u := repo_router.BeginUnit(ctx, "repo_settings_change",
+		attribute.Int64("repo_id", repo_router.RepoID(ctx)),
+		attribute.Int64("user_id", repo_router.DoerID(ctx)),
+		attribute.String("settings_action", action),
+		attribute.Bool("doer_is_site_admin", ctx.Doer != nil && ctx.Doer.IsAdmin),
+		attribute.Bool("doer_can_manage_danger_zone", ctx.Doer != nil && access_model.CanDoerManageRepoDangerZone(ctx, ctx.Doer, ctx.Repo.Repository, &ctx.Repo.Permission)),
+		attribute.Int64("repo_owner_user_id_before", ctx.Repo.Repository.OwnerID),
+		attribute.Bool("repo_is_private_before", ctx.Repo.Repository.IsPrivate),
+	)
+	defer u.End()
+
+	switch action {
 	case "update":
 		handleSettingsPostUpdate(ctx)
 	case "mirror":
@@ -192,19 +206,19 @@ func SettingsPost(ctx *context.Context) {
 	case "convert_fork":
 		handleSettingsPostConvertFork(ctx)
 	case "transfer":
-		handleSettingsPostTransfer(ctx)
+		handleSettingsPostTransfer(ctx, u)
 	case "cancel_transfer":
 		handleSettingsPostCancelTransfer(ctx)
 	case "delete":
-		handleSettingsPostDelete(ctx)
+		handleSettingsPostDelete(ctx, u)
 	case "delete-wiki":
-		handleSettingsPostDeleteWiki(ctx)
+		handleSettingsPostDeleteWiki(ctx, u)
 	case "archive":
-		handleSettingsPostArchive(ctx)
+		handleSettingsPostArchive(ctx, u)
 	case "unarchive":
 		handleSettingsPostUnarchive(ctx)
 	case "visibility":
-		handleSettingsPostVisibility(ctx)
+		handleSettingsPostVisibility(ctx, u)
 	default:
 		ctx.NotFound(nil)
 	}
@@ -860,14 +874,17 @@ func handleSettingsPostConvertFork(ctx *context.Context) {
 	ctx.JSONRedirect(repo.Link())
 }
 
-func handleSettingsPostTransfer(ctx *context.Context) {
+func handleSettingsPostTransfer(ctx *context.Context, u *repo_router.Unit) {
 	if !canManageRepoDangerZone(ctx) {
+		u.Outcome("refused_not_allowed")
 		return
 	}
 
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
+	u.Set(attribute.Bool("repo_name_confirmation_matches", repo.FullName() == form.RepoName))
 	if repo.FullName() != form.RepoName {
+		u.Outcome("refused_wrong_confirmation")
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
@@ -875,21 +892,25 @@ func handleSettingsPostTransfer(ctx *context.Context) {
 	newOwner, err := user_model.GetUserByName(ctx, ctx.FormString("new_owner_name"))
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			u.Outcome("refused_new_owner_not_found")
 			ctx.JSONError(ctx.Tr("form.enterred_invalid_owner_name"))
 			return
 		}
+		u.Fail(err)
 		ctx.ServerError("IsUserExist", err)
 		return
 	}
 
 	if newOwner.Type == user_model.UserTypeOrganization {
 		if !ctx.Doer.IsAdmin && newOwner.Visibility == structs.VisibleTypePrivate && !organization.OrgFromUser(newOwner).HasMemberWithUserID(ctx, ctx.Doer.ID) {
+			u.Outcome("refused_new_owner_not_found")
 			// The user shouldn't know about this organization
 			ctx.JSONError(ctx.Tr("form.enterred_invalid_owner_name"))
 			return
 		}
 	}
 
+	u.Set(attribute.Int64("transfer_new_owner_user_id", newOwner.ID))
 	// Close the GitRepo if open
 	if ctx.Repo.GitRepo != nil {
 		ctx.Repo.GitRepo.Close()
@@ -899,25 +920,33 @@ func handleSettingsPostTransfer(ctx *context.Context) {
 	oldFullname := repo.FullName()
 	if err := repo_service.StartRepositoryTransfer(ctx, ctx.Doer, newOwner, repo, nil); err != nil {
 		if repo_model.IsErrRepoAlreadyExist(err) {
+			u.Outcome("refused_new_owner_has_same_repo")
 			ctx.JSONError(ctx.Tr("repo.settings.new_owner_has_same_repo"))
 		} else if repo_model.IsErrRepoTransferInProgress(err) {
+			u.Outcome("refused_transfer_in_progress")
 			ctx.JSONError(ctx.Tr("repo.settings.transfer_in_progress"))
 		} else if errLimitReached, ok := err.(repo_service.LimitReachedError); ok {
+			u.Outcome("refused_new_owner_limit")
 			limit := errLimitReached.Limit
 			ctx.JSONError(ctx.TrN(limit, "repo.form.reach_limit_of_creation_1", "repo.form.reach_limit_of_creation_n", limit))
 		} else if errors.Is(err, user_model.ErrBlockedUser) {
+			u.Outcome("refused_blocked_user")
 			ctx.JSONError(ctx.Tr("repo.settings.transfer.blocked_user"))
 		} else {
+			u.Fail(err)
 			ctx.ServerError("TransferOwnership", err)
 		}
 
 		return
 	}
 
+	u.Set(attribute.Int64("repo_owner_user_id_after", storedRepo(ctx, repo.ID).OwnerID))
 	if ctx.Repo.Repository.Status == repo_model.RepositoryPendingTransfer {
+		u.Outcome("transfer_pending")
 		log.Trace("Repository transfer process was started: %s/%s -> %s", ctx.Repo.Owner.Name, repo.Name, newOwner)
 		ctx.Flash.Success(ctx.Tr("repo.settings.transfer_started", newOwner.DisplayName()))
 	} else {
+		u.Outcome("transferred")
 		log.Trace("Repository transferred: %s -> %s", oldFullname, ctx.Repo.Repository.FullName())
 		ctx.Flash.Success(ctx.Tr("repo.settings.transfer_succeed"))
 	}
@@ -951,14 +980,17 @@ func handleSettingsPostCancelTransfer(ctx *context.Context) {
 	ctx.Redirect(repo.Link() + "/settings")
 }
 
-func handleSettingsPostDelete(ctx *context.Context) {
+func handleSettingsPostDelete(ctx *context.Context, u *repo_router.Unit) {
 	if !canManageRepoDangerZone(ctx) {
+		u.Outcome("refused_not_allowed")
 		return
 	}
 
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
+	u.Set(attribute.Bool("repo_name_confirmation_matches", repo.FullName() == form.RepoName))
 	if repo.FullName() != form.RepoName {
+		u.Outcome("refused_wrong_confirmation")
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
@@ -969,49 +1001,66 @@ func handleSettingsPostDelete(ctx *context.Context) {
 	}
 
 	if err := repo_service.DeleteRepository(ctx, ctx.Doer, ctx.Repo.Repository, true); err != nil {
+		u.Fail(err)
 		ctx.ServerError("DeleteRepository", err)
 		return
 	}
+	u.Outcome("deleted")
+	_, getErr := repo_model.GetRepositoryByID(ctx, repo.ID)
+	u.Set(attribute.Bool("repo_exists_after", getErr == nil))
 	log.Trace("Repository deleted: %s/%s", ctx.Repo.Owner.Name, repo.Name)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.deletion_success"))
 	ctx.JSONRedirect(ctx.Repo.Owner.DashboardLink())
 }
 
-func handleSettingsPostDeleteWiki(ctx *context.Context) {
+func handleSettingsPostDeleteWiki(ctx *context.Context, u *repo_router.Unit) {
 	if !canManageRepoDangerZone(ctx) {
+		u.Outcome("refused_not_allowed")
 		return
 	}
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
+	u.Set(attribute.Bool("repo_name_confirmation_matches", repo.FullName() == form.RepoName))
 	if repo.FullName() != form.RepoName {
+		u.Outcome("refused_wrong_confirmation")
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
 
 	err := wiki_service.DeleteWiki(ctx, repo)
 	if err != nil {
+		u.Outcome("wiki_delete_failed")
+		u.Fail(err)
 		log.Error("Delete Wiki: %v", err.Error())
+	} else {
+		u.Outcome("wiki_deleted")
 	}
+	u.Set(attribute.Bool("repo_has_wiki_after", storedRepo(ctx, repo.ID).UnitEnabled(ctx, unit_model.TypeWiki)))
 	log.Trace("Repository wiki deleted: %s/%s", ctx.Repo.Owner.Name, repo.Name)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.wiki_deletion_success"))
 	ctx.JSONRedirect(ctx.Repo.RepoLink + "/settings")
 }
 
-func handleSettingsPostArchive(ctx *context.Context) {
+func handleSettingsPostArchive(ctx *context.Context, u *repo_router.Unit) {
 	if !canManageRepoDangerZone(ctx) {
+		u.Outcome("refused_not_allowed")
 		return
 	}
 
 	repo := ctx.Repo.Repository
 	if repo.IsMirror {
+		u.Outcome("refused_mirror")
+		u.Set(attribute.Bool("repo_is_mirror", true))
 		ctx.Flash.Error(ctx.Tr("repo.settings.archive.error_ismirror"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings")
 		return
 	}
 
 	if err := repo_model.SetArchiveRepoState(ctx, repo, true); err != nil {
+		u.Outcome("archive_failed")
+		u.Fail(err)
 		log.Error("Tried to archive a repo: %s", err)
 		ctx.Flash.Error(ctx.Tr("repo.settings.archive.error"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings")
@@ -1026,6 +1075,8 @@ func handleSettingsPostArchive(ctx *context.Context) {
 	issue_indexer.UpdateRepoIndexer(ctx, repo.ID)
 
 	audit.Record(ctx, audit_model.RepositoryArchive, repo)
+	u.Outcome("archived")
+	u.Set(attribute.Bool("repo_is_archived_after", storedRepo(ctx, repo.ID).IsArchived))
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.archive.success"))
 
@@ -1063,36 +1114,45 @@ func handleSettingsPostUnarchive(ctx *context.Context) {
 	ctx.Redirect(ctx.Repo.RepoLink + "/settings")
 }
 
-func handleSettingsPostVisibility(ctx *context.Context) {
+func handleSettingsPostVisibility(ctx *context.Context, u *repo_router.Unit) {
 	if !canManageRepoDangerZone(ctx) {
+		u.Outcome("refused_not_allowed")
 		return
 	}
 
 	repo := ctx.Repo.Repository
 	if repo.IsFork {
+		u.Outcome("refused_fork")
 		ctx.JSONError(ctx.Tr("repo.settings.visibility.fork_error"))
 		return
 	}
 
 	private := ctx.FormOptionalBool("private").ValueOrDefault(true) // default to true for privacy & safety
 
+	u.Set(attribute.Bool("repo_is_private_requested", private), attribute.Bool("repo_force_private_setting", setting.Repository.ForcePrivate))
 	// when ForcePrivate enabled, you could change public repo to private, only site admin users can change private to public
 	if !private && setting.Repository.ForcePrivate && !ctx.Doer.IsAdmin {
+		u.Outcome("refused_force_private")
 		ctx.JSONError(ctx.Tr("form.repository_force_private"))
 		return
 	}
 	if private && repo.FullName() != ctx.FormString("confirm_repo_name") {
+		u.Outcome("refused_wrong_confirmation")
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
 
 	err := repo_service.MakeRepoPrivate(ctx, repo, private)
 	if err != nil {
+		u.Outcome("visibility_failed")
+		u.Fail(err)
 		log.Error("Tried to change the visibility of the repo: %s", err)
 		ctx.JSONError(ctx.Tr("repo.settings.visibility.error"))
 		return
 	}
 
+	u.Outcome("visibility_changed")
+	u.Set(attribute.Bool("repo_is_private_after", storedRepo(ctx, repo.ID).IsPrivate))
 	ctx.Flash.Success(ctx.Tr("repo.settings.visibility.success"))
 	ctx.JSONRedirect(ctx.Repo.RepoLink + "/settings")
 }
@@ -1118,4 +1178,13 @@ func handleSettingRemoteAddrError(ctx *context.Context, err error, form *forms.R
 		return
 	}
 	ctx.RenderWithErrDeprecated(ctx.Tr("repo.mirror_address_url_invalid"), tplSettingsOptions, form)
+}
+
+// storedRepo reads the repository as stored now; a failed read yields an empty one, so what is read from it is unset.
+func storedRepo(ctx *context.Context, id int64) *repo_model.Repository {
+	repo, err := repo_model.GetRepositoryByID(ctx, id)
+	if err != nil {
+		return &repo_model.Repository{}
+	}
+	return repo
 }

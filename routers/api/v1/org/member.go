@@ -4,6 +4,7 @@
 package org
 
 import (
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"net/url"
 
@@ -214,12 +215,19 @@ func IsPublicMember(ctx *context.APIContext) {
 }
 
 func checkCanChangeOrgUserStatus(ctx *context.APIContext, targetUser *user_model.User) {
+	span := utils.StartAction(ctx, "api_org_member_status_gate",
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("member_user_id", targetUser.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin))
+	defer utils.EndAction(ctx, span)
 	// allow user themselves to change their status, and allow admins to change any user
 	if targetUser.ID == ctx.Doer.ID || ctx.Doer.IsAdmin {
 		return
 	}
 	// allow org owners to change status of members
 	isOwner, err := ctx.Org.Organization.IsOwnedBy(ctx, ctx.Doer.ID)
+	span.SetAttributes(attribute.Bool("doer_is_org_owner", isOwner))
 	if err != nil {
 		ctx.APIErrorInternal(err)
 	} else if !isOwner {
@@ -339,8 +347,20 @@ func DeleteMember(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	span := utils.StartAction(ctx, "api_org_member_remove",
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("member_user_id", member.ID))
+	defer utils.EndAction(ctx, span)
 	if err := org_service.RemoveOrgUser(ctx, ctx.Org.Organization, member); err != nil {
 		ctx.APIErrorInternal(err)
+		return
 	}
+	stillMember, err := organization.IsOrganizationMember(ctx, ctx.Org.Organization.ID, member.ID)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.SetAttributes(attribute.Bool("member_remaining_in_org", stillMember))
 	ctx.Status(http.StatusNoContent)
 }

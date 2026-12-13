@@ -12,6 +12,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/auth/password"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
@@ -24,6 +25,9 @@ import (
 	"gitea.dev/services/forms"
 	"gitea.dev/services/mailer"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -54,7 +58,17 @@ func ForgotPasswd(ctx *context.Context) {
 func ForgotPasswdPost(ctx *context.Context) {
 	ctx.Data["Title"] = ctx.Tr("auth.forgot_password_title")
 
+	_, span := logika.Tracer.Start(ctx, "password_reset_request", trace.WithAttributes(
+		attribute.Bool("mail_service_enabled", setting.MailService != nil),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if setting.MailService == nil {
+		outcome = "refused_mail_disabled"
 		ctx.NotFound(nil)
 		return
 	}
@@ -69,28 +83,36 @@ func ForgotPasswdPost(ctx *context.Context) {
 	}
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			outcome = "no_such_account"
+			span.SetAttributes(attribute.Bool("account_found", false))
 			ctx.Data["ResetPwdCodeLives"] = timeutil.MinutesToFriendly(setting.Service.ResetPwdCodeLives, ctx.Locale)
 			ctx.Data["IsResetSent"] = true
 			ctx.HTML(http.StatusOK, tplForgotPassword)
 			return
 		}
 
+		logika.Fail(span, err)
 		ctx.ServerError("user.ResetPasswd(check existence)", err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("account_found", true), attribute.Int64("user_id", u.ID),
+		attribute.Bool("account_is_local_or_oauth2", u.IsLocal() || u.IsOAuth2()))
 
 	if !u.IsLocal() && !u.IsOAuth2() {
+		outcome = "refused_non_local_account"
 		ctx.Data["Err_Email"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("auth.non_local_account"), tplForgotPassword, nil)
 		return
 	}
 
 	if ctx.Cache.IsExist("MailResendLimit_" + u.LowerName) {
+		outcome = "refused_resend_limit"
 		ctx.Data["ResendLimited"] = true
 		ctx.HTML(http.StatusOK, tplForgotPassword)
 		return
 	}
 
+	outcome = "sent"
 	mailer.SendResetPasswordMail(u)
 
 	// the request is unauthenticated, so the affected account is the only actor
@@ -98,6 +120,7 @@ func ForgotPasswdPost(ctx *context.Context) {
 	audit.RecordAs(ctx, u, audit_model.UserPasswordResetRequest, u)
 
 	if err = ctx.Cache.Put("MailResendLimit_"+u.LowerName, u.LowerName, 180); err != nil {
+		logika.Fail(span, err)
 		log.Error("Set cache(MailResendLimit) fail: %v", err)
 	}
 
@@ -164,51 +187,75 @@ func ResetPasswd(ctx *context.Context) {
 
 // ResetPasswdPost response from account recovery request
 func ResetPasswdPost(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "password_reset", trace.WithAttributes(
+		attribute.Bool("code_present", ctx.FormString("code") != ""),
+		attribute.Bool("doer_signed_in", ctx.Doer != nil),
+		attribute.Int("new_password_length", len(ctx.FormString("password"))),
+		attribute.Int("min_password_length", setting.MinPasswordLength),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	u, twofa := commonResetPassword(ctx)
 	if ctx.Written() {
+		outcome = "error_page_written"
 		return
 	}
 
 	if u == nil {
+		outcome = "refused_code_invalid"
 		// Flash error has been set
 		ctx.HTML(http.StatusOK, tplResetPassword)
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("user_id", u.ID), attribute.Bool("user_has_two_factor_totp", twofa != nil))
+
 	// Handle two-factor
 	regenerateScratchToken := false
+	twoFactorVerified := false
 	if twofa != nil {
 		if ctx.FormBool("scratch_code") {
 			if !twofa.VerifyScratchToken(ctx.FormString("token")) {
+				outcome = "refused_two_factor"
 				ctx.Data["IsResetForm"] = true
 				ctx.Data["Err_Token"] = true
 				ctx.RenderWithErrDeprecated(ctx.Tr("auth.twofa_scratch_token_incorrect"), tplResetPassword, nil)
 				return
 			}
 			regenerateScratchToken = true
+			twoFactorVerified = true
 		} else {
 			passcode := ctx.FormString("passcode")
 			tfaResult, err := twofa.ValidateAndConsumeTOTP(ctx, passcode)
 			if err != nil {
+				logika.Fail(span, err)
 				ctx.HTTPError(http.StatusInternalServerError, "ValidateAndConsumeTOTP", err.Error())
 				return
 			}
 			if tfaResult != auth.TwoFactorResultValid {
 				log.Warn("Failed authentication attempt for %s from %s: invalid two-factor passcode", u.Name, ctx.RemoteAddr())
+				outcome = "refused_two_factor"
 				ctx.Data["IsResetForm"] = true
 				ctx.Data["Err_Passcode"] = true
 				errMsg := ctx.Tr(util.Iif(tfaResult == auth.TwoFactorResultTooManyAttempts, "auth.twofa_too_many_attempts", "auth.twofa_passcode_incorrect"))
 				ctx.RenderWithErrDeprecated(errMsg, tplResetPassword, nil)
 				return
 			}
+			twoFactorVerified = true
 		}
 	}
+	span.SetAttributes(attribute.Bool("reset_two_factor_verified", twoFactorVerified))
 
 	opts := &user_service.UpdateAuthOptions{
 		Password:           optional.Some(ctx.FormString("password")),
 		MustChangePassword: optional.Some(false),
 	}
 	if err := user_service.UpdateAuth(ctx, u, opts); err != nil {
+		outcome = "refused_password_policy"
 		ctx.Data["IsResetForm"] = true
 		ctx.Data["Err_Password"] = true
 		switch {
@@ -221,11 +268,14 @@ func ResetPasswdPost(ctx *context.Context) {
 		case password.IsErrIsPwnedRequest(err):
 			ctx.RenderWithErrDeprecated(ctx.Tr("auth.password_pwned_err"), tplResetPassword, nil)
 		default:
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("UpdateAuth", err)
 		}
 		return
 	}
 
+	outcome = "password_changed"
 	log.Trace("User password reset: %s", u.Name)
 	ctx.Data["IsResetFailed"] = true
 	remember := len(ctx.FormString("remember")) != 0

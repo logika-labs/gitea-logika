@@ -31,12 +31,16 @@ import (
 	"gitea.dev/modules/json"
 	lfs_module "gitea.dev/modules/lfs"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/context"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // requestContext contain variables from the HTTP request.
@@ -190,6 +194,41 @@ func DownloadHandler(ctx *context.Context) {
 
 // BatchHandler provides the batch api
 func BatchHandler(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx.Req.Context(), "lfs_batch")
+	var operation string
+	var requested, returned, invalid, sizeMismatch, notFound, toUpload int
+	defer func() {
+		status := ctx.Resp.WrittenStatus()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		outcome := "served"
+		switch {
+		case status == http.StatusOK:
+		case status == http.StatusUnauthorized, status == http.StatusForbidden, status == http.StatusNotFound:
+			outcome = "refused_access"
+		case status == http.StatusRequestEntityTooLarge:
+			outcome = "refused_batch_size"
+		case status >= 400 && status < 500:
+			outcome = "refused_bad_request"
+		default:
+			outcome = "error"
+			logika.Fail(span, fmt.Errorf("lfs batch answered %d", status))
+		}
+		span.SetAttributes(
+			attribute.String("lfs_operation", operation),
+			attribute.Int("lfs_http_status", status),
+			attribute.Int("lfs_objects_requested", requested),
+			attribute.Int("lfs_objects_returned", returned),
+			attribute.Int("lfs_objects_invalid", invalid),
+			attribute.Int("lfs_objects_size_mismatch", sizeMismatch),
+			attribute.Int("lfs_objects_not_found", notFound),
+			attribute.Int("lfs_objects_to_upload", toUpload),
+			attribute.Int("lfs_max_batch_size", setting.LFS.MaxBatchSize),
+			attribute.String("outcome", outcome),
+		)
+		span.End()
+	}()
 	var br lfs_module.BatchRequest
 	if err := decodeJSON(ctx.Req, &br); err != nil {
 		log.Trace("Unable to decode BATCH request vars: Error: %v", err)
@@ -197,6 +236,8 @@ func BatchHandler(ctx *context.Context) {
 		return
 	}
 
+	requested = len(br.Objects)
+	operation = br.Operation
 	var isUpload bool
 	switch br.Operation {
 	case "upload":
@@ -215,6 +256,7 @@ func BatchHandler(ctx *context.Context) {
 	if repository == nil {
 		return
 	}
+	span.SetAttributes(attribute.Int64("repo_id", repository.ID))
 
 	if setting.LFS.MaxBatchSize != 0 && len(br.Objects) > setting.LFS.MaxBatchSize {
 		writeStatus(ctx, http.StatusRequestEntityTooLarge)
@@ -227,6 +269,7 @@ func BatchHandler(ctx *context.Context) {
 
 	for _, p := range br.Objects {
 		if !p.IsValid() {
+			invalid++
 			responseObjects = append(responseObjects, buildObjectResponse(rc, p, false, false, &lfs_module.ObjectError{
 				Code:    http.StatusUnprocessableEntity,
 				Message: "Oid or size are invalid",
@@ -249,6 +292,7 @@ func BatchHandler(ctx *context.Context) {
 		}
 
 		if meta != nil && p.Size != meta.Size {
+			sizeMismatch++
 			responseObjects = append(responseObjects, buildObjectResponse(rc, p, false, false, &lfs_module.ObjectError{
 				Code:    http.StatusUnprocessableEntity,
 				Message: fmt.Sprintf("Object %s is not %d bytes", p.Oid, p.Size),
@@ -277,6 +321,9 @@ func BatchHandler(ctx *context.Context) {
 				}
 			}
 
+			if err == nil && !exists {
+				toUpload++
+			}
 			responseObject = buildObjectResponse(rc, p, false, !exists, err)
 		} else {
 			var err *lfs_module.ObjectError
@@ -287,11 +334,15 @@ func BatchHandler(ctx *context.Context) {
 				}
 			}
 
+			if err != nil {
+				notFound++
+			}
 			responseObject = buildObjectResponse(rc, p, true, false, err)
 		}
 		responseObjects = append(responseObjects, responseObject)
 	}
 
+	returned = len(responseObjects)
 	respobj := &lfs_module.BatchResponse{Objects: responseObjects}
 
 	ctx.Resp.Header().Set("Content-Type", lfs_module.MediaType)
@@ -304,6 +355,16 @@ func BatchHandler(ctx *context.Context) {
 
 // UploadHandler receives data from the client and puts it into the content store
 func UploadHandler(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx.Req.Context(), "lfs_upload")
+	outcome := "stored"
+	var received int64 = -1
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if received >= 0 {
+			span.SetAttributes(attribute.Int64("lfs_bytes_received", received))
+		}
+		span.End()
+	}()
 	rc := getRequestContext(ctx)
 
 	p := lfs_module.Pointer{Oid: ctx.PathParam("oid")}
@@ -311,17 +372,21 @@ func UploadHandler(ctx *context.Context) {
 	if p.Size, err = strconv.ParseInt(ctx.PathParam("size"), 10, 64); err != nil {
 		writeStatusMessage(ctx, http.StatusUnprocessableEntity, err.Error())
 	}
+	span.SetAttributes(attribute.Int64("lfs_object_size", p.Size), attribute.Int("lfs_oid_length", len(p.Oid)))
 
 	if !p.IsValid() {
 		log.Trace("Attempt to access invalid LFS OID[%s] in %s/%s", p.Oid, rc.User, rc.Repo)
 		writeStatus(ctx, http.StatusUnprocessableEntity)
+		outcome = "refused_invalid"
 		return
 	}
 
 	repository := getAuthenticatedRepository(ctx, rc, true)
 	if repository == nil {
+		outcome = "refused_access"
 		return
 	}
+	span.SetAttributes(attribute.Int64("repo_id", repository.ID))
 
 	uploadOrVerify := func() error {
 		contentStore := lfs_module.NewContentStore()
@@ -344,6 +409,7 @@ func UploadHandler(ctx *context.Context) {
 				// we don't know whether a file is really corrupted, or it is being uploaded.
 				hash := sha256.New()
 				written, err := io.Copy(hash, ctx.Req.Body)
+				received = written
 				if err != nil {
 					log.Error("Error creating hash. Error: %v", err)
 					return err
@@ -375,9 +441,15 @@ func UploadHandler(ctx *context.Context) {
 		if errors.Is(err, lfs_module.ErrSizeMismatch) || errors.Is(err, lfs_module.ErrHashMismatch) {
 			log.Error("Upload does not match LFS MetaObject [%s]. Error: %v", p.Oid, err)
 			writeStatusMessage(ctx, http.StatusUnprocessableEntity, err.Error())
+			outcome = "refused_size_mismatch"
+			if errors.Is(err, lfs_module.ErrHashMismatch) {
+				outcome = "refused_hash_mismatch"
+			}
 		} else {
 			log.Error("Error whilst uploadOrVerify LFS OID[%s]: %v", p.Oid, err)
 			writeStatus(ctx, http.StatusInternalServerError)
+			outcome = "error"
+			logika.Fail(span, err)
 		}
 		// Do not remove the LFS MetaObject here: this request only creates it after the content is verified and stored,
 		// an invalid request should not remove the existing correct record.
@@ -542,6 +614,20 @@ func writeStatusMessage(ctx *context.Context, status int, message string) {
 // authenticate uses the authorization string to determine whether
 // to proceed. This server assumes an HTTP Basic auth format.
 func authenticate(ctx *context.Context, repository *repo_model.Repository, authorization string, requireSigned, requireWrite bool) bool {
+	_, span := logika.Tracer.Start(ctx.Req.Context(), "lfs_authenticate", trace.WithAttributes(
+		attribute.Int64("repo_id", repository.ID),
+		attribute.Bool("lfs_require_write", requireWrite),
+		attribute.String("lfs_access_mode_needed", map[bool]string{true: "write", false: "read"}[requireWrite]),
+		attribute.Bool("lfs_require_signed", requireSigned),
+		attribute.Bool("lfs_require_sign_in_strict", setting.Service.RequireSignInViewStrict),
+		attribute.Bool("lfs_doer_is_signed", ctx.IsSigned),
+		attribute.Bool("lfs_token_given", authorization != ""),
+	))
+	outcome := "refused"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	accessMode := perm_model.AccessModeRead
 	if requireWrite {
 		accessMode = perm_model.AccessModeWrite
@@ -551,12 +637,17 @@ func authenticate(ctx *context.Context, repository *repo_model.Repository, autho
 	perm, err := access_model.GetDoerRepoPermission(ctx, repository, ctx.Doer)
 	if err != nil {
 		log.Error("Unable to GetDoerRepoPermission for user %-v in repo %-v Error: %v", ctx.Doer, repository, err)
+		outcome = "error"
+		logika.Fail(span, err)
 		return false
 	}
+	canAccess := perm.CanAccess(accessMode, unit.TypeCode)
+	span.SetAttributes(attribute.Bool("lfs_doer_can_access", canAccess))
 
 	// if it doesn't require sign-in and anonymous user has access, return true
 	// if the user is already signed in (for example: by session auth method), and the doer can access, return true
-	if perm.CanAccess(accessMode, unit.TypeCode) && ((!requireSigned && !setting.Service.RequireSignInViewStrict) || ctx.IsSigned) {
+	if canAccess && ((!requireSigned && !setting.Service.RequireSignInViewStrict) || ctx.IsSigned) {
+		outcome = "allowed_by_doer"
 		return true
 	}
 
@@ -570,6 +661,7 @@ func authenticate(ctx *context.Context, repository *repo_model.Repository, autho
 		return false
 	}
 	ctx.Doer = user
+	outcome = "allowed_by_token"
 	return true
 }
 

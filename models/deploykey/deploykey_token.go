@@ -10,8 +10,11 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/models/perm"
 	"gitea.dev/modules/base"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -28,7 +31,9 @@ func (key *DeployKey) generateToken() {
 
 // AddDeployKeyToken adds a token that authenticates git HTTP requests for one repository.
 // The plaintext token is only readable on the returned key.
-func AddDeployKeyToken(ctx context.Context, repoID int64, name string, accessMode perm.AccessMode) (*DeployKey, error) {
+func AddDeployKeyToken(ctx context.Context, repoID int64, name string, accessMode perm.AccessMode) (_ *DeployKey, err error) {
+	ctx, span, done := startDeployKeyAdd(ctx, "token", repoID, name, accessMode)
+	defer func() { done(err) }()
 	key := &DeployKey{
 		RepoID:  repoID,
 		KeyType: KeyTypeToken,
@@ -41,7 +46,11 @@ func AddDeployKeyToken(ctx context.Context, repoID int64, name string, accessMod
 		if err := checkDeployKeyName(ctx, repoID, name); err != nil {
 			return nil, err
 		}
-		return key, db.Insert(ctx, key)
+		if err := db.Insert(ctx, key); err != nil {
+			return key, err
+		}
+		span.SetAttributes(attribute.Int64("deploy_key_id", key.ID), attribute.Int("deploy_key_access_mode_stored", int(key.Mode)))
+		return key, nil
 	})
 }
 
@@ -61,8 +70,24 @@ func RegenerateDeployKeyToken(ctx context.Context, repoID, keyID int64) (*Deploy
 }
 
 // VerifyDeployKeyToken returns the deploy-key which the given plaintext token authenticates.
-func VerifyDeployKeyToken(ctx context.Context, token string) (*DeployKey, error) {
+func VerifyDeployKeyToken(ctx context.Context, token string) (found *DeployKey, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "deploy_key_token_verify", trace.WithAttributes(
+		attribute.Int("deploy_token_presented_length", len(token)),
+		attribute.Bool("deploy_token_has_prefix", strings.HasPrefix(token, DeployTokenPrefix)),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if found != nil {
+			span.SetAttributes(attribute.Int64("deploy_key_id", found.ID), attribute.Int64("repo_id", found.RepoID))
+		}
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	if !strings.HasPrefix(token, DeployTokenPrefix) { // spares a query for every password of a normal user
+		outcome = "refused_not_a_deploy_token"
 		return nil, ErrDeployKeyNotExist{}
 	}
 
@@ -70,7 +95,9 @@ func VerifyDeployKeyToken(ctx context.Context, token string) (*DeployKey, error)
 	if err != nil {
 		return nil, err
 	} else if !exist {
+		outcome = "refused_unknown_token"
 		return nil, ErrDeployKeyNotExist{}
 	}
+	outcome = "verified"
 	return key, nil
 }

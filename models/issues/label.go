@@ -17,10 +17,13 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/label"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -279,11 +282,28 @@ func DeleteOrgLabel(ctx context.Context, orgID, labelID int64) error {
 	return deleteLabel(ctx, labelID, builder.Eq{"org_id": orgID, "repo_id": 0})
 }
 
-func deleteLabel(ctx context.Context, labelID int64, ownerCond builder.Cond) error {
+func deleteLabel(ctx context.Context, labelID int64, ownerCond builder.Cond) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "label_delete", trace.WithAttributes(attribute.Int64("label_id", labelID)))
+	outcome := "error"
+	defer func() {
+		if outcome == "deleted" {
+			if n, countErr := db.GetEngine(ctx).Where("label_id = ?", labelID).Count(new(IssueLabel)); countErr == nil {
+				span.SetAttributes(attribute.Int64("label_issue_rows_remaining", n))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("label_id = ?", labelID).Count(new(Comment)); countErr == nil {
+				span.SetAttributes(attribute.Int64("label_comment_rows_remaining", n))
+			}
+		}
+		endSpan(span, outcome, err)
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		deleted, err := db.GetEngine(ctx).ID(labelID).Where(ownerCond).Delete(new(Label))
-		if err != nil || deleted == 0 {
+		if err != nil {
 			return err
+		}
+		if deleted == 0 {
+			outcome = "skipped_not_found"
+			return nil
 		}
 		if _, err = db.GetEngine(ctx).
 			Where("label_id = ?", labelID).
@@ -293,6 +313,9 @@ func deleteLabel(ctx context.Context, labelID int64, ownerCond builder.Cond) err
 
 		// delete comments about now deleted label_id
 		_, err = db.GetEngine(ctx).Where("label_id = ?", labelID).Cols("label_id").Delete(&Comment{})
+		if err == nil {
+			outcome = "deleted"
+		}
 		return err
 	})
 }
@@ -535,8 +558,33 @@ func CountLabelsByOrgID(ctx context.Context, orgID int64) (int64, error) {
 	return db.GetEngine(ctx).Where("org_id = ?", orgID).Count(&Label{})
 }
 
-func updateLabelCols(ctx context.Context, l *Label, cols ...string) error {
-	_, err := db.GetEngine(ctx).ID(l.ID).
+func updateLabelCols(ctx context.Context, l *Label, cols ...string) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "label_counters_update", trace.WithAttributes(
+		attribute.Int64("label_id", l.ID),
+		attribute.Int64("repo_id", l.RepoID),
+		attribute.Int64("label_org_id", l.OrgID),
+	))
+	defer func() {
+		if err == nil {
+			stored := &Label{}
+			if has, getErr := db.GetEngine(ctx).ID(l.ID).Cols("num_issues", "num_closed_issues").Get(stored); getErr == nil && has {
+				span.SetAttributes(
+					attribute.Int64("label_issues_stored", int64(stored.NumIssues)),
+					attribute.Int64("label_issues_closed_stored", int64(stored.NumClosedIssues)),
+				)
+			}
+			if n, countErr := db.GetEngine(ctx).Where("label_id = ?", l.ID).Count(new(IssueLabel)); countErr == nil {
+				span.SetAttributes(attribute.Int64("label_issues_counted", n))
+			}
+			if n, countErr := db.GetEngine(ctx).Table("issue_label").
+				Join("INNER", "issue", "issue_label.issue_id = issue.id").
+				Where("issue_label.label_id = ? AND issue.is_closed = ?", l.ID, true).Count(); countErr == nil {
+				span.SetAttributes(attribute.Int64("label_issues_closed_counted", n))
+			}
+		}
+		endSpan(span, util.Iif(err == nil, "updated", "error"), err)
+	}()
+	_, err = db.GetEngine(ctx).ID(l.ID).
 		SetExpr("num_issues",
 			builder.Select("count(*)").From("issue_label").
 				Where(builder.Eq{"label_id": l.ID}),

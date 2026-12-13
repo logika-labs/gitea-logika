@@ -20,6 +20,7 @@ import (
 	"gitea.dev/modules/auth/password"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/session"
 	"gitea.dev/modules/setting"
@@ -39,6 +40,8 @@ import (
 	websocket_service "gitea.dev/services/websocket"
 
 	"github.com/markbates/goth"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -290,22 +293,40 @@ func SignIn(ctx *context.Context) {
 
 // SignInPost response for sign in request
 func SignInPost(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "web_sign_in", trace.WithAttributes(
+		attribute.Bool("password_sign_in_enabled", setting.Service.EnablePasswordSignInForm),
+		attribute.Bool("captcha_required", setting.Service.EnableCaptcha && setting.Service.RequireCaptchaForLogin),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if !setting.Service.EnablePasswordSignInForm {
+		outcome = "refused_form_disabled"
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	prepareSignInPageData(ctx)
 	if ctx.HasError() {
+		outcome = "refused_form_invalid"
 		ctx.HTML(http.StatusOK, tplSignIn)
 		return
 	}
 
 	form := web.GetForm[*forms.SignInForm](ctx)
+	span.SetAttributes(
+		attribute.Bool("signin_username_is_email", strings.Contains(form.UserName, "@")),
+		attribute.Int("signin_username_length", len(strings.TrimSpace(form.UserName))),
+		attribute.Int("signin_password_length", len(form.Password)),
+	)
 
 	if setting.Service.EnableCaptcha && setting.Service.RequireCaptchaForLogin {
 		context.VerifyCaptcha(ctx, tplSignIn, form)
 		if ctx.Written() {
+			outcome = "refused_captcha"
 			return
 		}
 	}
@@ -313,24 +334,36 @@ func SignInPost(ctx *context.Context) {
 	u, source, err := auth_service.UserSignIn(ctx, form.UserName, form.Password)
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrInvalidArgument) {
+			outcome = "refused_credentials"
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.username_password_incorrect"), tplSignIn, &form)
 			log.Warn("Failed authentication attempt for %s from %s: %v", form.UserName, ctx.RemoteAddr(), err)
 		} else if user_model.IsErrEmailAlreadyUsed(err) {
+			outcome = "refused_email_used"
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.email_been_used"), tplSignIn, &form)
 			log.Warn("Failed authentication attempt for %s from %s: %v", form.UserName, ctx.RemoteAddr(), err)
 		} else if user_model.IsErrUserProhibitLogin(err) {
+			outcome = "refused_prohibited"
+			span.SetAttributes(attribute.Bool("user_prohibit_login", true))
 			log.Warn("Failed authentication attempt for %s from %s: %v", form.UserName, ctx.RemoteAddr(), err)
 			ctx.Data["Title"] = ctx.Tr("auth.prohibit_login")
 			ctx.HTML(http.StatusOK, "user/auth/prohibit_login")
 		} else {
+			logika.Fail(span, err)
 			ctx.ServerError("UserSignIn", err)
 		}
 		return
 	}
+	span.SetAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.Bool("user_prohibit_login", u.ProhibitLogin),
+		attribute.String("auth_source_type", source.TypeName()),
+		attribute.Bool("auth_source_skips_two_factor", source.TwoFactorShouldSkip()),
+	)
 
 	// Now handle 2FA:
 	// First of all if the source can skip local two fa we're done
 	if source.TwoFactorShouldSkip() {
+		outcome = "signed_in"
 		handleSignIn(ctx, u, form.Remember)
 		return
 	}
@@ -339,14 +372,18 @@ func SignInPost(ctx *context.Context) {
 	// Instead, redirect them to the 2FA authentication page.
 	hasTwoFactor, err := auth.HasTwoFactorOrWebAuthn(ctx, u.ID)
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("HasTwoFactorOrWebAuthn", err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("user_has_two_factor", hasTwoFactor))
 	if !hasTwoFactor {
+		outcome = "signed_in"
 		handleSignIn(ctx, u, form.Remember)
 		return
 	}
 
+	outcome = "two_factor_required"
 	handleTwoFactorRequired(ctx, u, form.Remember, nil)
 }
 
@@ -550,51 +587,81 @@ func SignUp(ctx *context.Context) {
 
 // SignUpPost response for sign up information submission
 func SignUpPost(ctx *context.Context) {
+	registrationClosed := setting.Service.DisableRegistration || setting.Service.AllowOnlyExternalRegistration
+	_, span := logika.Tracer.Start(ctx, "web_sign_up", trace.WithAttributes(
+		attribute.Bool("registration_closed", registrationClosed),
+		attribute.Int("min_password_length", setting.MinPasswordLength),
+		attribute.Bool("signup_manual_confirm", setting.Service.RegisterManualConfirm),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if !prepareSignUpPageData(ctx) {
+		outcome = "refused_page_data"
 		return
 	}
 
 	form := web.GetForm[*forms.RegisterForm](ctx)
+	span.SetAttributes(
+		attribute.Int("signup_password_length", len(form.Password)),
+		attribute.Bool("signup_passwords_match", form.Password == form.Retype),
+		attribute.Bool("signup_email_domain_allowed", form.IsEmailDomainAllowed()),
+	)
 
 	// Permission denied if DisableRegistration or AllowOnlyExternalRegistration options are true
-	if setting.Service.DisableRegistration || setting.Service.AllowOnlyExternalRegistration {
+	if registrationClosed {
+		outcome = "refused_registration_closed"
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	if ctx.HasError() {
+		outcome = "refused_form_invalid"
 		ctx.HTML(http.StatusOK, tplSignUp)
 		return
 	}
 
 	context.VerifyCaptcha(ctx, tplSignUp, form)
 	if ctx.Written() {
+		outcome = "refused_captcha"
 		return
 	}
 
 	if !form.IsEmailDomainAllowed() {
+		outcome = "refused_email_domain"
 		ctx.RenderWithErrDeprecated(ctx.Tr("auth.email_domain_blacklisted"), tplSignUp, &form)
 		return
 	}
 
 	if form.Password != form.Retype {
+		outcome = "refused_password_mismatch"
 		ctx.Data["Err_Password"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("form.password_not_match"), tplSignUp, &form)
 		return
 	}
 	if len(form.Password) < setting.MinPasswordLength {
+		outcome = "refused_password_too_short"
 		ctx.Data["Err_Password"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("auth.password_too_short", setting.MinPasswordLength), tplSignUp, &form)
 		return
 	}
-	if !password.IsComplexEnough(form.Password) {
+	complexEnough := password.IsComplexEnough(form.Password)
+	span.SetAttributes(attribute.Bool("signup_password_complex_enough", complexEnough))
+	if !complexEnough {
+		outcome = "refused_password_weak"
 		ctx.Data["Err_Password"] = true
 		ctx.RenderWithErrDeprecated(password.BuildComplexityError(ctx.Locale), tplSignUp, &form)
 		return
 	}
 	if err := password.IsPwned(ctx, form.Password); err != nil {
 		errMsg := ctx.Tr("auth.password_pwned", "https://haveibeenpwned.com/Passwords")
+		outcome = "refused_password_pwned"
 		if password.IsErrIsPwnedRequest(err) {
+			outcome = "refused_pwned_check_failed"
+			logika.Fail(span, err)
 			log.Error(err.Error())
 			errMsg = ctx.Tr("auth.password_pwned_err")
 		}
@@ -609,11 +676,20 @@ func SignUpPost(ctx *context.Context) {
 		Passwd: form.Password,
 	}
 
-	if !createAndHandleCreatedUser(ctx, tplSignUp, form, u, nil, nil) {
+	created := createAndHandleCreatedUser(ctx, tplSignUp, form, u, nil, nil)
+	if u.ID > 0 {
+		span.SetAttributes(attribute.Int64("user_id", u.ID), attribute.Bool("user_is_active", u.IsActive))
+	}
+	if !created {
 		// error already handled
+		outcome = "refused_user_create"
+		if u.ID > 0 {
+			outcome = "created_pending_activation"
+		}
 		return
 	}
 
+	outcome = "created_signed_in"
 	ctx.Flash.Success(ctx.Tr("auth.sign_up_successful"))
 	handleSignIn(ctx, u, false)
 }
@@ -755,12 +831,22 @@ func renderActivationPromptMessage(ctx *context.Context, msg template.HTML) {
 }
 
 func sendActivateEmail(ctx *context.Context, u *user_model.User) {
+	_, span := logika.Tracer.Start(ctx, "activation_mail", trace.WithAttributes(attribute.Int64("user_id", u.ID)))
+	outcome := "sent"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if ctx.Cache.IsExist("MailResendLimit_" + u.LowerName) {
+		outcome = "refused_resend_limit"
 		renderActivationPromptMessage(ctx, ctx.Locale.Tr("auth.resent_limit_prompt"))
 		return
 	}
 
 	if err := ctx.Cache.Put("MailResendLimit_"+u.LowerName, u.LowerName, 180); err != nil {
+		outcome = "error_resend_limit_cache"
+		logika.Fail(span, err)
 		log.Error("Set cache(MailResendLimit) fail: %v", err)
 		renderActivationPromptMessage(ctx, ctx.Locale.Tr("auth.resent_limit_prompt"))
 		return
@@ -876,41 +962,63 @@ func ActivatePost(ctx *context.Context) {
 }
 
 func handleAccountActivation(ctx *context.Context, user *user_model.User) {
+	_, span := logika.Tracer.Start(ctx, "account_activate", trace.WithAttributes(
+		attribute.Int64("user_id", user.ID),
+		attribute.Bool("user_was_active", user.IsActive),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	user.IsActive = true
 	var err error
 	if user.Rands, err = user_model.GetUserSalt(); err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("UpdateUser", err)
 		return
 	}
 	if err := user_model.UpdateUserCols(ctx, user, "is_active", "rands"); err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			outcome = "refused_user_missing"
 			ctx.NotFound(err)
 		} else {
+			logika.Fail(span, err)
 			ctx.ServerError("UpdateUser", err)
 		}
 		return
 	}
 
 	if err := user_model.ActivateUserEmail(ctx, user.ID, user.Email, true); err != nil {
+		logika.Fail(span, err)
 		log.Error("Unable to activate email for user: %-v with email: %s: %v", user, user.Email, err)
 		ctx.ServerError("ActivateUserEmail", err)
 		return
 	}
 
+	outcome = "activated"
+	span.SetAttributes(attribute.Bool("user_is_active_after", user.IsActive))
 	log.Trace("User activated: %s", user.Name)
 
 	if err := regenerateSession(ctx, map[string]any{session.KeyUID: user.ID}); err != nil {
+		outcome = "activated_session_failed"
+		logika.Fail(span, err)
 		log.Error("Unable to regenerate session for user: %-v with email: %s: %v", user, user.Email, err)
 		ctx.ServerError("ActivateUserEmail", err)
 		return
 	}
 
 	if err := resetLocale(ctx, user); err != nil {
+		outcome = "activated_session_failed"
+		logika.Fail(span, err)
 		ctx.ServerError("resetLocale", err)
 		return
 	}
 
 	if err := user_service.UpdateUser(ctx, user, &user_service.UpdateOptions{SetLastLogin: true}); err != nil {
+		outcome = "activated_session_failed"
+		logika.Fail(span, err)
 		ctx.ServerError("UpdateUser", err)
 		return
 	}

@@ -12,8 +12,12 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
 	"gitea.dev/modules/glob"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -125,7 +129,25 @@ func GetProtectedTagByNamePattern(ctx context.Context, repoID int64, pattern str
 
 // IsUserAllowedToControlTag checks if a user can control the specific tag.
 // It returns true if the tag name is not protected or the user is allowed to control it.
-func IsUserAllowedToControlTag(ctx context.Context, tags []*ProtectedTag, tagName string, userID int64) (bool, error) {
+func IsUserAllowedToControlTag(ctx context.Context, tags []*ProtectedTag, tagName string, userID int64) (_ bool, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "tag_protection_check", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.Int("tag_rules_total", len(tags)),
+		attribute.Int("tag_name_length", len(tagName)),
+	))
+	matched, allowedBy := 0, 0
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("tag_rules_matched", matched),
+			attribute.Int("tag_rules_allowing_user", allowedBy),
+		)
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	isAllowed := true
 	for _, tag := range tags {
 		err := tag.EnsureCompiledPattern()
@@ -136,15 +158,18 @@ func IsUserAllowedToControlTag(ctx context.Context, tags []*ProtectedTag, tagNam
 		if !tag.matchString(tagName) {
 			continue
 		}
+		matched++
 
 		isAllowed, err = IsUserAllowedModifyTag(ctx, tag, userID)
 		if err != nil {
 			return false, err
 		}
 		if isAllowed {
+			allowedBy++
 			break
 		}
 	}
 
+	outcome = util.Iif(isAllowed, "allowed", "refused")
 	return isAllowed, nil
 }

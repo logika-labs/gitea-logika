@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"gitea.dev/actionslib/pkg/model"
 	actions_model "gitea.dev/models/actions"
@@ -16,9 +17,12 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -50,13 +54,54 @@ func GetFailedJobsForRerun(allJobs []*actions_model.ActionRunJob) []*actions_mod
 //
 // Fast validations that can catch failures early (workflow disabled, run not done, etc.) are therefore
 // pushed into validateRerun so we rarely enter createOriginalAttemptForLegacyRun only to fail afterwards.
-func RerunWorkflowRunJobs(ctx context.Context, repo *repo_model.Repository, run *actions_model.ActionRun, triggerUser *user_model.User, jobsToRerun []*actions_model.ActionRunJob) (*actions_model.ActionRunAttempt, error) {
-	if err := validateRerun(ctx, run, repo, triggerUser, jobsToRerun); err != nil {
+func RerunWorkflowRunJobs(ctx context.Context, repo *repo_model.Repository, run *actions_model.ActionRun, triggerUser *user_model.User, jobsToRerun []*actions_model.ActionRunJob) (attempt *actions_model.ActionRunAttempt, err error) {
+	var repoID, triggerUserID int64
+	if repo != nil {
+		repoID = repo.ID
+	}
+	if triggerUser != nil {
+		triggerUserID = triggerUser.ID
+	}
+	foreignJobs := 0
+	for _, job := range jobsToRerun {
+		if job.RunID != run.ID {
+			foreignJobs++
+		}
+	}
+	ctx, span := logika.Tracer.Start(ctx, "actions_run_rerun", trace.WithAttributes(
+		attribute.Int64("actions_run_id", run.ID),
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("actions_run_repo_id", run.RepoID),
+		attribute.Int64("user_id", triggerUserID),
+		attribute.String("actions_run_status_before", run.Status.String()),
+		attribute.Int("actions_jobs_requested", len(jobsToRerun)),
+		attribute.Int("actions_jobs_of_other_runs", foreignJobs),
+		attribute.Int64("actions_rerun_attempts_max", setting.Actions.MaxRerunAttempts),
+	))
+	defer func() {
+		outcome := "rerun"
+		if refusal := rerunRefusal(ctx); refusal != "" {
+			outcome = "refused_" + refusal
+		} else if err != nil {
+			outcome = "failed"
+		}
+		if attempt != nil {
+			span.SetAttributes(attribute.Int64("actions_attempt_number_after", attempt.Attempt))
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if !strings.HasPrefix(outcome, "refused_") {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+	ctx = context.WithValue(ctx, rerunRefusalKey{}, new(string))
+
+	if err = validateRerun(ctx, run, repo, triggerUser, jobsToRerun); err != nil {
 		return nil, err
 	}
 
 	if run.LatestAttemptID == 0 {
-		if err := createOriginalAttemptForLegacyRun(ctx, run); err != nil {
+		if err = createOriginalAttemptForLegacyRun(ctx, run); err != nil {
 			return nil, fmt.Errorf("create attempt for legacy run: %w", err)
 		}
 	}
@@ -68,23 +113,41 @@ func RerunWorkflowRunJobs(ctx context.Context, repo *repo_model.Repository, run 
 	return execRerunPlan(ctx, plan)
 }
 
+type rerunRefusalKey struct{}
+
+// refuseRerun names why a rerun was refused on its span, and returns err.
+func refuseRerun(ctx context.Context, reason string, err error) error {
+	if p, ok := ctx.Value(rerunRefusalKey{}).(*string); ok {
+		*p = reason
+	}
+	return err
+}
+
+func rerunRefusal(ctx context.Context) string {
+	if p, ok := ctx.Value(rerunRefusalKey{}).(*string); ok {
+		return *p
+	}
+	return ""
+}
+
 func validateRerun(ctx context.Context, run *actions_model.ActionRun, repo *repo_model.Repository, triggerUser *user_model.User, jobsToRerun []*actions_model.ActionRunJob) error {
+	span := trace.SpanFromContext(ctx)
 	if !run.Status.IsDone() {
-		return util.NewInvalidArgumentErrorf("this workflow run is not done")
+		return refuseRerun(ctx, "not_done", util.NewInvalidArgumentErrorf("this workflow run is not done"))
 	}
 	if repo == nil {
-		return util.NewInvalidArgumentErrorf("repo is required")
+		return refuseRerun(ctx, "no_repo", util.NewInvalidArgumentErrorf("repo is required"))
 	}
 	if run.RepoID != repo.ID {
-		return util.NewInvalidArgumentErrorf("run %d does not belong to repo %d", run.ID, repo.ID)
+		return refuseRerun(ctx, "other_repo", util.NewInvalidArgumentErrorf("run %d does not belong to repo %d", run.ID, repo.ID))
 	}
 	for _, job := range jobsToRerun {
 		if job.RunID != run.ID {
-			return util.NewInvalidArgumentErrorf("job %d does not belong to workflow run %d", job.ID, run.ID)
+			return refuseRerun(ctx, "foreign_job", util.NewInvalidArgumentErrorf("job %d does not belong to workflow run %d", job.ID, run.ID))
 		}
 	}
 	if triggerUser == nil {
-		return util.NewInvalidArgumentErrorf("trigger user is required")
+		return refuseRerun(ctx, "no_user", util.NewInvalidArgumentErrorf("trigger user is required"))
 	}
 	cfgUnit := repo.MustGetUnit(ctx, unit.TypeActions)
 	cfg := cfgUnit.ActionsConfig()
@@ -94,11 +157,16 @@ func validateRerun(ctx context.Context, run *actions_model.ActionRun, repo *repo
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("actions_workflow_disabled", optedOut))
 		if optedOut {
-			return util.NewInvalidArgumentErrorf("scoped workflow %s is disabled", run.WorkflowID)
+			return refuseRerun(ctx, "workflow_disabled", util.NewInvalidArgumentErrorf("scoped workflow %s is disabled", run.WorkflowID))
 		}
-	} else if cfg.IsWorkflowDisabled(run.WorkflowID) {
-		return util.NewInvalidArgumentErrorf("workflow %s is disabled", run.WorkflowID)
+	} else {
+		disabled := cfg.IsWorkflowDisabled(run.WorkflowID)
+		span.SetAttributes(attribute.Bool("actions_workflow_disabled", disabled))
+		if disabled {
+			return refuseRerun(ctx, "workflow_disabled", util.NewInvalidArgumentErrorf("workflow %s is disabled", run.WorkflowID))
+		}
 	}
 
 	// Legacy runs (LatestAttemptID == 0) conceptually have only attempt 1, so they can never be at the cap.
@@ -108,8 +176,11 @@ func validateRerun(ctx context.Context, run *actions_model.ActionRun, repo *repo
 		if err != nil {
 			return fmt.Errorf("GetLatestAttempt: %w", err)
 		}
+		if has {
+			span.SetAttributes(attribute.Int64("actions_attempt_number_before", latestAttempt.Attempt))
+		}
 		if has && latestAttempt.Attempt >= setting.Actions.MaxRerunAttempts {
-			return util.NewInvalidArgumentErrorf("workflow run has reached the maximum of %d attempts", setting.Actions.MaxRerunAttempts)
+			return refuseRerun(ctx, "max_attempts", util.NewInvalidArgumentErrorf("workflow run has reached the maximum of %d attempts", setting.Actions.MaxRerunAttempts))
 		}
 	}
 

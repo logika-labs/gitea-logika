@@ -17,11 +17,14 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/gitcmd"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/private"
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -168,8 +171,50 @@ func parseGitHookCommitRefLine(line string) (oldCommitID, newCommitID string, re
 	return fields[0], fields[1], git.RefName(fields[2]), true
 }
 
-func runHookPreReceive(ctx context.Context, c *cli.Command) error {
+// hookTrace carries what one git hook run saw and decided to its span.
+type hookTrace struct {
+	span    trace.Span
+	outcome string
+}
+
+// done closes the span with the outcome; a rejection is the push's refusal, anything not "allowed" or "skipped_*" or "refused_*" is a failure.
+func (h *hookTrace) done(err error) {
+	if err != nil && h.outcome == "allowed" {
+		h.outcome = "failed"
+	}
+	h.span.SetAttributes(attribute.String("hook_outcome", h.outcome))
+	if err != nil && !strings.HasPrefix(h.outcome, "refused_") {
+		logika.Fail(h.span, err)
+	}
+	h.span.End()
+}
+
+// failExtra ends the hook on the server's error: its 4xx is the push's refusal, anything else our failure.
+func (h *hookTrace) failExtra(ctx context.Context, extra private.ResponseExtra, logMsgFmt string) error {
+	h.span.SetAttributes(attribute.Int64("hook_server_status", int64(extra.StatusCode)))
+	outcome := "refused_by_server"
+	if extra.StatusCode >= 500 || extra.StatusCode == 0 {
+		outcome = "failed_server"
+	}
+	return h.fail(ctx, outcome, extra.UserMsg, logMsgFmt, extra.Error)
+}
+
+// fail sets the outcome, then reports to the git client as fail does.
+func (h *hookTrace) fail(ctx context.Context, outcome, userMessage, logMsgFmt string, args ...any) error {
+	h.outcome = outcome
+	return fail(ctx, userMessage, logMsgFmt, args...)
+}
+
+func runHookPreReceive(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "git_hook_pre_receive")
+	h := &hookTrace{span: span, outcome: "allowed"}
+	defer func() { h.done(err) }()
+	return runHookPreReceiveTraced(ctx, c, h)
+}
+
+func runHookPreReceiveTraced(ctx context.Context, c *cli.Command, h *hookTrace) error {
 	if isInternal, _ := strconv.ParseBool(os.Getenv(repo_module.EnvIsInternal)); isInternal {
+		h.outcome = "skipped_internal"
 		return nil
 	}
 
@@ -177,10 +222,11 @@ func runHookPreReceive(ctx context.Context, c *cli.Command) error {
 
 	if len(os.Getenv("SSH_ORIGINAL_COMMAND")) == 0 {
 		if setting.OnlyAllowPushIfGiteaEnvironmentSet {
-			return fail(ctx, `Rejecting changes as Gitea environment not set.
+			return h.fail(ctx, "refused_no_gitea_env", `Rejecting changes as Gitea environment not set.
 If you are pushing over SSH you must push with a key managed by
 Gitea or set your environment appropriately.`, "")
 		}
+		h.outcome = "skipped_no_ssh_command"
 		return nil
 	}
 
@@ -190,6 +236,13 @@ Gitea or set your environment appropriately.`, "")
 	repoName := os.Getenv(repo_module.EnvRepoName)
 	userID, _ := strconv.ParseInt(os.Getenv(repo_module.EnvPusherID), 10, 64)
 	prID, _ := strconv.ParseInt(os.Getenv(repo_module.EnvPRID), 10, 64)
+	h.span.SetAttributes(attribute.String("repo_owner_name_requested", ownerName), attribute.String("repo_name_requested", repoName),
+		attribute.Int64("user_id", userID), attribute.Bool("repo_is_wiki", isWiki))
+	refsSent, refsIgnored, total := 0, 0, 0
+	defer func() {
+		h.span.SetAttributes(attribute.Int64("hook_refs_read", int64(total)), attribute.Int64("hook_refs_sent", int64(refsSent)),
+			attribute.Int64("hook_refs_ignored", int64(refsIgnored)))
+	}()
 
 	hookOptions := private.HookOptions{
 		IsWiki: isWiki,
@@ -212,7 +265,6 @@ Gitea or set your environment appropriately.`, "")
 	newCommitIDs := make([]string, hookBatchSize)
 	refFullNames := make([]git.RefName, hookBatchSize)
 	count := 0
-	total := 0
 	lastline := 0
 
 	out := io.Discard
@@ -260,12 +312,14 @@ Gitea or set your environment appropriately.`, "")
 				hookOptions.RefFullNames = refFullNames
 				extra := private.HookPreReceive(ctx, ownerName, repoName, hookOptions)
 				if extra.HasError() {
-					return fail(ctx, extra.UserMsg, "HookPreReceive(batch) failed: %v", extra.Error)
+					return h.failExtra(ctx, extra, "HookPreReceive(batch) failed: %v")
 				}
+				refsSent += count
 				count = 0
 				lastline = 0
 			}
 		} else {
+			refsIgnored++
 			fmt.Fprintf(out, ".")
 		}
 		if lastline >= hookBatchSize {
@@ -274,7 +328,7 @@ Gitea or set your environment appropriately.`, "")
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fail(ctx, "Hook failed: stdin read error", "scanner error: %v", err)
+		return h.fail(ctx, "failed_stdin", "Hook failed: stdin read error", "scanner error: %v", err)
 	}
 
 	if count > 0 {
@@ -286,8 +340,9 @@ Gitea or set your environment appropriately.`, "")
 
 		extra := private.HookPreReceive(ctx, ownerName, repoName, hookOptions)
 		if extra.HasError() {
-			return fail(ctx, extra.UserMsg, "HookPreReceive(last) failed: %v", extra.Error)
+			return h.failExtra(ctx, extra, "HookPreReceive(last) failed: %v")
 		}
+		refsSent += count
 	} else if lastline > 0 {
 		fmt.Fprintf(out, "\n")
 	}
@@ -315,25 +370,35 @@ func runHookUpdate(_ context.Context, c *cli.Command) error {
 	return nil
 }
 
-func runHookPostReceive(ctx context.Context, c *cli.Command) error {
+func runHookPostReceive(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "git_hook_post_receive")
+	h := &hookTrace{span: span, outcome: "allowed"}
+	defer func() { h.done(err) }()
+	return runHookPostReceiveTraced(ctx, c, h)
+}
+
+func runHookPostReceiveTraced(ctx context.Context, c *cli.Command, h *hookTrace) error {
 	setup(ctx, c.Bool("debug"))
 
 	// First of all run update-server-info no matter what
 	if err := gitcmd.NewCommand("update-server-info").RunWithStderr(ctx); err != nil {
+		h.outcome = "failed_update_server_info"
 		return fmt.Errorf("failed to call 'git update-server-info': %w", err)
 	}
 
 	// Now if we're an internal don't do anything else
 	if isInternal, _ := strconv.ParseBool(os.Getenv(repo_module.EnvIsInternal)); isInternal {
+		h.outcome = "skipped_internal"
 		return nil
 	}
 
 	if len(os.Getenv("SSH_ORIGINAL_COMMAND")) == 0 {
 		if setting.OnlyAllowPushIfGiteaEnvironmentSet {
-			return fail(ctx, `Rejecting changes as Gitea environment not set.
+			return h.fail(ctx, "refused_no_gitea_env", `Rejecting changes as Gitea environment not set.
 If you are pushing over SSH you must push with a key managed by
 Gitea or set your environment appropriately.`, "")
 		}
+		h.outcome = "skipped_no_ssh_command"
 		return nil
 	}
 
@@ -354,6 +419,12 @@ Gitea or set your environment appropriately.`, "")
 	repoName := os.Getenv(repo_module.EnvRepoName)
 	pusherID, _ := strconv.ParseInt(os.Getenv(repo_module.EnvPusherID), 10, 64)
 	prID, _ := strconv.ParseInt(os.Getenv(repo_module.EnvPRID), 10, 64)
+	refsRead, refsProcessed := 0, 0
+	h.span.SetAttributes(attribute.String("repo_owner_name_requested", repoUser), attribute.String("repo_name_requested", repoName),
+		attribute.Int64("user_id", pusherID), attribute.Bool("repo_is_wiki", isWiki))
+	defer func() {
+		h.span.SetAttributes(attribute.Int64("hook_refs_read", int64(refsRead)), attribute.Int64("hook_refs_sent", int64(refsProcessed)))
+	}()
 
 	hookOptions := private.HookOptions{
 		IsWiki: isWiki,
@@ -389,8 +460,9 @@ Gitea or set your environment appropriately.`, "")
 		hookOptions.RefFullNames = refFullNames
 		resp, extra := private.HookPostReceive(ctx, repoUser, repoName, hookOptions)
 		if extra.HasError() {
-			return fail(ctx, extra.UserMsg, "HookPostReceive failed: %v", extra.Error)
+			return h.failExtra(ctx, extra, "HookPostReceive failed: %v")
 		}
+		refsProcessed += len(refFullNames)
 		results = append(results, resp.Results...)
 		oldCommitIDs = oldCommitIDs[:0]
 		newCommitIDs = newCommitIDs[:0]
@@ -410,6 +482,7 @@ Gitea or set your environment appropriately.`, "")
 			continue
 		}
 		_, _ = fmt.Fprintf(out, ".")
+		refsRead++
 
 		oldCommitIDs = append(oldCommitIDs, oldCommitID)
 		newCommitIDs = append(newCommitIDs, newCommitID)
@@ -422,7 +495,7 @@ Gitea or set your environment appropriately.`, "")
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fail(ctx, "Hook failed: stdin read error", "scanner error: %v", err)
+		return h.fail(ctx, "failed_stdin", "Hook failed: stdin read error", "scanner error: %v", err)
 	}
 	return processBatch()
 }
@@ -463,20 +536,28 @@ func pushOptions() map[string]string {
 	return opts
 }
 
-func runHookProcReceive(ctx context.Context, c *cli.Command) error {
+func runHookProcReceive(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "git_hook_proc_receive")
+	h := &hookTrace{span: span, outcome: "allowed"}
+	defer func() { h.done(err) }()
+	return runHookProcReceiveTraced(ctx, c, h)
+}
+
+func runHookProcReceiveTraced(ctx context.Context, c *cli.Command, h *hookTrace) error {
 	setup(ctx, c.Bool("debug"))
 
 	if len(os.Getenv("SSH_ORIGINAL_COMMAND")) == 0 {
 		if setting.OnlyAllowPushIfGiteaEnvironmentSet {
-			return fail(ctx, `Rejecting changes as Gitea environment not set.
+			return h.fail(ctx, "refused_no_gitea_env", `Rejecting changes as Gitea environment not set.
 If you are pushing over SSH you must push with a key managed by
 Gitea or set your environment appropriately.`, "")
 		}
+		h.outcome = "skipped_no_ssh_command"
 		return nil
 	}
 
 	if !git.DefaultFeatures().SupportProcReceive {
-		return fail(ctx, "No proc-receive support", "current git version doesn't support proc-receive.")
+		return h.fail(ctx, "refused_no_proc_receive", "No proc-receive support", "current git version doesn't support proc-receive.")
 	}
 
 	reader := bufio.NewReader(os.Stdin)
@@ -601,10 +682,19 @@ Gitea or set your environment appropriately.`, "")
 	}
 
 	// 3. run hook
+	h.span.SetAttributes(attribute.String("repo_owner_name_requested", repoUser), attribute.String("repo_name_requested", repoName),
+		attribute.Int64("user_id", pusherID), attribute.Bool("repo_is_wiki", isWiki), attribute.Int64("hook_refs_read", int64(len(hookOptions.RefFullNames))))
 	resp, extra := private.HookProcReceive(ctx, repoUser, repoName, hookOptions)
 	if extra.HasError() {
-		return fail(ctx, extra.UserMsg, "HookProcReceive failed: %v", extra.Error)
+		return h.failExtra(ctx, extra, "HookProcReceive failed: %v")
 	}
+	rejected := 0
+	for _, rs := range resp.Results {
+		if len(rs.Err) > 0 {
+			rejected++
+		}
+	}
+	h.span.SetAttributes(attribute.Int64("hook_refs_sent", int64(len(resp.Results))), attribute.Int64("hook_refs_rejected", int64(rejected)))
 
 	// 4. response result to service
 	// # a. OK, but has an alternate reference.  The alternate reference name

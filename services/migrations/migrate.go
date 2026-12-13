@@ -10,7 +10,11 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	repo_model "gitea.dev/models/repo"
 	system_model "gitea.dev/models/system"
@@ -19,6 +23,7 @@ import (
 	"gitea.dev/modules/egress"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	base "gitea.dev/modules/migration"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
@@ -77,8 +82,38 @@ func IsMigrateURLAllowed(remoteURL string, doer *user_model.User) error {
 }
 
 // MigrateRepository migrate repository according MigrateOptions
-func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (*repo_model.Repository, error) {
-	err := IsMigrateURLAllowed(opts.CloneAddr, doer)
+func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (_ *repo_model.Repository, err error) {
+	cloneScheme, cloneIsLocal := "", false
+	if u, parseErr := url.Parse(opts.CloneAddr); parseErr == nil {
+		cloneScheme = u.Scheme
+		cloneIsLocal = u.Scheme == "file" || u.Scheme == ""
+	}
+	ctx, span := logika.Tracer.Start(ctx, "migrate_repository", trace.WithAttributes(
+		attribute.Int64("user_id", doer.ID),
+		attribute.String("migrate_service", opts.GitServiceType.Name()),
+		attribute.String("migrate_clone_scheme", cloneScheme),
+		attribute.Bool("migrate_clone_is_local", cloneIsLocal),
+		attribute.Bool("migrate_doer_can_import_local", doer.CanImportLocal()),
+		attribute.Bool("migrate_wants_issues", opts.Issues),
+		attribute.Bool("migrate_wants_pull_requests", opts.PullRequests),
+		attribute.Bool("migrate_wants_comments", opts.Comments),
+		attribute.Bool("migrate_wants_releases", opts.Releases),
+		attribute.Bool("migrate_wants_labels", opts.Labels),
+		attribute.Bool("migrate_wants_milestones", opts.Milestones),
+	))
+	outcome := "refused_url_not_allowed"
+	rolledBack := false
+	var repoID int64
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Bool("migrate_rolled_back", rolledBack),
+			attribute.Int64("repo_id", repoID),
+		)
+		span.End()
+	}()
+
+	err = IsMigrateURLAllowed(opts.CloneAddr, doer)
 	if err != nil {
 		return nil, err
 	}
@@ -88,23 +123,39 @@ func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName str
 			return nil, err
 		}
 	}
+	outcome = "failed_downloader"
 	downloader, err := newDownloader(ctx, ownerName, opts)
 	if err != nil {
+		logika.Fail(span, err)
 		return nil, err
 	}
 
 	uploader := NewGiteaLocalUploader(ctx, doer, ownerName, opts.RepoName)
 	uploader.gitServiceType = opts.GitServiceType
 
+	outcome = "failed"
 	if err := migrateRepository(ctx, doer, downloader, uploader, opts, messenger); err != nil {
+		logika.Fail(span, util.SanitizeErrorCredentialURLs(err))
+		if uploader.repo != nil {
+			repoID = uploader.repo.ID
+		}
 		if err1 := uploader.Rollback(); err1 != nil {
 			log.Error("rollback failed: %v", err1)
+			outcome = "failed_rollback_failed"
+			logika.Fail(span, fmt.Errorf("rollback failed: %w", util.SanitizeErrorCredentialURLs(err1)))
+		} else {
+			rolledBack = true
 		}
 		noticeMsg := fmt.Sprintf("Migrate repository (%s/%s) from %s failed: %v", ownerName, opts.RepoName, util.SanitizeCredentialURLs(opts.OriginalURL), util.SanitizeErrorCredentialURLs(err))
 		if err2 := system_model.CreateRepositoryNotice(noticeMsg); err2 != nil {
 			log.Error("create repository notice failed: ", err2)
+			logika.Fail(span, fmt.Errorf("create repository notice failed: %w", err2))
 		}
 		return nil, err
+	}
+	outcome = "migrated"
+	if uploader.repo != nil {
+		repoID = uploader.repo.ID
 	}
 	return uploader.repo, nil
 }
@@ -150,6 +201,9 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 	if messenger == nil {
 		messenger = base.NilMessenger
 	}
+
+	var tally migrationTally
+	defer func() { tally.record(trace.SpanFromContext(ctx)) }()
 
 	repo, err := downloader.GetRepoInfo(ctx)
 	if err != nil {
@@ -202,6 +256,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 		if !base.IsErrNotSupported(err) {
 			return err
 		}
+		tally.noteUnsupported("topics")
 		log.Warn("migrating topics is not supported, ignored")
 	}
 	if len(topics) != 0 {
@@ -218,8 +273,10 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if !base.IsErrNotSupported(err) {
 				return err
 			}
+			tally.noteUnsupported("milestones")
 			log.Warn("migrating milestones is not supported, ignored")
 		}
+		tally.milestonesDownloaded = len(milestones)
 		msBatchSize := uploader.MaxBatchInsertSize("milestone")
 		for len(milestones) > 0 {
 			if len(milestones) < msBatchSize {
@@ -229,6 +286,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreateMilestones(ctx, milestones[:msBatchSize]...); err != nil {
 				return err
 			}
+			tally.milestonesCreated += msBatchSize
 			milestones = milestones[msBatchSize:]
 		}
 	}
@@ -241,9 +299,11 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if !base.IsErrNotSupported(err) {
 				return err
 			}
+			tally.noteUnsupported("labels")
 			log.Warn("migrating labels is not supported, ignored")
 		}
 
+		tally.labelsDownloaded = len(labels)
 		lbBatchSize := uploader.MaxBatchInsertSize("label")
 		for len(labels) > 0 {
 			if len(labels) < lbBatchSize {
@@ -253,6 +313,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreateLabels(ctx, labels[:lbBatchSize]...); err != nil {
 				return err
 			}
+			tally.labelsCreated += lbBatchSize
 			labels = labels[lbBatchSize:]
 		}
 	}
@@ -265,9 +326,11 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if !base.IsErrNotSupported(err) {
 				return err
 			}
+			tally.noteUnsupported("releases")
 			log.Warn("migrating releases is not supported, ignored")
 		}
 
+		tally.releasesDownloaded = len(releases)
 		relBatchSize := uploader.MaxBatchInsertSize("release")
 		for len(releases) > 0 {
 			if len(releases) < relBatchSize {
@@ -277,6 +340,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err = uploader.CreateReleases(ctx, releases[:relBatchSize]...); err != nil {
 				return err
 			}
+			tally.releasesCreated += relBatchSize
 			releases = releases[relBatchSize:]
 		}
 
@@ -307,11 +371,14 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 				if !base.IsErrNotSupported(err) {
 					return err
 				}
+				tally.noteUnsupported("issues")
 				log.Warn("migrating issues is not supported, ignored")
 				break
 			}
+			tally.issuesDownloaded += len(issues)
 			for i := 0; i < len(issues); i++ {
 				if mapInsertedIssueIndexes.Contains(issues[i].Number) {
+					tally.issuesDuplicate++
 					issues = append(issues[:i], issues[i+1:]...)
 					i--
 					continue
@@ -322,6 +389,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreateIssues(ctx, issues...); err != nil {
 				return err
 			}
+			tally.issuesCreated += len(issues)
 
 			if opts.Comments && !supportAllComments {
 				allComments := make([]*base.Comment, 0, commentBatchSize)
@@ -332,16 +400,19 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 						if !base.IsErrNotSupported(err) {
 							return err
 						}
+						tally.noteUnsupported("comments")
 						log.Warn("migrating comments is not supported, ignored")
 					}
 
 					allComments = append(allComments, comments...)
+					tally.commentsDownloaded += len(comments)
 
 					if len(allComments) >= commentBatchSize {
 						if err = uploader.CreateComments(ctx, allComments[:commentBatchSize]...); err != nil {
 							return err
 						}
 
+						tally.commentsCreated += commentBatchSize
 						allComments = allComments[commentBatchSize:]
 					}
 				}
@@ -350,6 +421,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 					if err = uploader.CreateComments(ctx, allComments...); err != nil {
 						return err
 					}
+					tally.commentsCreated += len(allComments)
 				}
 			}
 
@@ -370,11 +442,14 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 				if !base.IsErrNotSupported(err) {
 					return err
 				}
+				tally.noteUnsupported("pull_requests")
 				log.Warn("migrating pull requests is not supported, ignored")
 				break
 			}
+			tally.pullsDownloaded += len(prs)
 			for i := 0; i < len(prs); i++ {
 				if mapInsertedPRIndexes.Contains(prs[i].Number) {
+					tally.pullsDuplicate++
 					prs = append(prs[:i], prs[i+1:]...)
 					i--
 					continue
@@ -385,6 +460,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreatePullRequests(ctx, prs...); err != nil {
 				return err
 			}
+			tally.pullsCreated += len(prs)
 
 			if opts.Comments {
 				if !supportAllComments {
@@ -397,15 +473,18 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 							if !base.IsErrNotSupported(err) {
 								return err
 							}
+							tally.noteUnsupported("comments")
 							log.Warn("migrating comments is not supported, ignored")
 						}
 
 						allComments = append(allComments, comments...)
+						tally.commentsDownloaded += len(comments)
 
 						if len(allComments) >= commentBatchSize {
 							if err = uploader.CreateComments(ctx, allComments[:commentBatchSize]...); err != nil {
 								return err
 							}
+							tally.commentsCreated += commentBatchSize
 							allComments = allComments[commentBatchSize:]
 						}
 					}
@@ -413,6 +492,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 						if err = uploader.CreateComments(ctx, allComments...); err != nil {
 							return err
 						}
+						tally.commentsCreated += len(allComments)
 					}
 				}
 
@@ -424,16 +504,19 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 						if !base.IsErrNotSupported(err) {
 							return err
 						}
+						tally.noteUnsupported("reviews")
 						log.Warn("migrating reviews is not supported, ignored")
 						break
 					}
 
 					allReviews = append(allReviews, reviews...)
+					tally.reviewsDownloaded += len(reviews)
 
 					if len(allReviews) >= reviewBatchSize {
 						if err = uploader.CreateReviews(ctx, allReviews[:reviewBatchSize]...); err != nil {
 							return err
 						}
+						tally.reviewsCreated += reviewBatchSize
 						allReviews = allReviews[reviewBatchSize:]
 					}
 				}
@@ -441,6 +524,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 					if err = uploader.CreateReviews(ctx, allReviews...); err != nil {
 						return err
 					}
+					tally.reviewsCreated += len(allReviews)
 				}
 			}
 
@@ -467,9 +551,11 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 				return err
 			}
 
+			tally.commentsDownloaded += len(comments)
 			if err := uploader.CreateComments(ctx, comments...); err != nil {
 				return err
 			}
+			tally.commentsCreated += len(comments)
 
 			if isEnd {
 				break
@@ -478,4 +564,47 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 	}
 
 	return uploader.Finish(ctx)
+}
+
+// migrationTally counts what each kind of item did on its way through a migration: downloaded from the source,
+// dropped as a duplicate the source's paging repeated, and created in the new repository.
+type migrationTally struct {
+	milestonesDownloaded, milestonesCreated int
+	labelsDownloaded, labelsCreated         int
+	releasesDownloaded, releasesCreated     int
+	issuesDownloaded, issuesDuplicate       int
+	issuesCreated                           int
+	pullsDownloaded, pullsDuplicate         int
+	pullsCreated                            int
+	commentsDownloaded, commentsCreated     int
+	reviewsDownloaded, reviewsCreated       int
+	unsupported                             []string
+}
+
+func (t *migrationTally) noteUnsupported(kind string) {
+	if !slices.Contains(t.unsupported, kind) {
+		t.unsupported = append(t.unsupported, kind)
+	}
+}
+
+func (t *migrationTally) record(span trace.Span) {
+	span.SetAttributes(
+		attribute.Int("migrate_milestones_downloaded", t.milestonesDownloaded),
+		attribute.Int("migrate_milestones_created", t.milestonesCreated),
+		attribute.Int("migrate_labels_downloaded", t.labelsDownloaded),
+		attribute.Int("migrate_labels_created", t.labelsCreated),
+		attribute.Int("migrate_releases_downloaded", t.releasesDownloaded),
+		attribute.Int("migrate_releases_created", t.releasesCreated),
+		attribute.Int("migrate_issues_downloaded", t.issuesDownloaded),
+		attribute.Int("migrate_issues_duplicate", t.issuesDuplicate),
+		attribute.Int("migrate_issues_created", t.issuesCreated),
+		attribute.Int("migrate_pulls_downloaded", t.pullsDownloaded),
+		attribute.Int("migrate_pulls_duplicate", t.pullsDuplicate),
+		attribute.Int("migrate_pulls_created", t.pullsCreated),
+		attribute.Int("migrate_comments_downloaded", t.commentsDownloaded),
+		attribute.Int("migrate_comments_created", t.commentsCreated),
+		attribute.Int("migrate_reviews_downloaded", t.reviewsDownloaded),
+		attribute.Int("migrate_reviews_created", t.reviewsCreated),
+		attribute.StringSlice("migrate_unsupported_kinds", t.unsupported),
+	)
 }

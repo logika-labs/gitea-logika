@@ -5,14 +5,22 @@ package issue
 
 import (
 	"context"
+	"errors"
 
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
+	perm_model "gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
+	"gitea.dev/modules/logika"
+	"gitea.dev/modules/util"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func toBeRemovedAssignees(issue *issues_model.Issue, assignees []*user_model.User) (toBeRemovedAssignees []*user_model.User) {
@@ -165,19 +173,51 @@ func UpdateAssignees(ctx context.Context, issue *issues_model.Issue, oneAssignee
 	return nil
 }
 
-func validateAssignee(ctx context.Context, issue *issues_model.Issue, doer, assignee *user_model.User) error {
-	if user_model.IsUserBlockedBy(ctx, doer, assignee.ID) {
+func validateAssignee(ctx context.Context, issue *issues_model.Issue, doer, assignee *user_model.User) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_assignee_validate", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int64("issue_assignee_user_id", assignee.ID),
+		attribute.Bool("issue_assignee_is_organization", assignee.IsOrganization()),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
+	blocked := user_model.IsUserBlockedBy(ctx, doer, assignee.ID)
+	span.SetAttributes(attribute.Bool("doer_blocked_by_assignee", blocked))
+	if blocked {
+		outcome = "refused_blocked_user"
 		return user_model.ErrBlockedUser
 	}
 
 	valid, err := access_model.CanBeAssigned(ctx, assignee, issue.Repo)
 	if err != nil {
+		if errors.Is(err, util.ErrInvalidArgument) {
+			outcome = "refused_organization"
+		}
 		return err
 	}
+	if !assignee.IsOrganization() {
+		if perm, permErr := access_model.GetIndividualUserRepoPermission(ctx, issue.Repo, assignee); permErr == nil {
+			span.SetAttributes(
+				attribute.Bool("issue_assignee_can_write_any_unit", perm.CanAccessAny(perm_model.AccessModeWrite, unit.AllRepoUnitTypes...)),
+				attribute.Bool("issue_assignee_can_read_pulls", perm.CanAccessAny(perm_model.AccessModeRead, unit.TypePullRequests)),
+			)
+		}
+	}
 	if !valid {
+		outcome = "refused_no_access"
 		return repo_model.ErrUserDoesNotHaveAccessToRepo{UserID: assignee.ID, RepoName: issue.Repo.Name}
 	}
 
+	outcome = "valid"
 	return nil
 }
 

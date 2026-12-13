@@ -10,9 +10,12 @@ import (
 	"time"
 
 	"gitea.dev/models/db"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -54,26 +57,64 @@ func (t *AccessToken) setNewTokenValue() {
 }
 
 // NewAccessToken creates new access token.
-func NewAccessToken(ctx context.Context, t *AccessToken) error {
+func NewAccessToken(ctx context.Context, t *AccessToken) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "access_token_issue", trace.WithAttributes(
+		attribute.String("access_token_action", "create"),
+		attribute.Int64("user_id", t.UID),
+		attribute.String("access_token_scope", string(t.Scope)),
+	))
+	defer func() {
+		logika.Fail(span, err)
+		span.End()
+	}()
 	t.setNewTokenValue()
-	_, err := db.GetEngine(ctx).Insert(t)
+	n, err := db.GetEngine(ctx).Insert(t)
+	span.SetAttributes(
+		attribute.Int64("access_token_id", t.ID),
+		attribute.Int("access_token_value_length", len(t.Token)),
+		attribute.Int("access_token_last_eight_length", len(t.TokenLastEight)),
+		attribute.Int64("access_token_rows_stored", n),
+		attribute.String("outcome", util.Iif(err == nil, "issued", "failed")),
+	)
 	return err
 }
 
 // RegenerateAccessToken regenerates the token value of an existing access token owned by userID, keeping its name and scope.
-func RegenerateAccessToken(ctx context.Context, id, userID int64) (*AccessToken, error) {
+func RegenerateAccessToken(ctx context.Context, id, userID int64) (_ *AccessToken, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "access_token_issue", trace.WithAttributes(
+		attribute.String("access_token_action", "regenerate"),
+		attribute.Int64("user_id", userID),
+		attribute.Int64("access_token_id", id),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	t := &AccessToken{}
 	has, err := db.GetEngine(ctx).Where("id=? AND uid=?", id, userID).Get(t)
 	if err != nil {
 		return nil, err
 	} else if !has {
+		outcome = "refused_not_found"
 		return nil, util.NewNotExistErrorf("access token not found")
 	}
+	span.SetAttributes(attribute.Int64("token_owner_user_id", t.UID), attribute.String("access_token_scope", string(t.Scope)))
 
 	t.setNewTokenValue()
-	if _, err := db.GetEngine(ctx).ID(t.ID).Cols("token_hash", "token_salt", "token_last_eight").NoAutoTime().Update(t); err != nil {
+	n, err := db.GetEngine(ctx).ID(t.ID).Cols("token_hash", "token_salt", "token_last_eight").NoAutoTime().Update(t)
+	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(
+		attribute.Int("access_token_value_length", len(t.Token)),
+		attribute.Int("access_token_last_eight_length", len(t.TokenLastEight)),
+		attribute.Int64("access_token_rows_stored", n),
+	)
+	outcome = "issued"
 	return t, nil
 }
 
@@ -87,8 +128,23 @@ func (t *AccessToken) DisplayPublicOnly() bool {
 }
 
 // GetAccessTokenBySHA returns access token by given token value
-func GetAccessTokenBySHA(ctx context.Context, token string) (*AccessToken, error) {
+func GetAccessTokenBySHA(ctx context.Context, token string) (found *AccessToken, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "access_token_lookup", trace.WithAttributes(
+		attribute.Int("access_token_presented_length", len(token)),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if found != nil {
+			span.SetAttributes(attribute.Int64("access_token_id", found.ID), attribute.Int64("user_id", found.UID))
+		}
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	if len(token) < 8 {
+		outcome = "refused_malformed"
 		return nil, util.NewNotExistErrorf("access token not found")
 	}
 
@@ -102,6 +158,7 @@ func GetAccessTokenBySHA(ctx context.Context, token string) (*AccessToken, error
 			return nil, err
 		}
 		if has && util.CryptoConstTimeEqual(accessToken.TokenHash, cached.TokenHash) {
+			outcome = "found_cached"
 			return accessToken, nil
 		}
 		// either the token has been deleted or changed, invalidate the cache
@@ -109,10 +166,13 @@ func GetAccessTokenBySHA(ctx context.Context, token string) (*AccessToken, error
 	}
 
 	var tokens []AccessToken
-	err := db.GetEngine(ctx).Table(&AccessToken{}).Where("token_last_eight = ?", lastEight).Find(&tokens)
+	err = db.GetEngine(ctx).Table(&AccessToken{}).Where("token_last_eight = ?", lastEight).Find(&tokens)
 	if err != nil {
 		return nil, err
-	} else if len(tokens) == 0 {
+	}
+	span.SetAttributes(attribute.Int("access_token_candidates", len(tokens)))
+	if len(tokens) == 0 {
+		outcome = "refused_unknown_token"
 		return nil, util.NewNotExistErrorf("access token not found")
 	}
 
@@ -120,9 +180,11 @@ func GetAccessTokenBySHA(ctx context.Context, token string) (*AccessToken, error
 		tempHash := HashToken(token, t.TokenSalt)
 		if util.CryptoConstTimeEqual(t.TokenHash, tempHash) {
 			TokenCache().Add(cacheKey, &TokenCacheItem{TokenID: t.ID, TokenHash: t.TokenHash})
+			outcome = "found"
 			return &t, nil
 		}
 	}
+	outcome = "refused_unknown_token"
 	return nil, util.NewNotExistErrorf("access token not found")
 }
 
@@ -170,12 +232,28 @@ func GetAccessTokenByID(ctx context.Context, id, userID int64) (*AccessToken, er
 }
 
 // DeleteAccessTokenByID deletes access token by given ID.
-func DeleteAccessTokenByID(ctx context.Context, id, userID int64) error {
+func DeleteAccessTokenByID(ctx context.Context, id, userID int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "access_token_delete", trace.WithAttributes(
+		attribute.Int64("access_token_id", id),
+		attribute.Int64("user_id", userID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	cnt, err := db.GetEngine(ctx).ID(id).Delete(&AccessToken{UID: userID})
 	if err != nil {
 		return err
-	} else if cnt != 1 {
+	}
+	span.SetAttributes(attribute.Int64("access_token_rows_deleted", cnt))
+	if cnt != 1 {
+		outcome = "refused_not_found"
 		return util.NewNotExistErrorf("access token not found")
 	}
+	outcome = "deleted"
 	return nil
 }

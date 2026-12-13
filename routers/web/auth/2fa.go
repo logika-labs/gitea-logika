@@ -11,6 +11,7 @@ import (
 	"gitea.dev/models/auth"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/session"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
@@ -19,6 +20,9 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -48,15 +52,29 @@ func TwoFactorPost(ctx *context.Context) {
 	form := web.GetForm[*forms.TwoFactorAuthForm](ctx)
 	ctx.Data["Title"] = ctx.Tr("twofa")
 
+	_, span := logika.Tracer.Start(ctx, "web_two_factor", trace.WithAttributes(
+		attribute.String("two_factor_method", "totp"),
+		attribute.Int("two_factor_code_length", len(form.Passcode)),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	// Ensure user is in a 2FA session.
 	id, hasSession := ctx.Session.Get("twofaUid").(int64)
+	span.SetAttributes(attribute.Bool("two_factor_session_present", hasSession))
 	if !hasSession {
+		outcome = "refused_no_session"
 		ctx.ServerError("UserSignIn", errors.New("not in 2FA session"))
 		return
 	}
+	span.SetAttributes(attribute.Int64("user_id", id))
 
 	twofa, err := auth.GetTwoFactorByUID(ctx, id)
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("UserSignIn", err)
 		return
 	}
@@ -64,19 +82,27 @@ func TwoFactorPost(ctx *context.Context) {
 	// Validate the passcode and atomically consume it to prevent reuse/replay.
 	tfaResult, err := twofa.ValidateAndConsumeTOTP(ctx, form.Passcode)
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("UserSignIn", err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("two_factor_code_valid", tfaResult == auth.TwoFactorResultValid),
+		attribute.Bool("two_factor_too_many_attempts", tfaResult == auth.TwoFactorResultTooManyAttempts))
 
 	if tfaResult == auth.TwoFactorResultValid {
+		outcome = "signed_in"
 		remember := ctx.Session.Get("twofaRemember").(bool) //nolint:forcetypeassert // must exist
 		u, err := user_model.GetUserByID(ctx, id)
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("UserSignIn", err)
 			return
 		}
 
 		if err = completePendingLinks(ctx, u); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("completePendingLinks", err)
 			return
 		}
@@ -90,6 +116,7 @@ func TwoFactorPost(ctx *context.Context) {
 		audit.RecordAs(ctx, u, audit_model.UserAuthenticationFailTwoFactor, u)
 		log.Warn("Failed authentication attempt for %s from %s: invalid two-factor passcode", u.Name, ctx.RemoteAddr())
 	}
+	outcome = util.Iif(tfaResult == auth.TwoFactorResultTooManyAttempts, "refused_too_many_attempts", "refused_code_invalid")
 	errMsg := ctx.Tr(util.Iif(tfaResult == auth.TwoFactorResultTooManyAttempts, "auth.twofa_too_many_attempts", "auth.twofa_passcode_incorrect"))
 	ctx.RenderWithErrDeprecated(errMsg, tplTwofa, forms.TwoFactorAuthForm{})
 }
@@ -116,28 +143,49 @@ func TwoFactorScratchPost(ctx *context.Context) {
 	form := web.GetForm[*forms.TwoFactorScratchAuthForm](ctx)
 	ctx.Data["Title"] = ctx.Tr("twofa_scratch")
 
+	_, span := logika.Tracer.Start(ctx, "web_two_factor", trace.WithAttributes(
+		attribute.String("two_factor_method", "scratch"),
+		attribute.Int("two_factor_code_length", len(form.Token)),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	// Ensure user is in a 2FA session.
 	id, hasSession := ctx.Session.Get("twofaUid").(int64)
+	span.SetAttributes(attribute.Bool("two_factor_session_present", hasSession))
 	if !hasSession {
+		outcome = "refused_no_session"
 		ctx.ServerError("UserSignIn", errors.New("not in 2FA session"))
 		return
 	}
+	span.SetAttributes(attribute.Int64("user_id", id))
 
 	twofa, err := auth.GetTwoFactorByUID(ctx, id)
 	if err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("UserSignIn", err)
 		return
 	}
 
 	// Validate the passcode with the stored TOTP secret.
-	if twofa.VerifyScratchToken(form.Token) {
+	scratchValid := twofa.VerifyScratchToken(form.Token)
+	span.SetAttributes(attribute.Bool("two_factor_code_valid", scratchValid))
+	if scratchValid {
+		outcome = "signed_in"
 		// Invalidate the scratch token.
 		_, err = twofa.GenerateScratchToken()
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("UserSignIn", err)
 			return
 		}
 		if err = auth.UpdateTwoFactor(ctx, twofa); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("UserSignIn", err)
 			return
 		}
@@ -145,11 +193,15 @@ func TwoFactorScratchPost(ctx *context.Context) {
 		remember := ctx.Session.Get("twofaRemember").(bool) //nolint:forcetypeassert // must exist
 		u, err := user_model.GetUserByID(ctx, id)
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("UserSignIn", err)
 			return
 		}
 
 		if err = completePendingLinks(ctx, u); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("completePendingLinks", err)
 			return
 		}
@@ -163,5 +215,6 @@ func TwoFactorScratchPost(ctx *context.Context) {
 		return
 	}
 
+	outcome = "refused_code_invalid"
 	ctx.RenderWithErrDeprecated(ctx.Tr("auth.twofa_scratch_token_incorrect"), tplTwofaScratch, forms.TwoFactorScratchAuthForm{})
 }

@@ -20,6 +20,7 @@ import (
 	unit_model "gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/templates"
@@ -31,6 +32,9 @@ import (
 	"gitea.dev/services/forms"
 	org_service "gitea.dev/services/org"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -111,11 +115,25 @@ func Teams(ctx *context.Context) {
 
 // TeamsAction response for join, leave, remove, add operations to team
 func TeamsAction(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "org_team_action", trace.WithAttributes(
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("org_team_id", ctx.Org.Team.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("org_action", ctx.PathParam("action")),
+		attribute.Bool("doer_is_org_owner", ctx.Org.IsOwner),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	page := ctx.FormString("page")
 	var err error
 	switch ctx.PathParam("action") {
 	case "join":
 		if !ctx.Org.IsOwner {
+			outcome = "refused_not_permitted"
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
@@ -124,8 +142,10 @@ func TeamsAction(ctx *context.Context) {
 		err = org_service.RemoveTeamMember(ctx, ctx.Org.Team, ctx.Doer)
 		if err != nil {
 			if org_model.IsErrLastOrgOwner(err) {
+				outcome = "refused_last_owner"
 				ctx.Flash.Error(ctx.Tr("form.last_org_owner"))
 			} else {
+				logika.Fail(span, err)
 				log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 				ctx.JSON(http.StatusOK, map[string]any{
 					"ok":  false,
@@ -134,16 +154,21 @@ func TeamsAction(ctx *context.Context) {
 				return
 			}
 		}
+		if outcome == "error" {
+			outcome = "done"
+		}
 		checkIsOrgMemberAndRedirect(ctx, ctx.Org.OrgLink+"/teams/")
 		return
 	case "remove":
 		if !ctx.Org.IsOwner {
+			outcome = "refused_not_permitted"
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
 
 		user, _ := user_model.GetUserByID(ctx, ctx.FormInt64("uid"))
 		if user == nil {
+			outcome = "refused_not_found"
 			ctx.Redirect(ctx.Org.OrgLink + "/teams")
 			return
 		}
@@ -151,8 +176,10 @@ func TeamsAction(ctx *context.Context) {
 		err = org_service.RemoveTeamMember(ctx, ctx.Org.Team, user)
 		if err != nil {
 			if org_model.IsErrLastOrgOwner(err) {
+				outcome = "refused_last_owner"
 				ctx.Flash.Error(ctx.Tr("form.last_org_owner"))
 			} else {
+				logika.Fail(span, err)
 				log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 				ctx.JSON(http.StatusOK, map[string]any{
 					"ok":  false,
@@ -161,10 +188,14 @@ func TeamsAction(ctx *context.Context) {
 				return
 			}
 		}
+		if outcome == "error" {
+			outcome = "done"
+		}
 		checkIsOrgMemberAndRedirect(ctx, ctx.Org.OrgLink+"/teams/"+url.PathEscape(ctx.Org.Team.LowerName))
 		return
 	case "add":
 		if !ctx.Org.IsOwner {
+			outcome = "refused_not_permitted"
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
@@ -173,13 +204,16 @@ func TeamsAction(ctx *context.Context) {
 		u, err = user_model.GetUserByName(ctx, uname)
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
+				outcome = "refused_user_not_found"
 				if setting.MailService != nil && user_model.ValidateEmail(uname) == nil {
+					outcome = "invited"
 					if err := org_service.CreateTeamInvite(ctx, ctx.Doer, ctx.Org.Team, uname); err != nil {
 						if org_model.IsErrTeamInviteAlreadyExist(err) {
 							ctx.Flash.Error(ctx.Tr("form.duplicate_invite_to_team"))
 						} else if org_model.IsErrUserEmailAlreadyAdded(err) {
 							ctx.Flash.Error(ctx.Tr("org.teams.add_duplicate_users"))
 						} else {
+							logika.Fail(span, err)
 							ctx.ServerError("CreateTeamInvite", err)
 							return
 						}
@@ -189,18 +223,21 @@ func TeamsAction(ctx *context.Context) {
 				}
 				ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))
 			} else {
+				logika.Fail(span, err)
 				ctx.ServerError("GetUserByName", err)
 			}
 			return
 		}
 
 		if u.IsOrganization() {
+			outcome = "refused_not_individual"
 			ctx.Flash.Error(ctx.Tr("form.cannot_add_org_to_team"))
 			ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))
 			return
 		}
 
 		if ctx.Org.Team.IsMember(ctx, u.ID) {
+			outcome = "refused_already_member"
 			ctx.Flash.Error(ctx.Tr("org.teams.add_duplicate_users"))
 		} else {
 			err = org_service.AddTeamMember(ctx, ctx.Org.Team, u)
@@ -209,17 +246,20 @@ func TeamsAction(ctx *context.Context) {
 		page = "team"
 	case "remove_invite":
 		if !ctx.Org.IsOwner {
+			outcome = "refused_not_permitted"
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
 
 		iid := ctx.FormInt64("iid")
 		if iid == 0 {
+			outcome = "refused_invalid_invite"
 			ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))
 			return
 		}
 
 		if err := org_model.RemoveInviteByID(ctx, iid, ctx.Org.Team.ID); err != nil {
+			logika.Fail(span, err)
 			log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 			ctx.ServerError("RemoveInviteByID", err)
 			return
@@ -230,10 +270,13 @@ func TeamsAction(ctx *context.Context) {
 
 	if err != nil {
 		if org_model.IsErrLastOrgOwner(err) {
+			outcome = "refused_last_owner"
 			ctx.Flash.Error(ctx.Tr("form.last_org_owner"))
 		} else if errors.Is(err, user_model.ErrBlockedUser) {
+			outcome = "refused_blocked_user"
 			ctx.Flash.Error(ctx.Tr("org.teams.members.blocked_user"))
 		} else {
+			logika.Fail(span, err)
 			log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 			ctx.JSON(http.StatusOK, map[string]any{
 				"ok":  false,
@@ -243,6 +286,9 @@ func TeamsAction(ctx *context.Context) {
 		}
 	}
 
+	if outcome == "error" {
+		outcome = "done"
+	}
 	switch page {
 	case "team":
 		ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))

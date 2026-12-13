@@ -14,9 +14,12 @@ import (
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 
 	_ "image/jpeg" // Needed for jpeg support
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -27,14 +30,33 @@ type repoChecker struct {
 }
 
 func repoStatsCheck(ctx context.Context, checker *repoChecker) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_stats_check", trace.WithAttributes(
+		attribute.String("repo_stats_counter", checker.desc),
+	))
+	outcome := "checked"
+	var corrected, failed int
+	var drifted int
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("repo_stats_rows_drifted", drifted),
+			attribute.Int("repo_stats_rows_corrected", corrected),
+			attribute.Int("repo_stats_rows_failed", failed),
+		)
+		span.End()
+	}()
 	results, err := checker.querySQL(ctx)
 	if err != nil {
+		outcome = "failed"
+		logika.Fail(span, err)
 		log.Error("Select %s: %v", checker.desc, err)
 		return
 	}
+	drifted = len(results)
 	for _, id := range results {
 		select {
 		case <-ctx.Done():
+			outcome = "cancelled"
 			log.Warn("CheckRepoStats: Cancelled before checking %s for with id=%d", checker.desc, id)
 			return
 		default:
@@ -42,8 +64,13 @@ func repoStatsCheck(ctx context.Context, checker *repoChecker) {
 		log.Trace("Updating %s: %d", checker.desc, id)
 		err = checker.correctSQL(ctx, id)
 		if err != nil {
+			failed++
+			outcome = "failed"
+			logika.Fail(span, err)
 			log.Error("Update %s[%d]: %v", checker.desc, id, err)
+			continue
 		}
+		corrected++
 	}
 }
 

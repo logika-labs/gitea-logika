@@ -19,10 +19,13 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	webhook_module "gitea.dev/modules/webhook"
 	"gitea.dev/services/convert"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -32,17 +35,58 @@ func StartScheduleTasks(ctx context.Context) error {
 }
 
 // startTasks starts every due spec and returns an error if any of them failed.
-func startTasks(ctx context.Context) error {
-	var failed int
+func startTasks(ctx context.Context) (err error) {
+	var due, started, skipped, failed int
 	now := time.Now()
-	err := db.Iterate(ctx,
+	ctx, span := logika.Tracer.Start(ctx, "actions_schedule_pass", trace.WithAttributes(attribute.Int64("actions_schedule_now", now.Unix())))
+	defer func() {
+		outcome := "started"
+		switch {
+		case err != nil:
+			outcome = "failed"
+		case failed > 0:
+			outcome = "partial"
+		case due == 0:
+			outcome = "nothing_due"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("actions_schedule_specs_due", due),
+			attribute.Int("actions_schedule_specs_started", started),
+			attribute.Int("actions_schedule_specs_skipped", skipped),
+			attribute.Int("actions_schedule_specs_failed", failed),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
+	err = db.Iterate(ctx,
 		builder.And(builder.Gt{"next": 0}, builder.Lte{"next": now.Unix()}),
 		func(ctx context.Context, row *actions_model.ActionScheduleSpec) error {
+			due++
+			specCtx, specSpan := logika.Tracer.Start(ctx, "actions_schedule_start", trace.WithAttributes(
+				attribute.Int64("repo_id", row.RepoID),
+				attribute.Int64("actions_schedule_spec_id", row.ID),
+				attribute.Int64("actions_schedule_due_at", int64(row.Next)),
+				attribute.Int64("actions_schedule_now", now.Unix()),
+			))
+			specCtx = context.WithValue(specCtx, scheduleSkipKey{}, new(string))
 			// one failing spec must not abort the pass, or a single broken workflow stops every other schedule
-			if err := startTask(ctx, row, now); err != nil {
+			err := startTask(specCtx, row, now)
+			switch {
+			case err != nil:
 				failed++
+				specSpan.SetAttributes(attribute.String("outcome", "failed"))
+				logika.Fail(specSpan, err)
 				log.Error("start schedule spec %d (repo %d, schedule %d): %v", row.ID, row.RepoID, row.ScheduleID, err)
+			case scheduleSkipReason(specCtx) != "":
+				skipped++
+				specSpan.SetAttributes(attribute.String("outcome", "skipped_"+scheduleSkipReason(specCtx)))
+			default:
+				started++
+				specSpan.SetAttributes(attribute.String("outcome", "started"))
 			}
+			specSpan.SetAttributes(attribute.Int64("actions_schedule_next_after", int64(row.Next)))
+			specSpan.End()
 			return nil
 		})
 	if err != nil {
@@ -54,6 +98,23 @@ func startTasks(ctx context.Context) error {
 		return fmt.Errorf("%d schedule(s) could not be started", failed)
 	}
 	return nil
+}
+
+type scheduleSkipKey struct{}
+
+// skipSchedule notes on the spec's context why startTask had nothing to start, and returns nil.
+func skipSchedule(ctx context.Context, reason string) error {
+	if p, ok := ctx.Value(scheduleSkipKey{}).(*string); ok {
+		*p = reason
+	}
+	return nil
+}
+
+func scheduleSkipReason(ctx context.Context) string {
+	if p, ok := ctx.Value(scheduleSkipKey{}).(*string); ok {
+		return *p
+	}
+	return ""
 }
 
 // startTask advances the spec to its next occurrence before creating the run, so a failing workflow
@@ -74,31 +135,35 @@ func startTask(ctx context.Context, row *actions_model.ActionScheduleSpec, now t
 	if err != nil {
 		return fmt.Errorf("get schedule %d: %w", row.ScheduleID, err)
 	} else if !exist {
-		return nil
+		return skipSchedule(ctx, "schedule_gone")
 	}
 	repo, exist, err := db.GetByID[repo_model.Repository](ctx, row.RepoID)
 	if err != nil {
 		return fmt.Errorf("get repo %d: %w", row.RepoID, err)
 	} else if !exist {
-		return nil
+		return skipSchedule(ctx, "repo_gone")
 	}
 	row.Schedule, row.Repo = schedule, repo
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.Bool("actions_repo_archived", repo.IsArchived))
 
 	// only archived repos are skipped; mirrors keep their schedules because a mirror is a normal repo
 	// for Actions, and nightly builds or scans of the mirrored code are a common reason to run one
 	if row.Repo.IsArchived {
-		return nil
+		return skipSchedule(ctx, "archived")
 	}
 
 	cfg, err := row.Repo.GetUnit(ctx, unit.TypeActions)
 	if err != nil {
 		if repo_model.IsErrUnitTypeNotExist(err) {
-			return nil
+			return skipSchedule(ctx, "actions_disabled")
 		}
 		return fmt.Errorf("GetUnit: %w", err)
 	}
-	if cfg.ActionsConfig().IsWorkflowDisabled(row.Schedule.WorkflowID) {
-		return nil
+	workflowDisabled := cfg.ActionsConfig().IsWorkflowDisabled(row.Schedule.WorkflowID)
+	span.SetAttributes(attribute.Bool("actions_workflow_disabled", workflowDisabled))
+	if workflowDisabled {
+		return skipSchedule(ctx, "workflow_disabled")
 	}
 
 	if err := CreateScheduleTaskBySpec(ctx, row); err != nil {

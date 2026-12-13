@@ -6,6 +6,7 @@ package repo
 
 import (
 	"errors"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strings"
 
@@ -164,6 +165,9 @@ func AddOrUpdateCollaborator(ctx *context.APIContext) {
 
 	form := web.GetForm[*api.AddCollaboratorOption](ctx)
 
+	span := utils.StartAction(ctx, "api_collaborator_add", attribute.Int64("repo_id", ctx.Repo.Repository.ID))
+	defer utils.EndAction(ctx, span)
+
 	collaborator, err := user_model.GetUserByName(ctx, ctx.PathParam("collaborator"))
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
@@ -174,6 +178,7 @@ func AddOrUpdateCollaborator(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("collaborator_user_id", collaborator.ID), attribute.Bool("collaborator_is_active", collaborator.IsActive))
 	if !collaborator.IsActive {
 		ctx.APIErrorInternal(errors.New("collaborator's account is inactive"))
 		return
@@ -182,7 +187,9 @@ func AddOrUpdateCollaborator(ctx *context.APIContext) {
 	p := perm.AccessModeWrite
 	if form.Permission != nil {
 		p = perm.ParseAccessMode(string(*form.Permission), perm.AccessModeRead, perm.AccessModeWrite, perm.AccessModeAdmin)
+		span.SetAttributes(attribute.String("permission_requested", string(*form.Permission)))
 	}
+	span.SetAttributes(attribute.Int("access_mode_granted_level", int(p)))
 
 	if err := repo_service.AddOrUpdateCollaborator(ctx, ctx.Repo.Repository, collaborator, p); err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {

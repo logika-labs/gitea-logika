@@ -8,7 +8,11 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -56,14 +60,37 @@ func GetUserFork(ctx context.Context, repoID, userID int64) (*Repository, error)
 
 // IncrementRepoForkNum increment repository fork number
 func IncrementRepoForkNum(ctx context.Context, repoID int64) error {
-	_, err := db.GetEngine(ctx).Exec("UPDATE `repository` SET num_forks=num_forks+1 WHERE id=?", repoID)
-	return err
+	return changeRepoForkNum(ctx, repoID, 1)
 }
 
 // DecrementRepoForkNum decrement repository fork number
 func DecrementRepoForkNum(ctx context.Context, repoID int64) error {
-	_, err := db.GetEngine(ctx).Exec("UPDATE `repository` SET num_forks=num_forks-1 WHERE id=?", repoID)
-	return err
+	return changeRepoForkNum(ctx, repoID, -1)
+}
+
+func changeRepoForkNum(ctx context.Context, repoID int64, delta int) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_fork_count_change", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int("repo_fork_delta", delta),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(err == nil, "changed", "failed")))
+		logika.Fail(span, err)
+		span.End()
+	}()
+	if _, err = db.GetEngine(ctx).Exec("UPDATE `repository` SET num_forks=num_forks+? WHERE id=?", delta, repoID); err != nil {
+		return err
+	}
+	var stored int64
+	if _, err = db.GetEngine(ctx).Table("repository").Where("id = ?", repoID).Cols("num_forks").Get(&stored); err != nil {
+		return err
+	}
+	rows, err := db.GetEngine(ctx).Where("fork_id = ?", repoID).Count(&Repository{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("repo_num_forks_stored", stored), attribute.Int64("repo_fork_rows", rows))
+	return nil
 }
 
 // FindUserOrgForks returns the forked repositories for one user from a repository

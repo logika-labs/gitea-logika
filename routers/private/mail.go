@@ -16,14 +16,19 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/mailer"
 	sender_service "gitea.dev/services/mailer/sender"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // SendEmail pushes messages to mail queue
 //
 // It doesn't wait before each message will be processed
 func SendEmail(ctx *context.PrivateContext) {
+	s := startCheck(ctx, "internal_mail_send", attribute.Bool("mail_service_enabled", setting.MailService != nil))
+	defer s.end()
+	s.outcome = "completed"
 	if setting.MailService == nil {
-		ctx.PrivateInternalErrorf("Mail service is not enabled.")
+		s.internal("Mail service is not enabled.")
 		return
 	}
 
@@ -32,16 +37,17 @@ func SendEmail(ctx *context.PrivateContext) {
 	defer rd.Close()
 
 	if err := json.NewDecoder(rd).Decode(&mail); err != nil {
-		ctx.PrivateInternalErrorf("JSON Decode failed: %v", err)
+		s.internal("JSON Decode failed: %v", err)
 		return
 	}
 
+	s.set(attribute.Int("recipients_named", len(mail.To)))
 	var emails []string
 	if len(mail.To) > 0 {
 		for _, uname := range mail.To {
 			user, err := user_model.GetUserByName(ctx, uname)
 			if err != nil {
-				ctx.PrivateInternalErrorf("Failed to get user information: %v", err)
+				s.internal("Failed to get user information: %v", err)
 				return
 			}
 
@@ -57,11 +63,12 @@ func SendEmail(ctx *context.PrivateContext) {
 			return nil
 		})
 		if err != nil {
-			ctx.PrivateInternalErrorf("Failed to find users: %v", err)
+			s.internal("Failed to find users: %v", err)
 			return
 		}
 	}
 
+	s.set(attribute.Int("mails_queued", len(emails)))
 	sendEmail(ctx, mail.Subject, mail.Message, emails)
 }
 

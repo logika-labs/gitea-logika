@@ -9,7 +9,11 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/models/perm"
 	"gitea.dev/models/unit"
+	"gitea.dev/modules/logika"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -32,13 +36,27 @@ func HasTeamRepo(ctx context.Context, orgID, teamID, repoID int64) bool {
 }
 
 // AddTeamRepo adds a repo for an organization's team
-func AddTeamRepo(ctx context.Context, orgID, teamID, repoID int64) error {
-	_, err := db.GetEngine(ctx).Insert(&TeamRepo{
+func AddTeamRepo(ctx context.Context, orgID, teamID, repoID int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "team_repo_add", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("team_id", teamID),
+		attribute.Int64("repo_id", repoID),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(err == nil, "added", "failed")))
+		logika.Fail(span, err)
+		span.End()
+	}()
+	n, err := db.GetEngine(ctx).Insert(&TeamRepo{
 		OrgID:  orgID,
 		TeamID: teamID,
 		RepoID: repoID,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("team_repo_rows_stored", n))
+	return nil
 }
 
 // RemoveTeamRepo remove repository from team

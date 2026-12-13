@@ -433,7 +433,7 @@ func (c *Command) Start(ctx context.Context) (retErr error) {
 	desc := fmt.Sprintf("git.Run(by:%s, repo:%s): %s", c.callerInfo, logArgSanitize(c.gitDir), cmdLogString)
 	log.Debug("git.Command: %s", desc)
 
-	_, span := gtprof.GetTracer().Start(ctx, gtprof.TraceSpanGitRun)
+	_, span := gtprof.GetTracer().Start(ctx, gtprof.TraceSpanGitRun) // logika: legacy[dynamic-span-name]
 	span.SetAttributeString(gtprof.TraceAttrFuncCaller, c.callerInfo)
 	span.SetAttributeString(gtprof.TraceAttrGitCommand, cmdLogString)
 

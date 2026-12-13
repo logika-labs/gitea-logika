@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -24,11 +25,15 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type methodCtxKeyType struct{}
@@ -327,11 +332,33 @@ func handleWorkflows(
 	commit *git.Commit,
 	input *notifyInput,
 	ref git.RefName,
-) error {
+) (err error) {
 	if len(detectedWorkflows) == 0 {
 		log.Trace("repo %s with commit %s couldn't find workflows", input.Repo.FullName(), commit.ID)
 		return nil
 	}
+
+	ctx, span := logika.Tracer.Start(ctx, "actions_workflows_handle", trace.WithAttributes(
+		attribute.Int64("repo_id", input.Repo.ID),
+		attribute.String("actions_trigger_event", string(input.Event)),
+		attribute.Int("actions_workflows_detected", len(detectedWorkflows)),
+	))
+	runsInserted, runsFailed := 0, 0
+	defer func() {
+		outcome := "handled"
+		if err != nil {
+			outcome = "failed"
+		} else if runsFailed > 0 {
+			outcome = "partial"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("actions_workflows_handled", runsInserted),
+			attribute.Int("actions_workflows_failed", runsFailed),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
 
 	p, err := json.Marshal(input.Payload)
 	if err != nil {
@@ -343,9 +370,11 @@ func handleWorkflows(
 	for _, dwf := range detectedWorkflows {
 		// repo-level run: the workflow content is this repo at dwf.SourceCommitSHA
 		if err := buildApproveAndInsertRun(ctx, input, ref, commit, string(p), isForkPullRequest, dwf, input.Repo.ID, false); err != nil {
+			runsFailed++
 			log.Error("repo %s: %v", input.Repo.FullName(), err)
 			continue
 		}
+		runsInserted++
 	}
 	return nil
 }
@@ -365,7 +394,27 @@ func buildApproveAndInsertRun(
 	dwf *actions_module.DetectedWorkflow,
 	workflowRepoID int64,
 	isScopedRun bool,
-) error {
+) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "actions_run_insert", trace.WithAttributes(
+		attribute.Int64("repo_id", input.Repo.ID),
+		attribute.String("actions_workflow_name", dwf.EntryName),
+		attribute.String("actions_trigger_event", dwf.TriggerEvent.Name),
+		attribute.Int64("actions_trigger_user_id", input.Doer.ID),
+		attribute.Bool("actions_is_fork_pull_request", isForkPullRequest),
+		attribute.Bool("actions_is_scoped_run", isScopedRun),
+	))
+	outcome := "inserted"
+	approvalUsersNeeding := 0
+	var insertedRun *actions_model.ActionRun
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int("actions_approval_users_needing", approvalUsersNeeding))
+		if insertedRun != nil && outcome == "inserted" {
+			recordInsertedRun(ctx, span, insertedRun)
+		}
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	if dwf.SourceCommitSHA == "" {
 		// unreachable in the normal flow; catches a test case that builds a DetectedWorkflow without it
 		setting.PanicInDevOrTesting("workflow %q has no source commit", dwf.EntryName)
@@ -392,14 +441,17 @@ func buildApproveAndInsertRun(
 
 	approvalUsers, err := getApprovalUsers(ctx, input, isForkPullRequest)
 	if err != nil {
+		outcome = "failed"
 		return err
 	}
 	for _, user := range approvalUsers {
 		need, err := ifNeedApproval(ctx, run, input.Repo, user)
 		if err != nil {
+			outcome = "failed"
 			return fmt.Errorf("check if need approval for user %d: %w", user.ID, err)
 		}
 		if need {
+			approvalUsersNeeding++
 			run.NeedApproval = true
 			break
 		}
@@ -407,12 +459,34 @@ func buildApproveAndInsertRun(
 
 	if err := PrepareRunAndInsert(ctx, dwf.Content, run, nil); err != nil {
 		if errors.Is(err, util.ErrInvalidArgument) && !isScopedRun {
+			outcome = "invalid_workflow"
 			insertInvalidWorkflowRun(ctx, run, err)
 			return nil
 		}
+		outcome = "failed"
 		return fmt.Errorf("PrepareRunAndInsert: %w", err)
 	}
+	insertedRun = run
 	return nil
+}
+
+// recordInsertedRun reads the run back from the database, so what is logged is what was stored.
+func recordInsertedRun(ctx context.Context, span trace.Span, run *actions_model.ActionRun) {
+	span.SetAttributes(attribute.Int64("actions_run_id", run.ID))
+	stored, err := actions_model.GetRunByRepoAndID(ctx, run.RepoID, run.ID)
+	if err != nil {
+		slog.ErrorContext(ctx, "actions: inserted run not read back", "run_id", run.ID, "error", err)
+		return
+	}
+	jobs, err := db.GetEngine(ctx).Where("run_id = ?", run.ID).Count(new(actions_model.ActionRunJob))
+	if err != nil {
+		slog.ErrorContext(ctx, "actions: inserted run's jobs not counted", "run_id", run.ID, "error", err)
+		return
+	}
+	span.SetAttributes(
+		attribute.Bool("actions_run_need_approval_stored", stored.NeedApproval),
+		attribute.Int64("actions_run_jobs_stored", jobs),
+	)
 }
 
 // handleFilteredWorkflows posts a skipped commit status for each filtered-out workflow whose context is a required status check;
@@ -525,7 +599,20 @@ func ifNeedApprovalWith(
 	user *user_model.User,
 	canWriteActions func(context.Context, *repo_model.Repository, *user_model.User) (bool, error),
 	hasMergedPR func(context.Context, int64, int64) (bool, error),
-) (bool, error) {
+) (needed bool, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "actions_approval_decision", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actions_approval_user_id", user.ID),
+		attribute.Bool("actions_is_fork_pull_request", run.IsForkPullRequest),
+		attribute.String("actions_trigger_event", string(run.TriggerEvent)),
+		attribute.Bool("actions_user_restricted", user.IsRestricted),
+	))
+	defer func() {
+		span.SetAttributes(attribute.Bool("actions_approval_needed", needed))
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	// 1. don't need approval if it's not a fork PR
 	// 2. don't need approval if the event is `pull_request_target` since the workflow will run in the context of base branch
 	// 		see https://docs.github.com/en/actions/managing-workflow-runs/approving-workflow-runs-from-public-forks#about-workflow-runs-from-public-forks
@@ -540,18 +627,24 @@ func ifNeedApprovalWith(
 	}
 
 	// don't need approval if the user can write
-	if ok, err := canWriteActions(ctx, repo, user); err != nil {
+	ok, err := canWriteActions(ctx, repo, user)
+	if err != nil {
 		return false, fmt.Errorf("GetDoerRepoPermission: %w", err)
-	} else if ok {
+	}
+	span.SetAttributes(attribute.Bool("actions_user_can_write", ok))
+	if ok {
 		log.Trace("do not need approval because user %d can write", user.ID)
 		return false, nil
 	}
 
 	// trust the user only after a merged PR — matching GitHub Actions. Approving one
 	// fork PR's run must not implicitly trust later fork PRs that replace the workflow.
-	if merged, err := hasMergedPR(ctx, repo.ID, user.ID); err != nil {
+	merged, err := hasMergedPR(ctx, repo.ID, user.ID)
+	if err != nil {
 		return false, fmt.Errorf("HasMergedPullRequestInRepo: %w", err)
-	} else if merged {
+	}
+	span.SetAttributes(attribute.Bool("actions_user_merged_pr", merged))
+	if merged {
 		log.Trace("do not need approval because user %d has a merged pull request in repo %d", user.ID, repo.ID)
 		return false, nil
 	}

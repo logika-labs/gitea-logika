@@ -7,6 +7,9 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"gitea.dev/modules/logika"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
@@ -35,7 +38,7 @@ func newRepoSyncReleasesCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "repo-sync-releases",
 		Usage:  "Synchronize repository releases with tags",
-		Action: runRepoSyncReleases,
+		Action: tracedCommand("repo_sync_releases", runRepoSyncReleases),
 	}
 }
 
@@ -105,6 +108,13 @@ func idFlag() *cli.Int64Flag {
 }
 
 func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
+	reposSeen, reposFailed := 0, 0
+	defer func() {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("admin_repos_seen", int64(reposSeen)), attribute.Int64("admin_repos_failed", int64(reposFailed)))
+		if reposFailed > 0 {
+			partialCommand(ctx)
+		}
+	}()
 	if err := initDB(ctx); err != nil {
 		return err
 	}
@@ -131,8 +141,11 @@ func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
 		log.Trace("Processing next %d repos of %d", len(repos), count)
 		for _, repo := range repos {
 			log.Trace("Synchronizing repo %s", repo.FullName())
+			reposSeen++
 			gitRepo, err := git.OpenRepository(ctx, repo)
 			if err != nil {
+				reposFailed++
+				logika.Fail(trace.SpanFromContext(ctx), err)
 				log.Warn("OpenRepository: %v", err)
 				continue
 			}
@@ -144,6 +157,8 @@ func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
 			log.Trace(" currentNumReleases is %d, running SyncReleasesWithTags", oldnum)
 
 			if _, err = repo_module.SyncReleasesWithTags(ctx, repo, gitRepo); err != nil {
+				reposFailed++
+				logika.Fail(trace.SpanFromContext(ctx), err)
 				log.Warn(" SyncReleasesWithTags: %v", err)
 				gitRepo.Close()
 				continue

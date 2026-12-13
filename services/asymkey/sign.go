@@ -271,7 +271,7 @@ Loop:
 // SignMerge determines if we should sign a PR merge commit to the base repository.
 // baseRef and headRef must resolve in gitRepo. Callers pass the temporary merge repo's own
 // refs for an update by merge, whose fake reverse PR has no head ref in the base repository.
-func SignMerge(ctx context.Context, pr *issues_model.PullRequest, u *user_model.User, gitRepo *git.Repository, baseRef, headRef string) (bool, *git.SigningKey, *git.Signature, error) {
+func signMerge(ctx context.Context, pr *issues_model.PullRequest, u *user_model.User, gitRepo *git.Repository, baseRef, headRef string) (bool, *git.SigningKey, *git.Signature, error) {
 	if err := pr.LoadBaseRepo(ctx); err != nil {
 		log.Error("Unable to get Base Repo for pull request")
 		return false, nil, nil, err

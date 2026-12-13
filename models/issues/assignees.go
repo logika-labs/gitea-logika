@@ -9,8 +9,11 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -106,9 +109,27 @@ func ToggleIssueAssignee(ctx context.Context, issue *Issue, doer *user_model.Use
 }
 
 func toggleIssueAssignee(ctx context.Context, issue *Issue, doer *user_model.User, assigneeID int64, isCreate bool) (removed bool, comment *Comment, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_assignee_toggle", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("user_id", doerIDOf(doer)),
+		attribute.Int64("issue_assignee_user_id", assigneeID),
+		attribute.Int64("issue_assignees_loaded", int64(len(issue.Assignees))),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
+
+	rowsBefore, countErr := db.GetEngine(ctx).Where("issue_id = ? AND assignee_id = ?", issue.ID, assigneeID).Count(new(IssueAssignees))
+	if countErr == nil {
+		span.SetAttributes(attribute.Int64("issue_assignee_rows_before", rowsBefore))
+	}
 	removed, err = toggleUserAssignee(ctx, issue, assigneeID)
 	if err != nil {
 		return false, nil, fmt.Errorf("UpdateIssueUserByAssignee: %w", err)
+	}
+	span.SetAttributes(attribute.Bool("issue_assignee_removed", removed))
+	if rowsAfter, countErr := db.GetEngine(ctx).Where("issue_id = ? AND assignee_id = ?", issue.ID, assigneeID).Count(new(IssueAssignees)); countErr == nil {
+		span.SetAttributes(attribute.Int64("issue_assignee_rows_after", rowsAfter))
 	}
 
 	// Repo infos
@@ -130,6 +151,7 @@ func toggleIssueAssignee(ctx context.Context, issue *Issue, doer *user_model.Use
 		return false, nil, fmt.Errorf("createComment: %w", err)
 	}
 
+	outcome = util.Iif(removed, "unassigned", "assigned")
 	// if pull request is in the middle of creation - don't call webhook
 	if isCreate {
 		return removed, comment, err

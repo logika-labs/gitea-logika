@@ -12,9 +12,12 @@ import (
 	"gitea.dev/models/organization"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -223,12 +226,35 @@ func TestRepositoryReadyForTransfer(status RepositoryStatus) error {
 
 // CreatePendingRepositoryTransfer transfer a repo from one owner to a new one.
 // it marks the repository transfer as "pending"
-func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.User, repoID int64, teams []*organization.Team, recipientAccessGranted bool) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.User, repoID int64, teams []*organization.Team, recipientAccessGranted bool) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_transfer_request", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int64("repo_transfer_recipient_id", newOwner.ID),
+		attribute.Int("repo_transfer_team_count", len(teams)),
+	))
+	outcome := "failed"
+	defer func() {
+		var inProgress ErrRepoTransferInProgress
+		var exists ErrRepoAlreadyExist
+		switch {
+		case errors.As(err, &inProgress):
+			outcome = "refused_transfer_in_progress"
+		case errors.As(err, &exists):
+			outcome = "refused_name_exists_at_recipient"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		repo, err := GetRepositoryByID(ctx, repoID)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("repo_owner_id", repo.OwnerID), attribute.Int("repo_status", int(repo.Status)))
 
 		if _, err := user_model.GetUserByID(ctx, newOwner.ID); err != nil {
 			return err
@@ -236,6 +262,9 @@ func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_m
 
 		// Make sure repo is ready to transfer
 		if err := TestRepositoryReadyForTransfer(repo.Status); err != nil {
+			if repo.Status == RepositoryBeingMigrated {
+				outcome = "refused_repo_migrating"
+			}
 			return err
 		}
 
@@ -282,4 +311,8 @@ func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_m
 
 		return db.Insert(ctx, transfer)
 	})
+	if err == nil {
+		outcome = "requested"
+	}
+	return err
 }

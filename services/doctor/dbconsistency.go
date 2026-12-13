@@ -14,8 +14,12 @@ import (
 	repo_model "gitea.dev/models/repo"
 	secret_model "gitea.dev/models/secret"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type consistencyCheck struct {
@@ -25,15 +29,34 @@ type consistencyCheck struct {
 	FixedMessage string
 }
 
-func (c *consistencyCheck) Run(ctx context.Context, logger log.Logger, autofix bool) error {
+func (c *consistencyCheck) Run(ctx context.Context, logger log.Logger, autofix bool) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "doctor_consistency_check", trace.WithAttributes(
+		attribute.String("doctor_check_name", c.Name),
+		attribute.Bool("doctor_autofix", autofix),
+	))
+	outcome := "failed_count"
+	found, fixed, remaining := int64(0), int64(-1), int64(-1)
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("doctor_found", found),
+			attribute.Int64("doctor_fixed", fixed),
+			attribute.Int64("doctor_remaining", remaining),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	count, err := c.Counter(ctx)
 	if err != nil {
 		logger.Critical("Error: %v whilst counting %s", err, c.Name)
 		return err
 	}
+	found = count
+	outcome = "clean"
 	if count > 0 {
 		if autofix {
-			var fixed int64
+			outcome = "failed_fix"
 			if fixed, err = c.Fixer(ctx); err != nil {
 				logger.Critical("Error: %v whilst fixing %s", err, c.Name)
 				return err
@@ -49,7 +72,13 @@ func (c *consistencyCheck) Run(ctx context.Context, logger log.Logger, autofix b
 			} else {
 				logger.Info(prompt+" %d/%d %s", fixed, count, c.Name)
 			}
+			outcome = "fixed"
+			if remaining, err = c.Counter(ctx); err != nil {
+				outcome = "failed_recount"
+				return err
+			}
 		} else {
+			outcome = "found_not_fixed"
 			logger.Warn("Found %d %s", count, c.Name)
 		}
 	}

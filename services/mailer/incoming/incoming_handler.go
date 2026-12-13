@@ -9,11 +9,15 @@ import (
 	"errors"
 	"fmt"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	issues_model "gitea.dev/models/issues"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 	attachment_service "gitea.dev/services/attachment"
@@ -36,11 +40,33 @@ var handlers = map[token.HandlerType]MailHandler{
 // ReplyHandler handles incoming emails to create a reply from them
 type ReplyHandler struct{}
 
-func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *user_model.User, payload []byte) error {
+func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *user_model.User, payload []byte) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "incoming_mail_reply", trace.WithAttributes(
+		attribute.Int64("incoming_mail_attachments_offered", int64(len(content.Attachments))),
+	))
+	outcome := "failed_no_doer"
+	var canRead, locked bool
+	attachmentsStored := 0
+	var commentIssueID, commentPosterID int64
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Bool("incoming_mail_can_read", canRead),
+			attribute.Bool("incoming_mail_issue_locked", locked),
+			attribute.Int("incoming_mail_attachments_stored", attachmentsStored),
+			attribute.Int64("incoming_mail_comment_issue_id", commentIssueID),
+			attribute.Int64("incoming_mail_comment_poster_id", commentPosterID),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	if doer == nil {
 		return util.NewInvalidArgumentErrorf("doer can't be nil")
 	}
+	span.SetAttributes(attribute.Int64("user_id", doer.ID))
 
+	outcome = "failed_reference"
 	ref, err := incoming_payload.GetReferenceFromPayload(ctx, payload)
 	if err != nil {
 		return err
@@ -62,23 +88,29 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 	default:
 		return util.NewInvalidArgumentErrorf("unsupported reply reference: %v", ref)
 	}
+	span.SetAttributes(attribute.Int64("issue_id", issue.ID))
 
 	if err := issue.LoadRepo(ctx); err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("repo_id", issue.Repo.ID))
 
 	perm, err := access_model.GetDoerRepoPermission(ctx, issue.Repo, doer)
 	if err != nil {
 		return err
 	}
+	canRead = perm.CanReadIssuesOrPulls(issue.IsPull)
+	locked = issue_service.IsLockedForDoer(issue, perm)
 
-	if issue_service.IsLockedForDoer(issue, perm) {
+	if locked {
 		log.Debug("can't write issue or pull")
+		outcome = "skipped_locked"
 		return nil
 	}
 
-	if !perm.CanReadIssuesOrPulls(issue.IsPull) {
+	if !canRead {
 		log.Debug("can't read issue or pull")
+		outcome = "refused_no_read_permission"
 		return nil
 	}
 
@@ -102,19 +134,24 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 					continue
 				}
 
+				outcome = "failed_attachment"
 				return err
 			}
 			attachmentIDs = append(attachmentIDs, a.UUID)
 		}
 	}
+	attachmentsStored = len(attachmentIDs)
 
 	if content.Content == "" && len(attachmentIDs) == 0 {
+		outcome = "skipped_empty"
 		return nil
 	}
 
+	outcome = "failed_comment"
+	var created *issues_model.Comment
 	switch r := ref.(type) {
 	case *issues_model.Issue:
-		_, err := issue_service.CreateIssueComment(ctx, doer, issue.Repo, issue, content.Content, attachmentIDs)
+		created, err = issue_service.CreateIssueComment(ctx, doer, issue.Repo, issue, content.Content, attachmentIDs)
 		if err != nil {
 			return fmt.Errorf("CreateIssueComment failed: %w", err)
 		}
@@ -123,7 +160,7 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 
 		switch comment.Type {
 		case issues_model.CommentTypeCode:
-			_, err := pull_service.CreateCodeComment(
+			created, err = pull_service.CreateCodeComment(
 				ctx,
 				doer,
 				nil,
@@ -140,11 +177,15 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 				return fmt.Errorf("CreateCodeComment failed: %w", err)
 			}
 		default:
-			_, err := issue_service.CreateIssueComment(ctx, doer, issue.Repo, issue, content.Content, attachmentIDs)
+			created, err = issue_service.CreateIssueComment(ctx, doer, issue.Repo, issue, content.Content, attachmentIDs)
 			if err != nil {
 				return fmt.Errorf("CreateIssueComment failed: %w", err)
 			}
 		}
+	}
+	outcome = "commented"
+	if created != nil {
+		commentIssueID, commentPosterID = created.IssueID, created.PosterID
 	}
 	return nil
 }

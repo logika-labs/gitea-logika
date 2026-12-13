@@ -14,8 +14,12 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func GetFeedsForDashboard(ctx context.Context, opts activities_model.GetFeedsOptions) (activities_model.ActionList, int64, error) {
@@ -29,12 +33,18 @@ func GetFeeds(ctx context.Context, opts activities_model.GetFeedsOptions) (activ
 	return activities_model.GetFeeds(ctx, opts)
 }
 
+// feedCounts is what notifyWatchers wrote for one action: the organization's feed row, the watchers' rows, the watchers
+// skipped, and the watchers given a row although they can read none of the repository's units.
+type feedCounts struct {
+	organization, watchers, skipped, unreadable int
+}
+
 // notifyWatchers creates batch of actions for every watcher.
 // It could insert duplicate actions for a repository action, like this:
 // * Original action: UserID=1 (the real actor), ActUserID=1
 // * Organization action: UserID=100 (the repo's org), ActUserID=1
 // * Watcher action: UserID=20 (a user who is watching a repo), ActUserID=1
-func notifyWatchers(ctx context.Context, act *activities_model.Action, watchers []*repo_model.Watch, permCode, permIssue, permPR []bool) error {
+func notifyWatchers(ctx context.Context, act *activities_model.Action, watchers []*repo_model.Watch, permCode, permIssue, permPR []bool) (feeds feedCounts, err error) {
 	// MySQL has TEXT length limit 65535.
 	// Sometimes the content is "field1|field2|field3", sometimes the content is JSON (ActionMirrorSyncPush, ActionCommitRepo, ActionPushTag, etc...)
 	if left, right := util.EllipsisDisplayStringX(act.Content, 65535); right != "" {
@@ -48,17 +58,18 @@ func notifyWatchers(ctx context.Context, act *activities_model.Action, watchers 
 
 	// Add feed for actor.
 	act.UserID = act.ActUserID
-	if err := db.Insert(ctx, act); err != nil {
-		return fmt.Errorf("insert new actioner: %w", err)
+	if err = db.Insert(ctx, act); err != nil {
+		return feeds, fmt.Errorf("insert new actioner: %w", err)
 	}
 
 	// Add feed for organization
 	if act.Repo.Owner.IsOrganization() && act.ActUserID != act.Repo.Owner.ID {
 		act.ID = 0
 		act.UserID = act.Repo.Owner.ID
-		if err := db.Insert(ctx, act); err != nil {
-			return fmt.Errorf("insert new actioner: %w", err)
+		if err = db.Insert(ctx, act); err != nil {
+			return feeds, fmt.Errorf("insert new actioner: %w", err)
 		}
+		feeds.organization++
 	}
 
 	for i, watcher := range watchers {
@@ -85,21 +96,36 @@ func notifyWatchers(ctx context.Context, act *activities_model.Action, watchers 
 			allowed = watcher.IsWatchingAll() // repository events have no watch option of their own
 		}
 		if !allowed {
+			feeds.skipped++
 			continue
 		}
 
-		if err := db.Insert(ctx, act); err != nil {
-			return fmt.Errorf("insert new action: %w", err)
+		if err = db.Insert(ctx, act); err != nil {
+			return feeds, fmt.Errorf("insert new action: %w", err)
+		}
+		feeds.watchers++
+		if !permCode[i] && !permIssue[i] && !permPR[i] {
+			feeds.unreadable++
 		}
 	}
 
-	return nil
+	return feeds, nil
 }
 
 // NotifyWatchers creates batch of actions for every watcher.
-func NotifyWatchers(ctx context.Context, acts ...*activities_model.Action) error {
+func NotifyWatchers(ctx context.Context, acts ...*activities_model.Action) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "feed_notify", trace.WithAttributes(attribute.Int64("feed_actions", int64(len(acts)))))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		if len(acts) == 0 {
+			outcome = "skipped_no_actions"
 			return nil
 		}
 
@@ -117,6 +143,12 @@ func NotifyWatchers(ctx context.Context, acts ...*activities_model.Action) error
 		}
 
 		actUserID := acts[0].ActUserID
+		span.SetAttributes(
+			attribute.Int64("repo_id", repoID),
+			attribute.Int64("feed_action_actor_id", actUserID),
+			attribute.Int64("feed_op_type", int64(acts[0].OpType)),
+			attribute.Bool("repo_is_private", repo.IsPrivate),
+		)
 
 		// Add feeds for user self and all watchers.
 		watchers, err := repo_model.GetWatchers(ctx, repoID)
@@ -126,9 +158,12 @@ func NotifyWatchers(ctx context.Context, acts ...*activities_model.Action) error
 		permCode := make([]bool, len(watchers))
 		permIssue := make([]bool, len(watchers))
 		permPR := make([]bool, len(watchers))
+		permLookupFailed := 0
 		for i, watcher := range watchers {
 			user, err := user_model.GetUserByID(ctx, watcher.UserID)
 			if err != nil {
+				logika.Fail(span, fmt.Errorf("feed watcher %d: %w", watcher.UserID, err))
+				permLookupFailed++
 				permCode[i] = false
 				permIssue[i] = false
 				permPR[i] = false
@@ -136,6 +171,8 @@ func NotifyWatchers(ctx context.Context, acts ...*activities_model.Action) error
 			}
 			perm, err := access_model.GetIndividualUserRepoPermission(ctx, repo, user)
 			if err != nil {
+				logika.Fail(span, fmt.Errorf("feed watcher %d permission: %w", watcher.UserID, err))
+				permLookupFailed++
 				permCode[i] = false
 				permIssue[i] = false
 				permPR[i] = false
@@ -146,6 +183,20 @@ func NotifyWatchers(ctx context.Context, acts ...*activities_model.Action) error
 			permPR[i] = perm.CanRead(unit.TypePullRequests)
 		}
 
+		span.SetAttributes(
+			attribute.Int64("feed_watchers", int64(len(watchers))),
+			attribute.Int64("feed_watcher_lookups_failed", int64(permLookupFailed)),
+		)
+		var total feedCounts
+		defer func() {
+			span.SetAttributes(
+				attribute.Int64("feed_rows_organization", int64(total.organization)),
+				attribute.Int64("feed_rows_watchers", int64(total.watchers)),
+				attribute.Int64("feed_watchers_skipped", int64(total.skipped)),
+				attribute.Int64("feed_rows_unreadable", int64(total.unreadable)),
+			)
+		}()
+
 		for _, act := range acts {
 			if act.RepoID != repoID {
 				setting.PanicInDevOrTesting("action should belong to the same repo, expected[%d], got[%d] ", repoID, act.RepoID)
@@ -155,10 +206,16 @@ func NotifyWatchers(ctx context.Context, acts ...*activities_model.Action) error
 			}
 
 			act.Repo = repo
-			if err := notifyWatchers(ctx, act, watchers, permCode, permIssue, permPR); err != nil {
+			feeds, err := notifyWatchers(ctx, act, watchers, permCode, permIssue, permPR)
+			total.organization += feeds.organization
+			total.watchers += feeds.watchers
+			total.skipped += feeds.skipped
+			total.unreadable += feeds.unreadable
+			if err != nil {
 				return err
 			}
 		}
+		outcome = "notified"
 		return nil
 	})
 }

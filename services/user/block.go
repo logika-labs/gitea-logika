@@ -66,7 +66,7 @@ func CanUnblockUser(ctx context.Context, doer, blocker, blockee *user_model.User
 	return true
 }
 
-func BlockUser(ctx context.Context, doer, blocker, blockee *user_model.User, note string) error {
+func blockUser(ctx context.Context, doer, blocker, blockee *user_model.User, note string) error {
 	if blockee.IsOrganization() {
 		return user_model.ErrBlockOrganization
 	}

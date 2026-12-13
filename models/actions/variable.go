@@ -10,9 +10,12 @@ import (
 
 	"gitea.dev/models/db"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -136,7 +139,23 @@ func DeleteVariable(ctx context.Context, id int64) error {
 	return nil
 }
 
-func GetVariablesOfRun(ctx context.Context, run *ActionRun) (map[string]string, error) {
+func GetVariablesOfRun(ctx context.Context, run *ActionRun) (_ map[string]string, err error) {
+	_, span := logika.Tracer.Start(ctx, "actions_variables_resolve", trace.WithAttributes(
+		attribute.Int64("actions_run_id", run.ID),
+		attribute.Int64("repo_id", run.RepoID),
+	))
+	var globalCount, ownerCount, repoCount, resolved, violations int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("actions_vars_global_count", globalCount),
+			attribute.Int("actions_vars_owner_count", ownerCount),
+			attribute.Int("actions_vars_repo_count", repoCount),
+			attribute.Int("actions_vars_resolved_count", resolved),
+			attribute.Int("actions_vars_precedence_violations", violations),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
 	variables := map[string]string{}
 
 	if err := run.LoadRepo(ctx); err != nil {
@@ -165,9 +184,26 @@ func GetVariablesOfRun(ctx context.Context, run *ActionRun) (map[string]string, 
 		return nil, err
 	}
 
+	globalCount, ownerCount, repoCount = len(globalVariables), len(ownerVariables), len(repoVariables)
+
 	// Level precedence: Repo > Org / User > Global
 	for _, v := range append(globalVariables, append(ownerVariables, repoVariables...)...) {
 		variables[v.Name] = v.Data
+	}
+	resolved = len(variables)
+
+	// every repo variable must win over a same-named owner or global one, and an owner variable over a global one
+	repoNames := make(map[string]bool, len(repoVariables))
+	for _, v := range repoVariables {
+		repoNames[v.Name] = true
+		if variables[v.Name] != v.Data {
+			violations++
+		}
+	}
+	for _, v := range ownerVariables {
+		if !repoNames[v.Name] && variables[v.Name] != v.Data {
+			violations++
+		}
 	}
 
 	return variables, nil

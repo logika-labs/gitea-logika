@@ -6,7 +6,7 @@ package actions
 import (
 	"context"
 	"fmt"
-	"slices"
+	"log/slog"
 	"time"
 
 	actions_model "gitea.dev/models/actions"
@@ -16,10 +16,14 @@ import (
 	"gitea.dev/modules/actions"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // StopZombieTasks stops tasks in running/cancelling status that haven't been updated for a long time
@@ -80,6 +84,37 @@ func SwitchSchedulesToDefaultBranch(ctx context.Context, repo *repo_model.Reposi
 	}
 }
 
+// startConcurrencyGate opens the actions_concurrency_gate span of a job or run asking to start in a concurrency group;
+// done closes it with the status it got, how many holders of other runs kept it from running and how many it cancelled.
+func startConcurrencyGate(ctx context.Context, scope string, runID, jobID int64, group string) (context.Context, func(status actions_model.Status, cancelled int, err error)) {
+	ctx, span := logika.Tracer.Start(ctx, "actions_concurrency_gate", trace.WithAttributes(
+		attribute.String("actions_concurrency_scope", scope),
+		attribute.Int64("actions_run_id", runID),
+		attribute.Int64("actions_job_id", jobID),
+		attribute.Bool("actions_concurrency_group_set", group != ""),
+	))
+	return ctx, func(status actions_model.Status, cancelled int, err error) {
+		outcome := "started"
+		if err != nil {
+			outcome = "failed"
+		} else if status == actions_model.StatusBlocked {
+			outcome = "blocked"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.String("actions_concurrency_status", status.String()),
+			attribute.Int("actions_concurrency_cancelled", cancelled),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}
+}
+
+// noteForeignHolders records on the current span how many holders of a concurrency group belong to other runs.
+func noteForeignHolders(ctx context.Context, attempts, jobs int) {
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("actions_concurrency_foreign_holders", attempts+jobs))
+}
+
 func shouldBlockJobByConcurrency(ctx context.Context, job *actions_model.ActionRunJob) (bool, error) {
 	if job.RawConcurrency != "" && !job.IsConcurrencyEvaluated {
 		// when the job depends on other jobs, we cannot evaluate its concurrency, so it should be blocked and will be evaluated again when its dependencies are done
@@ -99,13 +134,19 @@ func shouldBlockJobByConcurrency(ctx context.Context, job *actions_model.ActionR
 		return false, err
 	}
 	// the job's own attempt and callers may declare the same group, they must not block their own job
-	return slices.ContainsFunc(attempts, func(a *actions_model.ActionRunAttempt) bool { return a.ID != job.RunAttemptID }) ||
-		slices.ContainsFunc(jobs, func(j *actions_model.ActionRunJob) bool { return !callerIDs.Contains(j.ID) }), nil
+	foreignAttempts := countFunc(attempts, func(a *actions_model.ActionRunAttempt) bool { return a.ID != job.RunAttemptID })
+	foreignJobs := countFunc(jobs, func(j *actions_model.ActionRunJob) bool { return !callerIDs.Contains(j.ID) })
+	noteForeignHolders(ctx, foreignAttempts, foreignJobs)
+	return foreignAttempts > 0 || foreignJobs > 0, nil
 }
 
 // PrepareToStartJobWithConcurrency prepares a job to start by its evaluated concurrency group and cancelling previous jobs if necessary.
 // It returns the new status of the job (either StatusBlocked or StatusWaiting), any cancelled jobs, and any error encountered during the process.
-func PrepareToStartJobWithConcurrency(ctx context.Context, job *actions_model.ActionRunJob) (actions_model.Status, []*actions_model.ActionRunJob, error) {
+func PrepareToStartJobWithConcurrency(ctx context.Context, job *actions_model.ActionRunJob) (_ actions_model.Status, _ []*actions_model.ActionRunJob, err error) {
+	ctx, gate := startConcurrencyGate(ctx, "job", job.RunID, job.ID, job.ConcurrencyGroup)
+	var cancelled int
+	var newStatus actions_model.Status
+	defer func() { gate(newStatus, cancelled, err) }()
 	// cancel before checking, so the jobs this cancellation finishes no longer hold the group
 	jobs, err := actions_model.CancelPreviousJobsByJobConcurrency(ctx, job)
 	if err != nil {
@@ -117,7 +158,8 @@ func PrepareToStartJobWithConcurrency(ctx context.Context, job *actions_model.Ac
 		return actions_model.StatusBlocked, nil, err
 	}
 
-	return util.Iif(shouldBlock, actions_model.StatusBlocked, actions_model.StatusWaiting), jobs, nil
+	newStatus, cancelled = util.Iif(shouldBlock, actions_model.StatusBlocked, actions_model.StatusWaiting), len(jobs)
+	return newStatus, jobs, nil
 }
 
 func shouldBlockRunByConcurrency(ctx context.Context, attempt *actions_model.ActionRunAttempt) (bool, error) {
@@ -130,13 +172,19 @@ func shouldBlockRunByConcurrency(ctx context.Context, attempt *actions_model.Act
 		return false, fmt.Errorf("find concurrent runs and jobs: %w", err)
 	}
 	// the run's own attempt and jobs may declare the same group, they must not block their own run
-	return slices.ContainsFunc(attempts, func(a *actions_model.ActionRunAttempt) bool { return a.RunID != attempt.RunID }) ||
-		slices.ContainsFunc(jobs, func(j *actions_model.ActionRunJob) bool { return j.RunID != attempt.RunID }), nil
+	foreignAttempts := countFunc(attempts, func(a *actions_model.ActionRunAttempt) bool { return a.RunID != attempt.RunID })
+	foreignJobs := countFunc(jobs, func(j *actions_model.ActionRunJob) bool { return j.RunID != attempt.RunID })
+	noteForeignHolders(ctx, foreignAttempts, foreignJobs)
+	return foreignAttempts > 0 || foreignJobs > 0, nil
 }
 
 // PrepareToStartRunWithConcurrency prepares a run attempt to start by its evaluated concurrency group and cancelling previous jobs if necessary.
 // It returns the new status of the run attempt (either StatusBlocked or StatusWaiting), any cancelled jobs, and any error encountered during the process.
-func PrepareToStartRunWithConcurrency(ctx context.Context, attempt *actions_model.ActionRunAttempt) (actions_model.Status, []*actions_model.ActionRunJob, error) {
+func PrepareToStartRunWithConcurrency(ctx context.Context, attempt *actions_model.ActionRunAttempt) (_ actions_model.Status, _ []*actions_model.ActionRunJob, err error) {
+	ctx, gate := startConcurrencyGate(ctx, "run", attempt.RunID, 0, attempt.ConcurrencyGroup)
+	var cancelled int
+	var newStatus actions_model.Status
+	defer func() { gate(newStatus, cancelled, err) }()
 	jobs, err := actions_model.CancelPreviousJobsByRunConcurrency(ctx, attempt)
 	if err != nil {
 		return actions_model.StatusBlocked, nil, fmt.Errorf("CancelPreviousJobsByRunConcurrency: %w", err)
@@ -147,14 +195,23 @@ func PrepareToStartRunWithConcurrency(ctx context.Context, attempt *actions_mode
 		return actions_model.StatusBlocked, nil, err
 	}
 
-	return util.Iif(shouldBlock, actions_model.StatusBlocked, actions_model.StatusWaiting), jobs, nil
+	newStatus, cancelled = util.Iif(shouldBlock, actions_model.StatusBlocked, actions_model.StatusWaiting), len(jobs)
+	return newStatus, jobs, nil
 }
 
-func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) error {
+func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) (err error) {
+	kind := "tasks_endless"
+	if opts.UpdatedBefore > 0 {
+		kind = "tasks_zombie"
+	}
+	ctx, done := startCleanup(ctx, kind)
+	var found, stopped, failed int
+	defer func() { done(found, stopped, failed, err) }()
 	tasks, err := db.Find[actions_model.ActionTask](ctx, opts)
 	if err != nil {
 		return fmt.Errorf("find tasks: %w", err)
 	}
+	found = len(tasks)
 
 	jobs := make([]*actions_model.ActionRunJob, 0, len(tasks))
 	for _, task := range tasks {
@@ -172,17 +229,22 @@ func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) error {
 			jobs = append(jobs, task.Job)
 			return nil
 		}); err != nil {
+			failed++
+			slog.ErrorContext(ctx, "actions: stale task not stopped", "task_id", task.ID, "error", err)
 			log.Warn("Cannot stop task %v: %v", task.ID, err)
 			continue
 		}
+		stopped++
 
 		remove, err := actions.TransferLogs(ctx, task.LogFilename)
 		if err != nil {
+			slog.ErrorContext(ctx, "actions: stopped task's logs not archived", "task_id", task.ID, "error", err)
 			log.Warn("Cannot transfer logs of task %v: %v", task.ID, err)
 			continue
 		}
 		task.LogInStorage = true
 		if err := actions_model.UpdateTask(ctx, task, "log_in_storage"); err != nil {
+			slog.ErrorContext(ctx, "actions: stopped task's log flag not stored", "task_id", task.ID, "error", err)
 			log.Warn("Cannot update task %v: %v", task.ID, err)
 			continue
 		}
@@ -196,23 +258,41 @@ func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) error {
 }
 
 // CancelAbandonedJobs cancels jobs that have not been picked by any runner for a long time
-func CancelAbandonedJobs(ctx context.Context) error {
+func CancelAbandonedJobs(ctx context.Context) (err error) {
+	ctx, done := startCleanup(ctx, "jobs_abandoned")
+	var found, cancelled, failed int
+	defer func() { done(found, cancelled, failed, nil) }()
 	abandonedJobs, err := db.Find[actions_model.ActionRunJob](ctx, actions_model.FindRunJobOptions{
 		Statuses:      []actions_model.Status{actions_model.StatusWaiting, actions_model.StatusBlocked, actions_model.StatusPending},
 		UpdatedBefore: timeutil.TimeStampNow().AddDuration(-setting.Actions.AbandonedJobTimeout),
 	})
 	if err != nil {
 		log.Warn("find abandoned jobs: %v", err)
+		failed = 1
 		return err
 	}
+	found = len(abandonedJobs)
 
 	updatedJobs, err := actions_model.CancelJobs(ctx, abandonedJobs, false)
 	if err != nil {
+		slog.ErrorContext(ctx, "actions: abandoned jobs not cancelled", "jobs", found, "error", err)
 		log.Warn("cancel abandoned jobs: %v", err)
 	}
+	cancelled = len(updatedJobs)
+	failed = found - cancelled
 
 	NotifyWorkflowJobsAndRunsStatusUpdate(ctx, updatedJobs)
 	EmitJobsIfReadyByJobs(updatedJobs)
 
 	return nil
+}
+
+func countFunc[T any](items []T, match func(T) bool) int {
+	n := 0
+	for _, item := range items {
+		if match(item) {
+			n++
+		}
+	}
+	return n
 }

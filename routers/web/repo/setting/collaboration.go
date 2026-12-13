@@ -19,6 +19,9 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/mailer"
 	repo_service "gitea.dev/services/repository"
+
+	repo_web "gitea.dev/routers/web/repo"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Collaboration render a repository's collaboration page
@@ -50,37 +53,58 @@ func Collaboration(ctx *context.Context) {
 
 // CollaborationPost response for actions for a collaboration of a repository
 func CollaborationPost(ctx *context.Context) {
+	u := repo_web.BeginUnit(ctx, "collaborator_save",
+		attribute.Int64("repo_id", repo_web.RepoID(ctx)),
+		attribute.Int64("user_id", repo_web.DoerID(ctx)),
+		attribute.String("collaborator_action", "add"),
+		attribute.Int64("collaborator_mode_requested", int64(perm.AccessModeWrite)),
+	)
+	defer u.End()
 	name := strings.ToLower(ctx.FormString("collaborator"))
 	if len(name) == 0 || ctx.Repo.Owner.LowerName == name {
+		u.Outcome("skipped_no_collaborator_or_owner")
 		ctx.Redirect(setting.AppSubURL + ctx.Req.URL.EscapedPath())
 		return
 	}
 
-	u, err := user_model.GetUserByName(ctx, name)
+	target, err := user_model.GetUserByName(ctx, name)
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			u.Outcome("refused_user_not_found")
 			ctx.Flash.Error(ctx.Tr("form.user_not_exist"))
 			ctx.Redirect(setting.AppSubURL + ctx.Req.URL.EscapedPath())
 		} else {
+			u.Fail(err)
 			ctx.ServerError("GetUserByName", err)
 		}
 		return
 	}
 
-	if !u.IsActive {
+	u.Set(attribute.Int64("collaborator_user_id", target.ID),
+		attribute.Bool("collaborator_is_active", target.IsActive),
+		attribute.Bool("collaborator_is_organization", target.IsOrganization()))
+	if !target.IsActive {
+		u.Outcome("refused_inactive_user")
 		ctx.Flash.Error(ctx.Tr("repo.settings.add_collaborator_inactive_user"))
 		ctx.Redirect(setting.AppSubURL + ctx.Req.URL.EscapedPath())
 		return
 	}
 
 	// Organization is not allowed to be added as a collaborator.
-	if u.IsOrganization() {
+	if target.IsOrganization() {
+		u.Outcome("refused_organization")
 		ctx.Flash.Error(ctx.Tr("repo.settings.org_not_allowed_to_be_collaborator"))
 		ctx.Redirect(setting.AppSubURL + ctx.Req.URL.EscapedPath())
 		return
 	}
 
-	if got, err := repo_model.IsCollaborator(ctx, ctx.Repo.Repository.ID, u.ID); err == nil && got {
+	got, err := repo_model.IsCollaborator(ctx, ctx.Repo.Repository.ID, target.ID)
+	if err != nil {
+		u.Fail(err)
+	}
+	u.Set(attribute.Bool("collaborator_existed_before", err == nil && got))
+	if err == nil && got {
+		u.Outcome("refused_already_collaborator")
 		ctx.Flash.Error(ctx.Tr("repo.settings.add_collaborator_duplicate"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings/collaboration")
 		return
@@ -89,28 +113,34 @@ func CollaborationPost(ctx *context.Context) {
 	// find the owner team of the organization the repo belongs too and
 	// check if the user we're trying to add is an owner.
 	if ctx.Repo.Repository.Owner.IsOrganization() {
-		if isOwner, err := organization.IsOrganizationOwner(ctx, ctx.Repo.Repository.Owner.ID, u.ID); err != nil {
+		if isOwner, err := organization.IsOrganizationOwner(ctx, ctx.Repo.Repository.Owner.ID, target.ID); err != nil {
+			u.Fail(err)
 			ctx.ServerError("IsOrganizationOwner", err)
 			return
 		} else if isOwner {
+			u.Outcome("refused_organization_owner")
 			ctx.Flash.Error(ctx.Tr("repo.settings.add_collaborator_owner"))
 			ctx.Redirect(setting.AppSubURL + ctx.Req.URL.EscapedPath())
 			return
 		}
 	}
 
-	if err = repo_service.AddOrUpdateCollaborator(ctx, ctx.Repo.Repository, u, perm.AccessModeWrite); err != nil {
+	if err = repo_service.AddOrUpdateCollaborator(ctx, ctx.Repo.Repository, target, perm.AccessModeWrite); err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {
+			u.Outcome("refused_blocked_user")
 			ctx.Flash.Error(ctx.Tr("repo.settings.add_collaborator.blocked_user"))
 			ctx.Redirect(ctx.Repo.RepoLink + "/settings/collaboration")
 		} else {
+			u.Fail(err)
 			ctx.ServerError("AddOrUpdateCollaborator", err)
 		}
 		return
 	}
+	u.Outcome("saved")
+	u.Set(attribute.Int64("collaborator_mode_stored", storedCollaboratorMode(ctx, ctx.Repo.Repository.ID, target.ID)))
 
 	if setting.Service.EnableNotifyMail {
-		mailer.SendCollaboratorMail(u, ctx.Doer, ctx.Repo.Repository)
+		mailer.SendCollaboratorMail(target, ctx.Doer, ctx.Repo.Repository)
 	}
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.add_collaborator_success"))
@@ -119,19 +149,52 @@ func CollaborationPost(ctx *context.Context) {
 
 // ChangeCollaborationAccessMode response for changing access of a collaboration
 func ChangeCollaborationAccessMode(ctx *context.Context) {
+	mode := perm.AccessMode(ctx.FormInt("mode"))
+	u := repo_web.BeginUnit(ctx, "collaborator_save",
+		attribute.Int64("repo_id", repo_web.RepoID(ctx)),
+		attribute.Int64("user_id", repo_web.DoerID(ctx)),
+		attribute.String("collaborator_action", "set_mode"),
+		attribute.Int64("collaborator_mode_requested", int64(mode)),
+	)
+	defer u.End()
 	// the frontend initRepoSettingsCollaboration logic: it only checks "resp.ok"
-	u, err := user_model.GetUserByID(ctx, ctx.FormInt64("uid"))
+	target, err := user_model.GetUserByID(ctx, ctx.FormInt64("uid"))
 	if err != nil {
+		u.Outcome("refused_user_not_found")
 		ctx.Status(http.StatusBadRequest)
 		return
 	}
-	mode := perm.AccessMode(ctx.FormInt("mode"))
-	if err := repo_service.AddOrUpdateCollaborator(ctx, ctx.Repo.Repository, u, mode); err != nil {
+	existed, err := repo_model.IsCollaborator(ctx, ctx.Repo.Repository.ID, target.ID)
+	if err != nil {
+		u.Fail(err)
+	}
+	u.Set(attribute.Int64("collaborator_user_id", target.ID),
+		attribute.Bool("collaborator_is_active", target.IsActive),
+		attribute.Bool("collaborator_is_organization", target.IsOrganization()),
+		attribute.Bool("collaborator_existed_before", err == nil && existed))
+	if err := repo_service.AddOrUpdateCollaborator(ctx, ctx.Repo.Repository, target, mode); err != nil {
+		if errors.Is(err, perm.ErrInvalidAccessMode) {
+			u.Outcome("refused_invalid_mode")
+		} else {
+			u.Outcome("error")
+			u.Fail(err)
+		}
 		ctx.Status(http.StatusBadRequest)
 		log.Error("AddOrUpdateCollaborator: %v", err)
 		return
 	}
+	u.Outcome("saved")
+	u.Set(attribute.Int64("collaborator_mode_stored", storedCollaboratorMode(ctx, ctx.Repo.Repository.ID, target.ID)))
 	ctx.JSONOK()
+}
+
+// storedCollaboratorMode reads back the access mode the collaboration holds, 0 when it holds none.
+func storedCollaboratorMode(ctx *context.Context, repoID, userID int64) int64 {
+	c, err := repo_model.GetCollaboration(ctx, repoID, userID)
+	if err != nil || c == nil {
+		return 0
+	}
+	return int64(c.Mode)
 }
 
 // DeleteCollaboration delete a collaboration for a repository

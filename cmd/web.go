@@ -20,6 +20,7 @@ import (
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/gtprof"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/public"
 	"gitea.dev/modules/setting"
@@ -31,6 +32,8 @@ import (
 
 	"github.com/felixge/fgprof"
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // PIDFile could be set from build tag
@@ -334,6 +337,11 @@ func listen(m http.Handler, handleRedirector bool) error {
 	if setting.Protocol != setting.HTTPUnix && setting.Protocol != setting.FCGIUnix {
 		listenAddr = net.JoinHostPort(listenAddr, setting.HTTPPort)
 	}
+	_, span := logika.Tracer.Start(context.Background(), "web_server_listen", trace.WithAttributes(
+		attribute.String("web_protocol", string(setting.Protocol)), attribute.String("web_listen_addr", listenAddr),
+		attribute.Bool("web_acme", setting.EnableAcme), attribute.Bool("web_proxy_protocol", setting.UseProxyProtocol),
+		attribute.Bool("web_lfs_server", setting.LFS.StartServer)))
+	defer span.End()
 	_, _, finished := process.GetManager().AddTypedContext(graceful.GetManager().HammerContext(), "Web: Gitea Server", process.SystemProcessType, true)
 	defer finished()
 	log.Info("Listen: %v://%s%s", setting.Protocol, listenAddr, setting.AppSubURL)
@@ -385,8 +393,10 @@ func listen(m http.Handler, handleRedirector bool) error {
 		log.Fatal("Invalid protocol: %s", setting.Protocol)
 	}
 	if err != nil {
+		logika.Fail(span, err)
 		log.Error("Failed to start server: %v", err)
 	}
+	span.SetAttributes(attribute.Bool("web_listen_failed", err != nil))
 	log.Info("HTTP Listener: %s Closed", listenAddr)
 	return err
 }

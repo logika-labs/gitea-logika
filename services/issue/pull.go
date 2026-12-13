@@ -15,8 +15,12 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ReviewRequestNotifier struct {
@@ -145,19 +149,38 @@ ruleLoop:
 	return matchingRules, complete, nil
 }
 
-func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.ProtectedBranch, pr *issues_model.PullRequest) bool {
+func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.ProtectedBranch, pr *issues_model.PullRequest) (allowed bool) {
+	ctx, span := logika.Tracer.Start(ctx, "codeowner_review_gate", trace.WithAttributes(
+		attribute.Int64("pull_request_id", pr.ID),
+		attribute.Int64("issue_id", pr.IssueID),
+		attribute.Bool("branch_blocks_on_codeowner_reviews", pb.BlockOnCodeownerReviews),
+		attribute.Bool("branch_ignores_stale_approvals", pb.IgnoreStaleApprovals),
+	))
+	outcome := "error"
+	var gateErr error
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Bool("gate_open", allowed))
+		if outcome == "error" {
+			logika.Fail(span, gateErr)
+		}
+		span.End()
+	}()
+
 	if !pb.BlockOnCodeownerReviews {
+		outcome = "allowed_not_enforced"
 		return true
 	}
 
 	if err := pr.LoadBaseRepo(ctx); err != nil {
 		log.Error("HasAllRequiredCodeownerReviews: failed to load base repository for PR %d: %v", pr.ID, err)
+		gateErr = err
 		return false
 	}
 
 	repo, closer, err := git.RepositoryFromContextOrOpen(ctx, pr.BaseRepo)
 	if err != nil {
 		log.Error("HasAllRequiredCodeownerReviews: failed to open base repository for PR %d: %v", pr.ID, err)
+		gateErr = err
 		return false
 	}
 
@@ -166,14 +189,21 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 	matchingRules, complete, err := getMatchingCodeOwnerRules(ctx, repo, pr)
 	if err != nil {
 		log.Error("HasAllRequiredCodeownerReviews: failed to match code owner rules for PR %d: %v", pr.ID, err)
+		gateErr = err
 		return false
 	}
+	span.SetAttributes(
+		attribute.Int64("codeowner_rules_matching", int64(len(matchingRules))),
+		attribute.Bool("codeowner_matching_complete", complete),
+	)
 	// Rule matching was truncated by the match budget, so matchingRules is only a
 	// partial set. Fail closed rather than let an un-evaluated rule pass the gate.
 	if !complete {
+		outcome = "blocked_matching_incomplete"
 		return false
 	}
 	if len(matchingRules) == 0 {
+		outcome = "allowed_no_matching_rules"
 		return true
 	}
 
@@ -189,6 +219,7 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 	})
 	if err != nil {
 		log.Warn("Failed to get approving reviews for PR review %d, error: %v", pr.ID, err)
+		gateErr = err
 		return false
 	}
 
@@ -201,6 +232,21 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 		}
 		approvingReviews = validApprovingReviews
 	}
+	approvals := 0
+	for _, review := range approvingReviews {
+		if review.Type == issues_model.ReviewTypeApprove {
+			approvals++
+		}
+	}
+	span.SetAttributes(attribute.Int64("codeowner_latest_reviews", int64(len(approvingReviews))), attribute.Int64("codeowner_approvals", int64(approvals)))
+	rulesWithReviewers, rulesApproved, rulesWaived := 0, 0, 0
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("codeowner_rules_with_reviewers", int64(rulesWithReviewers)),
+			attribute.Int64("codeowner_rules_approved", int64(rulesApproved)),
+			attribute.Int64("codeowner_rules_waived", int64(rulesWaived)),
+		)
+	}()
 
 	teamMembersByID := make(map[int64][]*user_model.User)
 
@@ -216,6 +262,7 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 			if !ok {
 				if err := t.LoadMembers(ctx); err != nil {
 					log.Error("HasAllRequiredCodeownerReviews: failed to load members of team %d for PR %d: %v", t.ID, pr.ID, err)
+					gateErr = err
 					return false
 				}
 				members = t.Members
@@ -232,8 +279,10 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 		// author cannot approve their own PR), so it is intentionally waived rather
 		// than left permanently unmergeable.
 		if len(ruleReviewers) == 0 {
+			rulesWaived++
 			continue
 		}
+		rulesWithReviewers++
 
 		// and at least 1 approving review from one of them
 		hasRuleApproval := slices.ContainsFunc(ruleReviewers, func(elem *user_model.User) bool {
@@ -243,10 +292,13 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 		})
 
 		if !hasRuleApproval {
+			outcome = "blocked_rule_unapproved"
 			return false
 		}
+		rulesApproved++
 	}
 
+	outcome = "allowed_all_approved"
 	return true
 }
 

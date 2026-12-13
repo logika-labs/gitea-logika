@@ -12,6 +12,7 @@ import (
 
 	audit_model "gitea.dev/models/audit"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/private"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/validation"
@@ -20,20 +21,37 @@ import (
 	"gitea.dev/routers/common"
 	"gitea.dev/routers/web/misc"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func authInternal(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if setting.InternalToken == "" {
+		_, span := logika.Tracer.Start(req.Context(), "internal_auth")
+		defer span.End()
+		tokenConfigured := setting.InternalToken != ""
+		tokens := req.Header.Get("X-Gitea-Internal-Auth") // TODO: use something like JWT or HMAC to avoid passing the token in the clear
+		after, found := strings.CutPrefix(tokens, "Bearer ")
+		tokenMatched := tokenConfigured && found && subtle.ConstantTimeCompare([]byte(after), []byte(setting.InternalToken)) == 1
+		outcome := "allowed"
+		switch {
+		case !tokenConfigured:
+			outcome = "refused_token_not_configured"
+		case !tokenMatched:
+			outcome = "refused_bad_token"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome),
+			attribute.Bool("internal_token_configured", tokenConfigured),
+			attribute.Bool("internal_token_presented", found),
+			attribute.Int("internal_token_configured_length", len(setting.InternalToken)),
+			attribute.Int("internal_token_presented_length", len(after)),
+			attribute.Bool("internal_token_matched", tokenMatched))
+		if !tokenConfigured {
 			log.Warn(`The INTERNAL_TOKEN setting is missing from the configuration file: %q, internal API can't work.`, setting.CustomConf)
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}
-
-		tokens := req.Header.Get("X-Gitea-Internal-Auth") // TODO: use something like JWT or HMAC to avoid passing the token in the clear
-		after, found := strings.CutPrefix(tokens, "Bearer ")
-		authSucceeded := found && subtle.ConstantTimeCompare([]byte(after), []byte(setting.InternalToken)) == 1
-		if !authSucceeded {
+		if !tokenMatched {
 			log.Debug("Forbidden attempt to access internal url: Authorization header: %s", tokens)
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return

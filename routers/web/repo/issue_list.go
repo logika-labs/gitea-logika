@@ -29,6 +29,8 @@ import (
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func retrieveProjectsForIssueList(ctx *context.Context, repo *repo_model.Repository) {
@@ -313,28 +315,72 @@ func SearchRepoIssuesJSON(ctx *context.Context) {
 }
 
 func BatchDeleteIssues(ctx *context.Context) {
+	u := BeginUnit(ctx, "issue_delete",
+		attribute.Int64("repo_id", RepoID(ctx)),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.Bool("doer_is_repo_admin", ctx.Repo.Permission.IsAdmin()),
+		attribute.Int("issue_ids_requested", countIssueIDs(ctx.FormString("issue_ids"))),
+	)
+	defer u.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
 	}
+	u.Set(attribute.Int("issues_found", len(issues)))
+	deleted := 0
 	for _, issue := range issues {
 		if err := issue_service.DeleteIssue(ctx, ctx.Doer, issue); err != nil {
+			u.Set(attribute.Int("issues_deleted", deleted))
+			u.Fail(err)
 			ctx.ServerError("DeleteIssue", err)
 			return
 		}
+		deleted++
 	}
+	u.Outcome("deleted")
+	u.Set(attribute.Int("issues_deleted", deleted), attribute.Int("issues_remaining", issuesRemaining(ctx, issues)))
 	ctx.JSONOK()
+}
+
+// countIssueIDs counts the comma separated ids a batch form names.
+func countIssueIDs(commaSeparated string) int {
+	if commaSeparated == "" {
+		return 0
+	}
+	return strings.Count(commaSeparated, ",") + 1
+}
+
+// issuesRemaining counts how many of the issues are still stored.
+func issuesRemaining(ctx *context.Context, issues issues_model.IssueList) int {
+	ids := make([]int64, 0, len(issues))
+	for _, issue := range issues {
+		ids = append(ids, issue.ID)
+	}
+	left, err := issues_model.GetIssuesByIDs(ctx, ids)
+	if err != nil {
+		return -1
+	}
+	return len(left)
 }
 
 // UpdateIssueStatus change issue's status
 func UpdateIssueStatus(ctx *context.Context) {
+	action := ctx.FormString("action")
+	u := BeginUnit(ctx, "issue_status_change",
+		attribute.Int64("repo_id", RepoID(ctx)),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.String("issue_status_action", action),
+		attribute.Int("issue_ids_requested", countIssueIDs(ctx.FormString("issue_ids"))),
+	)
+	defer u.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
 	}
+	u.Set(attribute.Int("issues_found", len(issues)))
 
-	action := ctx.FormString("action")
 	if action != "open" && action != "close" {
+		u.Outcome("refused_invalid_action")
 		ctx.JSONError("invalid action: " + action)
 		return
 	}
@@ -348,26 +394,39 @@ func UpdateIssueStatus(ctx *context.Context) {
 		return
 	}
 
+	changed, unchanged, skippedMerged := 0, 0, 0
+	defer func() {
+		u.Set(attribute.Int("issues_changed", changed), attribute.Int("issues_unchanged", unchanged), attribute.Int("issues_skipped_merged", skippedMerged))
+	}()
 	for _, issue := range issues {
 		if issue.IsPull && issue.PullRequest.HasMerged {
+			skippedMerged++
 			continue
 		}
 		if action == "close" && !issue.IsClosed {
 			if err := issue_service.CloseIssue(ctx, issue, ctx.Doer, ""); err != nil {
 				if issues_model.IsErrDependenciesLeft(err) {
+					u.Outcome("refused_dependencies_left")
 					ctx.JSONError(ctx.Tr("repo.issues.dependency.issue_batch_close_blocked", issue.Index))
 					return
 				}
+				u.Fail(err)
 				ctx.ServerError("CloseIssue", err)
 				return
 			}
+			changed++
 		} else if action == "open" && issue.IsClosed {
 			if err := issue_service.ReopenIssue(ctx, issue, ctx.Doer, ""); err != nil {
+				u.Fail(err)
 				ctx.ServerError("ReopenIssue", err)
 				return
 			}
+			changed++
+		} else {
+			unchanged++
 		}
 	}
+	u.Outcome("changed")
 	ctx.JSONOK()
 }
 
@@ -440,12 +499,21 @@ func prepareIssueFilterAndList(ctx *context.Context, milestoneID int64, projectI
 		mileIDs = []int64{milestoneID}
 	}
 
+	u := BeginUnit(ctx, "issue_list_view",
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("issue_list_is_pull", isPullOption.Value()),
+		attribute.Int64("issue_list_repo_counter_open", int64(util.Iif(isPullOption.Value(), repo.NumOpenPulls, repo.NumOpenIssues))),
+		attribute.Int64("issue_list_repo_counter_closed", int64(util.Iif(isPullOption.Value(), repo.NumClosedPulls, repo.NumClosedIssues))),
+	)
+	defer u.End()
 	preparedLabelFilter := issue.PrepareFilterIssueLabels(ctx, repo.ID, ctx.Repo.Owner)
 	if ctx.Written() {
 		return
 	}
 
 	prepareIssueFilterExclusiveOrderScopes(ctx, preparedLabelFilter.AllLabels)
+	u.Set(attribute.Bool("issue_list_has_filter", keyword != "" || len(preparedLabelFilter.SelectedLabelIDs) > 0 || len(mileIDs) > 0 || len(projectIDs) > 0 || assigneeID != "" || posterUserID != "" || mentionedID != 0 || reviewRequestedID != 0 || reviewedID != 0))
 
 	var keywordMatchedIssueIDs []int64
 	var issueStats *issues_model.IssueStats
@@ -470,6 +538,8 @@ func prepareIssueFilterAndList(ctx *context.Context, milestoneID int64, projectI
 				ctx.ServerError("issueIDsFromSearch", err)
 				return
 			}
+			u.Outcome("indexer_unavailable")
+			u.Fail(err)
 			ctx.Data["IssueIndexerUnavailable"] = true
 			return
 		}
@@ -514,6 +584,11 @@ func prepareIssueFilterAndList(ctx *context.Context, milestoneID int64, projectI
 		total = util.Iif(isShowClosed.Value(), issueStats.ClosedCount, issueStats.OpenCount)
 	}
 	page := max(ctx.FormInt("page"), 1)
+	u.Set(attribute.Int64("issue_list_stats_open", int64(issueStats.OpenCount)),
+		attribute.Int64("issue_list_stats_closed", int64(issueStats.ClosedCount)),
+		attribute.Int64("issue_list_total", int64(total)),
+		attribute.Int("issue_list_page", page),
+		attribute.Int("issue_list_page_size", setting.UI.IssuePagingNum))
 	pager := context.NewPagerBuilder(ctx).TotalCount(total).PerPageLimit(setting.UI.IssuePagingNum).CurPage(page).Build()
 
 	// prepare real issue list:
@@ -553,6 +628,7 @@ func prepareIssueFilterAndList(ctx *context.Context, milestoneID int64, projectI
 		}
 	}
 
+	u.Set(attribute.Int("issue_list_listed", len(issues)))
 	approvalCounts, err := issues.GetApprovalCounts(ctx)
 	if err != nil {
 		ctx.ServerError("ApprovalCounts", err)
@@ -651,6 +727,7 @@ func prepareIssueFilterAndList(ctx *context.Context, milestoneID int64, projectI
 		ctx.Data["State"] = "open"
 	}
 	ctx.Data["Page"] = pager
+	u.Outcome("listed")
 }
 
 // Issues render issues page

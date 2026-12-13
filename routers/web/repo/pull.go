@@ -52,6 +52,8 @@ import (
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -1049,6 +1051,18 @@ func MergePullRequest(ctx *context.Context) {
 	pr.Issue = issue
 	pr.Issue.Repo = ctx.Repo.Repository
 
+	u := BeginUnit(ctx, "pull_merge",
+		attribute.Int64("repo_id", RepoID(ctx)),
+		attribute.Int64("pull_request_id", pr.ID),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.String("pull_merge_style", form.Do),
+		attribute.Bool("pull_merge_when_checks_succeed", form.MergeWhenChecksSucceed),
+		attribute.Bool("pull_closed_before", issue.IsClosed),
+		attribute.Bool("pull_merged_before", pr.HasMerged),
+		attribute.Bool("doer_can_write_pulls", ctx.Repo.Permission.CanWrite(unit.TypePullRequests)),
+	)
+	defer u.End()
+
 	manuallyMerged := repo_model.MergeStyle(form.Do) == repo_model.MergeStyleManuallyMerged
 
 	mergeCheckType := pull_service.MergeCheckTypeGeneral
@@ -1063,28 +1077,38 @@ func MergePullRequest(ctx *context.Context) {
 	if err := pull_service.CheckPullMergeable(ctx, ctx.Doer, &ctx.Repo.Permission, pr, mergeCheckType, repo_model.MergeStyle(form.Do), form.ForceMerge); err != nil {
 		switch {
 		case errors.Is(err, pull_service.ErrIsClosed):
+			u.Outcome("refused_closed")
 			if issue.IsPull {
 				ctx.JSONError(ctx.Tr("repo.pulls.is_closed"))
 			} else {
 				ctx.JSONError(ctx.Tr("repo.issues.closed_title"))
 			}
 		case errors.Is(err, pull_service.ErrNoPermissionToMerge):
+			u.Outcome("refused_no_permission")
 			ctx.JSONError(ctx.Tr("repo.pulls.update_not_allowed"))
 		case errors.Is(err, pull_service.ErrHasMerged):
+			u.Outcome("refused_already_merged")
 			ctx.JSONError(ctx.Tr("repo.pulls.has_merged"))
 		case errors.Is(err, pull_service.ErrIsWorkInProgress):
+			u.Outcome("refused_wip")
 			ctx.JSONError(ctx.Tr("repo.pulls.no_merge_wip"))
 		case errors.Is(err, pull_service.ErrNotMergeableState):
+			u.Outcome("refused_not_mergeable")
 			ctx.JSONError(ctx.Tr("repo.pulls.no_merge_not_ready"))
 		case errors.Is(err, pull_service.ErrNotReadyToMerge):
+			u.Outcome("refused_not_ready")
 			ctx.JSONError(ctx.Tr("repo.pulls.no_merge_not_ready"))
 		case asymkey_service.IsErrWontSign(err):
+			u.Outcome("refused_wont_sign")
 			ctx.JSONError(err.Error()) // has no translation ...
 		case errors.Is(err, pull_service.ErrHeadCommitsNotAllVerified):
+			u.Outcome("refused_unsigned_head_commits")
 			ctx.JSONError(ctx.Tr("repo.pulls.require_signed_head_commits_unverified"))
 		case errors.Is(err, pull_service.ErrDependenciesLeft):
+			u.Outcome("refused_dependencies_left")
 			ctx.JSONError(ctx.Tr("repo.issues.dependency.pr_close_blocked"))
 		default:
+			u.Fail(err)
 			ctx.ServerError("WebCheck", err)
 		}
 
@@ -1096,16 +1120,21 @@ func MergePullRequest(ctx *context.Context) {
 		if err := pull_service.MergedManually(ctx, pr, ctx.Doer, ctx.Repo.GitRepo, form.MergeCommitID); err != nil {
 			switch {
 			case pull_service.IsErrInvalidMergeStyle(err):
+				u.Outcome("refused_invalid_merge_style")
 				ctx.JSONError(ctx.Tr("repo.pulls.invalid_merge_option"))
 			case errors.Is(err, util.ErrInvalidArgument):
+				u.Outcome("refused_wrong_commit_id")
 				ctx.JSONError(ctx.Tr("repo.pulls.wrong_commit_id"))
 			default:
+				u.Fail(err)
 				ctx.ServerError("MergedManually", err)
 			}
 
 			return
 		}
 
+		u.Outcome("merged_manually")
+		u.Set(attribute.Bool("pull_merged_after", pullMergedNow(ctx, pr.ID)))
 		ctx.JSONRedirect(issue.Link())
 		return
 	}
@@ -1139,6 +1168,7 @@ func MergePullRequest(ctx *context.Context) {
 			return
 		} else if scheduled {
 			// nothing more to do ...
+			u.Outcome("auto_merge_scheduled")
 			ctx.Flash.Success(ctx.Tr("repo.pulls.auto_merge_newly_scheduled"))
 			ctx.JSONRedirect(fmt.Sprintf("%s/pulls/%d", ctx.Repo.RepoLink, pr.Index))
 			return
@@ -1147,8 +1177,10 @@ func MergePullRequest(ctx *context.Context) {
 
 	if err := pull_service.Merge(ctx, pr.ID, ctx.Doer, repo_model.MergeStyle(form.Do), form.HeadCommitID, message, false); err != nil {
 		if pull_service.IsErrInvalidMergeStyle(err) {
+			u.Outcome("refused_invalid_merge_style")
 			ctx.JSONError(ctx.Tr("repo.pulls.invalid_merge_option"))
 		} else if conflictError, ok := err.(pull_service.ErrMergeConflicts); ok {
+			u.Outcome("merge_conflict")
 			flashError, err := ctx.RenderToHTML(tplAlertDetails, map[string]any{
 				"Message": ctx.Tr("repo.editor.merge_conflict"),
 				"Summary": ctx.Tr("repo.editor.merge_conflict_summary"),
@@ -1161,6 +1193,7 @@ func MergePullRequest(ctx *context.Context) {
 			ctx.Flash.Error(flashError)
 			ctx.JSONRedirect(issue.Link())
 		} else if conflictError, ok := err.(pull_service.ErrRebaseConflicts); ok {
+			u.Outcome("merge_conflict")
 			flashError, err := ctx.RenderToHTML(tplAlertDetails, map[string]any{
 				"Message": ctx.Tr("repo.pulls.rebase_conflict", utils.EscapeFlashErrorString(conflictError.CommitSHA)),
 				"Summary": ctx.Tr("repo.pulls.rebase_conflict_summary"),
@@ -1173,18 +1206,22 @@ func MergePullRequest(ctx *context.Context) {
 			ctx.Flash.Error(flashError)
 			ctx.JSONRedirect(issue.Link())
 		} else if pull_service.IsErrMergeUnrelatedHistories(err) {
+			u.Outcome("merge_unrelated_histories")
 			log.Debug("MergeUnrelatedHistories error: %v", err)
 			ctx.Flash.Error(ctx.Tr("repo.pulls.unrelated_histories"))
 			ctx.JSONRedirect(issue.Link())
 		} else if git.IsErrPushOutOfDate(err) {
+			u.Outcome("merge_out_of_date")
 			log.Debug("MergePushOutOfDate error: %v", err)
 			ctx.Flash.Error(ctx.Tr("repo.pulls.merge_out_of_date"))
 			ctx.JSONRedirect(issue.Link())
 		} else if pull_service.IsErrSHADoesNotMatch(err) {
+			u.Outcome("merge_head_out_of_date")
 			log.Debug("MergeHeadOutOfDate error: %v", err)
 			ctx.Flash.Error(ctx.Tr("repo.pulls.head_out_of_date"))
 			ctx.JSONRedirect(issue.Link())
 		} else if pushrejErr, ok := err.(*git.ErrPushRejected); ok {
+			u.Outcome("merge_push_rejected")
 			log.Debug("MergePushRejected error: %v", err)
 			message := pushrejErr.Message
 			if len(message) == 0 {
@@ -1203,11 +1240,14 @@ func MergePullRequest(ctx *context.Context) {
 			}
 			ctx.JSONRedirect(issue.Link())
 		} else {
+			u.Fail(err)
 			ctx.ServerError("Merge", err)
 		}
 		return
 	}
 	log.Trace("Pull request merged: %d", pr.ID)
+	u.Outcome("merged")
+	u.Set(attribute.Bool("pull_merged_after", pullMergedNow(ctx, pr.ID)))
 
 	// FIXME: calling it here is wrong.
 	// 1. the ctx might have been canceled ("Merge" might take a very long time and the user closes their browser)
@@ -1224,6 +1264,12 @@ func MergePullRequest(ctx *context.Context) {
 		}
 	}
 	ctx.JSONRedirect(issue.Link())
+}
+
+// pullMergedNow reads back whether the pull request is recorded as merged; a failed read counts as not merged.
+func pullMergedNow(ctx *context.Context, pullID int64) bool {
+	pr, err := issues_model.GetPullRequestByID(ctx, pullID)
+	return err == nil && pr.HasMerged
 }
 
 func deleteBranchAfterMergeAndFlashMessage(ctx *context.Context, prID int64) {

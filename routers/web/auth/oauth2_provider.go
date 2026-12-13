@@ -19,6 +19,7 @@ import (
 	"gitea.dev/modules/auth/httpauth"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
@@ -30,6 +31,8 @@ import (
 	"gitea.dev/services/oauth2_provider"
 
 	jwt "github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -224,6 +227,15 @@ func oauthDoerAuthorizePreCheck(ctx *context.Context, formState string) bool {
 // AuthorizeOAuth manages authorize requests
 func AuthorizeOAuth(ctx *context.Context) {
 	form := web.GetForm[*forms.AuthorizationForm](ctx)
+	_, span := logika.Tracer.Start(ctx, "oauth2_authorize", trace.WithAttributes(
+		attribute.String("oauth2_response_type", form.ResponseType),
+		attribute.String("oauth2_code_challenge_method", form.CodeChallengeMethod),
+	))
+	outcome := "refused"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if !oauthDoerAuthorizePreCheck(ctx, form.State) {
 		return
 	}
@@ -238,14 +250,25 @@ func AuthorizeOAuth(ctx *context.Context) {
 			}, "")
 			return
 		}
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("GetOAuth2ApplicationByClientID", err)
 		return
 	}
+
+	span.SetAttributes(
+		attribute.Int64("oauth2_application_id", app.ID),
+		attribute.Bool("oauth2_client_confidential", app.ConfidentialClient),
+		attribute.Bool("oauth2_client_skips_consent", app.SkipSecondaryAuthorization),
+		attribute.Bool("oauth2_redirect_uri_registered", app.ContainsRedirectURI(form.RedirectURI)),
+	)
 
 	var user *user_model.User
 	if app.UID != 0 {
 		user, err = user_model.GetUserByID(ctx, app.UID)
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.ServerError("GetUserByID", err)
 			return
 		}
@@ -319,6 +342,8 @@ func AuthorizeOAuth(ctx *context.Context) {
 
 	grant, err := app.GetGrantByUserID(ctx, ctx.Doer.ID)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		handleServerError(ctx, form.State, form.RedirectURI)
 		return
 	}
@@ -331,17 +356,26 @@ func AuthorizeOAuth(ctx *context.Context) {
 		addedScopes, removedScopes = util.DiffSlice(strings.Fields(grant.Scope), strings.Fields(form.Scope))
 	}
 	scopeChanged := len(addedScopes) > 0 || len(removedScopes) > 0
+	span.SetAttributes(
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("oauth2_grant_exists", grant != nil),
+		attribute.Bool("oauth2_scope_changed", scopeChanged),
+	)
 
 	// Redirect if user already granted access and the application is confidential or trusted otherwise
 	// I.e. always require authorization for untrusted public clients as recommended by RFC 6749 Section 10.2
 	if (app.ConfidentialClient || app.SkipSecondaryAuthorization) && grant != nil && !scopeChanged {
 		code, err := grant.GenerateNewAuthorizationCode(ctx, form.RedirectURI, form.CodeChallenge, form.CodeChallengeMethod)
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			handleServerError(ctx, form.State, form.RedirectURI)
 			return
 		}
 		redirect, err := code.GenerateRedirectURI(form.State)
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			handleServerError(ctx, form.State, form.RedirectURI)
 			return
 		}
@@ -352,6 +386,7 @@ func AuthorizeOAuth(ctx *context.Context) {
 				log.Error("Unable to update nonce: %v", err)
 			}
 		}
+		outcome = "auto_approved"
 		ctx.Redirect(redirect.String())
 		return
 	}
@@ -375,18 +410,24 @@ func AuthorizeOAuth(ctx *context.Context) {
 	// TODO document SESSION <=> FORM
 	err = ctx.Session.Set("client_id", app.ClientID)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		handleServerError(ctx, form.State, form.RedirectURI)
 		log.Error(err.Error())
 		return
 	}
 	err = ctx.Session.Set("redirect_uri", form.RedirectURI)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		handleServerError(ctx, form.State, form.RedirectURI)
 		log.Error(err.Error())
 		return
 	}
 	err = ctx.Session.Set("state", form.State)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		handleServerError(ctx, form.State, form.RedirectURI)
 		log.Error(err.Error())
 		return
@@ -396,12 +437,23 @@ func AuthorizeOAuth(ctx *context.Context) {
 		// we'll tolerate errors here as they *should* get saved elsewhere
 		log.Error("Unable to save changes to the session: %v", err)
 	}
+	outcome = "consent_prompted"
 	ctx.HTML(http.StatusOK, tplGrantAccess)
 }
 
 // GrantApplicationOAuth manages the post request submitted when a user grants access to an application
 func GrantApplicationOAuth(ctx *context.Context) {
 	form := web.GetForm[*forms.GrantApplicationForm](ctx)
+	_, span := logika.Tracer.Start(ctx, "oauth2_grant", trace.WithAttributes(
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("oauth2_consent_given", form.Granted),
+		attribute.Bool("oauth2_session_matches", ctx.Session.Get("client_id") == form.ClientID && ctx.Session.Get("state") == form.State && ctx.Session.Get("redirect_uri") == form.RedirectURI),
+	))
+	outcome := "refused"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if !oauthDoerAuthorizePreCheck(ctx, form.State) {
 		return
 	}
@@ -423,17 +475,23 @@ func GrantApplicationOAuth(ctx *context.Context) {
 
 	app, err := auth.GetOAuth2ApplicationByClientID(ctx, form.ClientID)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		ctx.ServerError("GetOAuth2ApplicationByClientID", err)
 		return
 	}
 	grant, err := app.GetGrantByUserID(ctx, ctx.Doer.ID)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		handleServerError(ctx, form.State, form.RedirectURI)
 		return
 	}
 	if grant == nil {
 		grant, err = app.CreateGrant(ctx, ctx.Doer.ID, form.Scope)
 		if err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			handleAuthorizeError(ctx, AuthorizeError{
 				State:            form.State,
 				ErrorDescription: "cannot create grant for user",
@@ -445,6 +503,10 @@ func GrantApplicationOAuth(ctx *context.Context) {
 		audit.Record(ctx, audit_model.UserOAuth2ApplicationGrant, ctx.Doer, "oauth2_application", app.Name, "granted_scope", form.Scope)
 	} else if grant.Scope != form.Scope {
 		if err := auth.UpdateGrantScope(ctx, grant, form.Scope); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
+			outcome = "error"
+			logika.Fail(span, err)
 			handleServerError(ctx, form.State, form.RedirectURI)
 			return
 		}
@@ -463,14 +525,19 @@ func GrantApplicationOAuth(ctx *context.Context) {
 
 	code, err := grant.GenerateNewAuthorizationCode(ctx, form.RedirectURI, codeChallenge, codeChallengeMethod)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		handleServerError(ctx, form.State, form.RedirectURI)
 		return
 	}
 	redirect, err := code.GenerateRedirectURI(form.State)
 	if err != nil {
+		outcome = "error"
+		logika.Fail(span, err)
 		handleServerError(ctx, form.State, form.RedirectURI)
 		return
 	}
+	outcome = "granted"
 	ctx.Redirect(redirect.String(), http.StatusSeeOther)
 }
 
@@ -501,11 +568,20 @@ func OIDCKeys(ctx *context.Context) {
 // AccessTokenOAuth manages all access token requests by the client
 func AccessTokenOAuth(ctx *context.Context) {
 	form := *web.GetForm[*forms.AccessTokenForm](ctx)
+	_, span := logika.Tracer.Start(ctx, "oauth2_token", trace.WithAttributes(
+		attribute.String("oauth2_grant_type", form.GrantType),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	// if there is no ClientID or ClientSecret in the request body, fill these fields by the Authorization header and ensure the provided field matches the Authorization header
 	if form.ClientID == "" || form.ClientSecret == "" {
 		if authHeader := ctx.Req.Header.Get("Authorization"); authHeader != "" {
 			clientID, clientSecret, ok := parseClientSecretBasic(authHeader)
 			if !ok {
+				outcome = "refused_invalid_request"
 				handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 					ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidRequest,
 					ErrorDescription: "cannot parse basic auth header",
@@ -514,6 +590,7 @@ func AccessTokenOAuth(ctx *context.Context) {
 			}
 			// validate that any fields present in the form match the Basic auth header
 			if form.ClientID != "" && form.ClientID != clientID {
+				outcome = "refused_invalid_request"
 				handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 					ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidRequest,
 					ErrorDescription: "client_id in request body inconsistent with Authorization header",
@@ -522,6 +599,7 @@ func AccessTokenOAuth(ctx *context.Context) {
 			}
 			form.ClientID = clientID
 			if form.ClientSecret != "" && form.ClientSecret != clientSecret {
+				outcome = "refused_invalid_request"
 				handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 					ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidRequest,
 					ErrorDescription: "client_secret in request body inconsistent with Authorization header",
@@ -538,6 +616,8 @@ func AccessTokenOAuth(ctx *context.Context) {
 		var err error
 		clientKey, err = oauth2_provider.CreateJWTSigningKey(serverKey.SigningMethod().Alg(), []byte(form.ClientSecret))
 		if err != nil {
+			outcome = "error_signing_key"
+			logika.Fail(span, err)
 			handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 				ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidRequest,
 				ErrorDescription: "Error creating signing key",
@@ -548,10 +628,11 @@ func AccessTokenOAuth(ctx *context.Context) {
 
 	switch form.GrantType {
 	case "refresh_token":
-		handleRefreshToken(ctx, form, serverKey, clientKey)
+		outcome = handleRefreshToken(ctx, span, form, serverKey, clientKey)
 	case "authorization_code":
-		handleAuthorizationCode(ctx, form, serverKey, clientKey)
+		outcome = handleAuthorizationCode(ctx, span, form, serverKey, clientKey)
 	default:
+		outcome = "refused_unsupported_grant_type"
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeUnsupportedGrantType,
 			ErrorDescription: "Only refresh_token or authorization_code grant type is supported",
@@ -563,18 +644,24 @@ func isRefreshTokenUsed(grant *auth.OAuth2Grant, token *oauth2_provider.Token) b
 	return setting.OAuth2.InvalidateRefreshTokens && (grant.Counter != token.Counter || token.Counter == 0)
 }
 
-func handleRefreshToken(ctx *context.Context, form forms.AccessTokenForm, serverKey, clientKey oauth2_provider.JWTSigningKey) {
+func handleRefreshToken(ctx *context.Context, span trace.Span, form forms.AccessTokenForm, serverKey, clientKey oauth2_provider.JWTSigningKey) (outcome string) {
 	app, err := auth.GetOAuth2ApplicationByClientID(ctx, form.ClientID)
 	if err != nil {
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidClient,
 			ErrorDescription: fmt.Sprintf("cannot load client with client id: %q", form.ClientID),
 		})
-		return
+		return "refused_unknown_client"
 	}
+	secretValid := !app.ConfidentialClient || app.ValidateClientSecret([]byte(form.ClientSecret))
+	span.SetAttributes(
+		attribute.Int64("oauth2_application_id", app.ID),
+		attribute.Bool("oauth2_client_confidential", app.ConfidentialClient),
+		attribute.Bool("oauth2_client_secret_valid", secretValid),
+	)
 	// "The authorization server MUST ... require client authentication for confidential clients"
 	// https://datatracker.ietf.org/doc/html/rfc6749#section-6
-	if app.ConfidentialClient && !app.ValidateClientSecret([]byte(form.ClientSecret)) {
+	if !secretValid {
 		errorDescription := "invalid client secret"
 		if form.ClientSecret == "" {
 			errorDescription = "invalid empty client secret"
@@ -585,7 +672,7 @@ func handleRefreshToken(ctx *context.Context, form forms.AccessTokenForm, server
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidClient,
 			ErrorDescription: errorDescription,
 		})
-		return
+		return "refused_client_secret"
 	}
 
 	token, err := oauth2_provider.ParseToken(form.RefreshToken, serverKey)
@@ -594,7 +681,7 @@ func handleRefreshToken(ctx *context.Context, form forms.AccessTokenForm, server
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeUnauthorizedClient,
 			ErrorDescription: "unable to parse refresh token",
 		})
-		return
+		return "refused_token_unparsable"
 	}
 	// get grant before increasing counter
 	grant, err := auth.GetOAuth2GrantByID(ctx, token.GrantID)
@@ -603,43 +690,58 @@ func handleRefreshToken(ctx *context.Context, form forms.AccessTokenForm, server
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidGrant,
 			ErrorDescription: "grant does not exist",
 		})
-		return
+		return "refused_grant_missing"
 	}
+	span.SetAttributes(
+		attribute.Int64("oauth2_grant_id", grant.ID),
+		attribute.Int64("oauth2_grant_application_id", grant.ApplicationID),
+		attribute.Int64("user_id", grant.UserID),
+	)
 	if grant.ApplicationID != app.ID {
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidGrant,
 			ErrorDescription: "refresh token belongs to a different client",
 		})
-		return
+		return "refused_grant_other_client"
 	}
 
 	// check if token got already used
-	if isRefreshTokenUsed(grant, token) {
+	reused := isRefreshTokenUsed(grant, token)
+	span.SetAttributes(attribute.Bool("oauth2_refresh_token_reused", reused))
+	if reused {
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeUnauthorizedClient,
 			ErrorDescription: "token was already used",
 		})
 		log.Warn("A client tried to use a refresh token for grant_id = %d was used twice!", grant.ID)
-		return
+		return "refused_token_reused"
 	}
 	accessToken, tokenErr := oauth2_provider.NewAccessTokenResponse(ctx, grant, serverKey, clientKey)
 	if tokenErr != nil {
+		logika.Fail(span, errors.New(tokenErr.ErrorDescription))
 		handleAccessTokenError(ctx, *tokenErr)
-		return
+		return "error_token_issue"
 	}
 	ctx.JSON(http.StatusOK, accessToken)
+	return "issued"
 }
 
-func handleAuthorizationCode(ctx *context.Context, form forms.AccessTokenForm, serverKey, clientKey oauth2_provider.JWTSigningKey) {
+func handleAuthorizationCode(ctx *context.Context, span trace.Span, form forms.AccessTokenForm, serverKey, clientKey oauth2_provider.JWTSigningKey) (outcome string) {
 	app, err := auth.GetOAuth2ApplicationByClientID(ctx, form.ClientID)
 	if err != nil {
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidClient,
 			ErrorDescription: fmt.Sprintf("cannot load client with client id: '%s'", form.ClientID),
 		})
-		return
+		return "refused_unknown_client"
 	}
-	if app.ConfidentialClient && !app.ValidateClientSecret([]byte(form.ClientSecret)) {
+	secretValid := !app.ConfidentialClient || app.ValidateClientSecret([]byte(form.ClientSecret))
+	span.SetAttributes(
+		attribute.Int64("oauth2_application_id", app.ID),
+		attribute.Bool("oauth2_client_confidential", app.ConfidentialClient),
+		attribute.Bool("oauth2_client_secret_valid", secretValid),
+	)
+	if !secretValid {
 		errorDescription := "invalid client secret"
 		if form.ClientSecret == "" {
 			errorDescription = "invalid empty client secret"
@@ -648,14 +750,16 @@ func handleAuthorizationCode(ctx *context.Context, form forms.AccessTokenForm, s
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeUnauthorizedClient,
 			ErrorDescription: errorDescription,
 		})
-		return
+		return "refused_client_secret"
 	}
-	if form.RedirectURI != "" && !app.ContainsRedirectURI(form.RedirectURI) {
+	redirectOK := form.RedirectURI == "" || app.ContainsRedirectURI(form.RedirectURI)
+	span.SetAttributes(attribute.Bool("oauth2_redirect_uri_registered", redirectOK))
+	if !redirectOK {
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeUnauthorizedClient,
 			ErrorDescription: "unexpected redirect URI",
 		})
-		return
+		return "refused_redirect_uri"
 	}
 	authorizationCode, err := auth.GetOAuth2AuthorizationByCode(ctx, form.Code)
 	if err != nil || authorizationCode == nil {
@@ -663,30 +767,40 @@ func handleAuthorizationCode(ctx *context.Context, form forms.AccessTokenForm, s
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeUnauthorizedClient,
 			ErrorDescription: "client is not authorized",
 		})
-		return
+		return "refused_code_unknown"
 	}
-	if authorizationCode.IsExpired() {
+	expired := authorizationCode.IsExpired()
+	span.SetAttributes(
+		attribute.Int64("oauth2_grant_id", authorizationCode.Grant.ID),
+		attribute.Int64("oauth2_grant_application_id", authorizationCode.Grant.ApplicationID),
+		attribute.Int64("user_id", authorizationCode.Grant.UserID),
+		attribute.Bool("oauth2_code_expired", expired),
+		attribute.Int64("oauth2_code_id", authorizationCode.ID),
+	)
+	if expired {
 		_ = authorizationCode.Invalidate(ctx)
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidGrant,
 			ErrorDescription: "authorization code expired",
 		})
-		return
+		return "refused_code_expired"
 	}
 	// check if code verifier authorizes the client, PKCE support
-	if !authorizationCode.ValidateCodeChallenge(form.CodeVerifier) {
+	pkceOK := authorizationCode.ValidateCodeChallenge(form.CodeVerifier)
+	span.SetAttributes(attribute.Bool("oauth2_pkce_valid", pkceOK))
+	if !pkceOK {
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeUnauthorizedClient,
 			ErrorDescription: "failed PKCE code challenge",
 		})
-		return
+		return "refused_pkce"
 	}
 	if authorizationCode.RedirectURI != "" && form.RedirectURI != authorizationCode.RedirectURI {
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidGrant,
 			ErrorDescription: "redirect_uri differs from the original authorization request",
 		})
-		return
+		return "refused_redirect_uri"
 	}
 	// check if granted for this application
 	if authorizationCode.Grant.ApplicationID != app.ID {
@@ -694,29 +808,35 @@ func handleAuthorizationCode(ctx *context.Context, form forms.AccessTokenForm, s
 			ErrorCode:        oauth2_provider.AccessTokenErrorCodeInvalidGrant,
 			ErrorDescription: "invalid grant",
 		})
-		return
+		return "refused_grant_other_client"
 	}
 	// remove token from database to deny duplicate usage
 	if err := authorizationCode.Invalidate(ctx); err != nil {
 		errDescription := "cannot process your request"
 		errCode := oauth2_provider.AccessTokenErrorCodeInvalidRequest
+		outcome = "error_code_invalidate"
 		if errors.Is(err, auth.ErrOAuth2AuthorizationCodeInvalidated) {
 			errDescription = "authorization code already used"
 			errCode = oauth2_provider.AccessTokenErrorCodeInvalidGrant
+			outcome = "refused_code_reused"
+		} else {
+			logika.Fail(span, err)
 		}
 		handleAccessTokenError(ctx, oauth2_provider.AccessTokenError{
 			ErrorCode:        errCode,
 			ErrorDescription: errDescription,
 		})
-		return
+		return outcome
 	}
 	resp, tokenErr := oauth2_provider.NewAccessTokenResponse(ctx, authorizationCode.Grant, serverKey, clientKey)
 	if tokenErr != nil {
+		logika.Fail(span, errors.New(tokenErr.ErrorDescription))
 		handleAccessTokenError(ctx, *tokenErr)
-		return
+		return "error_token_issue"
 	}
 	// send successful response
 	ctx.JSON(http.StatusOK, resp)
+	return "issued"
 }
 
 func handleAccessTokenError(ctx *context.Context, acErr oauth2_provider.AccessTokenError) {

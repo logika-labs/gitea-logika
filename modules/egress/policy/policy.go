@@ -13,9 +13,15 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"gitea.dev/modules/logika"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Mode uint8
@@ -106,13 +112,57 @@ func (p *Policy) notAllowedError(target string) error {
 	return fmt.Errorf("%s can only call allowed HTTP servers (check your %s setting), deny '%s'", p.usage, p.allowKey, target)
 }
 
-func (p *Policy) checkAddr(host string, ip netip.AddrPort) error {
+func (p *Policy) checkAddr(host string, ip netip.AddrPort) (err error) {
 	ip = netip.AddrPortFrom(ip.Addr().Unmap(), ip.Port())
 	class := classifyAddr(ip.Addr())
+	mode := "lax"
+	if p.mode == Strict {
+		mode = "strict"
+	}
+	_, span := logika.Tracer.Start(context.Background(), "egress_check", trace.WithAttributes(
+		attribute.String("egress_usage", p.usage), attribute.String("egress_mode", mode),
+		attribute.String("egress_host", host), attribute.String("egress_ip", ip.Addr().String()),
+		attribute.Int64("egress_port", int64(ip.Port())), attribute.String("egress_addr_class", class.String()),
+		attribute.Bool("egress_local_needs_ip_allow", p.localNeedsIPAllow)))
+	defer func() {
+		span.SetAttributes(attribute.String("egress_outcome", egressOutcome(class, err, p)))
+		span.End()
+	}()
+	blocked := p.block.MatchHostname(host, ip.Port()) || p.block.MatchIPAddr(ip)
+	span.SetAttributes(attribute.Bool("egress_block_matched", blocked),
+		attribute.Bool("egress_allow_ip_matched", p.allow.MatchIPAddr(ip)),
+		attribute.Bool("egress_allow_host_matched", p.allow.MatchHostname(host, ip.Port())))
 	if class == classReserved {
 		return fmt.Errorf("%s can not call reserved addresses, deny '%s'", p.usage, denyTarget(host, ip))
 	}
 	return p.gate(host, ip, class)
+}
+
+// egressOutcome names why a check ended, from the error it returned.
+func egressOutcome(class addrClass, err error, p *Policy) string {
+	switch {
+	case err == nil:
+		return "allowed"
+	case class == classReserved:
+		return "denied_reserved"
+	case strings.Contains(err.Error(), "blocked HTTP servers"):
+		return "denied_blocked"
+	case p.mode == Strict:
+		return "denied_not_allowed"
+	default:
+		return "denied_needs_allow"
+	}
+}
+
+func (c addrClass) String() string {
+	switch c {
+	case classPublic:
+		return "public"
+	case classRestricted:
+		return "restricted"
+	default:
+		return "reserved"
+	}
 }
 
 // gate enforces the deny list, then the allow list, lax mode exempts public and unresolved targets, the dial-time check classifies the resolved address

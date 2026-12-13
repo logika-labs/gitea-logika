@@ -75,6 +75,7 @@ import (
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/reqctx"
 	"gitea.dev/modules/setting"
@@ -85,6 +86,10 @@ import (
 	web_types "gitea.dev/modules/web/types"
 	actions_service "gitea.dev/services/actions"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const artifactRouteBase = "/_apis/pipelines/workflows/{run_id}/artifacts"
@@ -138,15 +143,57 @@ func newArtifactContext(resp http.ResponseWriter, req *http.Request) *ArtifactCo
 	return ctx
 }
 
+// artifactRequest is the actions_artifact_request span of one artifact API call: who it was made as, and how it ended.
+type artifactRequest struct {
+	span    trace.Span
+	outcome string
+}
+
+func startArtifactRequest(ctx *ArtifactContext, api string) *artifactRequest {
+	spanCtx, span := logika.Tracer.Start(ctx, "actions_artifact_request", trace.WithAttributes(
+		attribute.String("actions_artifact_api", api),
+		attribute.String("actions_http_method", ctx.Req.Method),
+	))
+	ctx.Req = ctx.Req.WithContext(spanCtx)
+	return &artifactRequest{span: span, outcome: "served"}
+}
+
+func (r *artifactRequest) end(ctx *ArtifactContext) {
+	status := ctx.Resp.WrittenStatus()
+	if status == 0 {
+		status = http.StatusOK
+	}
+	r.span.SetAttributes(attribute.Int("actions_http_status", status))
+	if r.outcome == "served" {
+		switch {
+		case status >= 500:
+			r.outcome = "failed"
+			r.span.SetStatus(codes.Error, http.StatusText(status))
+		case status >= 400:
+			r.outcome = "refused_request"
+		}
+	}
+	r.span.SetAttributes(attribute.String("outcome", r.outcome))
+	r.span.End()
+}
+
 func ArtifactContexter() func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			ctx := newArtifactContext(resp, req)
+			api := "v3"
+			if strings.Contains(req.URL.Path, ArtifactV4RouteBase) {
+				api = "v4"
+			}
+			reqSpan := startArtifactRequest(ctx, api)
+			defer reqSpan.end(ctx)
 
 			// action task call server api with Bearer ACTIONS_RUNTIME_TOKEN
 			// we should verify the ACTIONS_RUNTIME_TOKEN
 			authHeader := req.Header.Get("Authorization")
+			reqSpan.span.SetAttributes(attribute.Bool("actions_artifact_bearer_given", strings.HasPrefix(authHeader, "Bearer ")))
 			if len(authHeader) == 0 || !strings.HasPrefix(authHeader, "Bearer ") {
+				reqSpan.outcome = "refused_no_bearer"
 				ctx.HTTPError(http.StatusUnauthorized, "Bad authorization header")
 				return
 			}
@@ -158,11 +205,15 @@ func ArtifactContexter() func(next http.Handler) http.Handler {
 			if err == nil {
 				task, err = actions.GetTaskByID(req.Context(), tID)
 				if err != nil {
+					reqSpan.outcome = "failed"
+					logika.Fail(reqSpan.span, err)
 					log.Error("Error runner api getting task by ID: %v", err)
 					ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task by ID")
 					return
 				}
 				if task.Status != actions.StatusRunning {
+					reqSpan.outcome = "refused_task_not_running"
+					reqSpan.span.SetAttributes(attribute.Int64("actions_task_id", task.ID), attribute.String("actions_task_status", task.Status.String()))
 					log.Error("Error runner api getting task: task is not running")
 					ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task: task is not running")
 					return
@@ -173,6 +224,7 @@ func ArtifactContexter() func(next http.Handler) http.Handler {
 
 				task, err = actions.GetRunningTaskByToken(req.Context(), authToken)
 				if err != nil {
+					reqSpan.outcome = "refused_task_token"
 					log.Error("Error runner api getting task: %v", err)
 					ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task")
 					return
@@ -180,10 +232,17 @@ func ArtifactContexter() func(next http.Handler) http.Handler {
 			}
 
 			if err := task.LoadJob(req.Context()); err != nil {
+				reqSpan.outcome = "failed"
+				logika.Fail(reqSpan.span, err)
 				log.Error("Error runner api getting job: %v", err)
 				ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting job")
 				return
 			}
+			reqSpan.span.SetAttributes(
+				attribute.Int64("actions_task_id", task.ID),
+				attribute.Int64("actions_run_id", task.Job.RunID),
+				attribute.String("actions_task_status", task.Status.String()),
+			)
 
 			ctx.ActionTask = task
 			next.ServeHTTP(ctx.Resp, ctx.Req)

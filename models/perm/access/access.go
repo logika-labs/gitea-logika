@@ -13,9 +13,12 @@ import (
 	"gitea.dev/models/perm"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -89,6 +92,19 @@ func updateUserAccess(accessMap map[int64]*userAccess, user *user_model.User, mo
 // with existing records. It minimizes DB operations by performing selective inserts, updates, and deletes
 // instead of removing all existing records and re-adding them.
 func refreshAccesses(ctx context.Context, repo *repo_model.Repository, accessMap map[int64]*userAccess) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_access_refresh", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("access_refresh_scope", "repo"),
+		attribute.Int("access_users_wanted", len(accessMap)),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	minModeToKeep := perm.AccessModeRead
 	if err := repo.LoadOwner(ctx); err != nil {
 		return fmt.Errorf("LoadOwner: %w", err)
@@ -159,6 +175,18 @@ func refreshAccesses(ctx context.Context, repo *repo_model.Repository, accessMap
 		}
 	}
 
+	after, err := db.GetEngine(ctx).Where(builder.Eq{"repo_id": repo.ID}).Count(&Access{})
+	if err != nil {
+		return fmt.Errorf("count accesses: %w", err)
+	}
+	span.SetAttributes(
+		attribute.Int("access_rows_before", len(existingAccesses)),
+		attribute.Int("access_rows_inserted", len(toInsert)),
+		attribute.Int("access_rows_updated", len(toUpdate)),
+		attribute.Int("access_rows_deleted", len(toDelete)),
+		attribute.Int64("access_rows_after", after),
+	)
+	outcome = "refreshed"
 	return nil
 }
 
@@ -225,6 +253,20 @@ func RecalculateTeamAccesses(ctx context.Context, repo *repo_model.Repository, i
 // RecalculateUserAccess recalculates new access for a single user
 // Usable if we know access only affected one user
 func RecalculateUserAccess(ctx context.Context, repo *repo_model.Repository, uid int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_access_refresh", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("access_refresh_scope", "user"),
+		attribute.Int64("user_id", uid),
+		attribute.Int("access_users_wanted", 1),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	minMode := perm.AccessModeRead
 	if !repo.IsPrivate {
 		minMode = perm.AccessModeWrite
@@ -262,13 +304,29 @@ func RecalculateUserAccess(ctx context.Context, repo *repo_model.Repository, uid
 	}
 
 	// Delete old user accesses and insert new one for repository.
-	if _, err = e.Delete(&Access{RepoID: repo.ID, UserID: uid}); err != nil {
+	deleted, err := e.Delete(&Access{RepoID: repo.ID, UserID: uid})
+	if err != nil {
 		return fmt.Errorf("delete old user accesses: %w", err)
-	} else if accessMode >= minMode {
+	}
+	var inserted int
+	if accessMode >= minMode {
 		if err = db.Insert(ctx, &Access{RepoID: repo.ID, UserID: uid, Mode: accessMode}); err != nil {
 			return fmt.Errorf("insert new user accesses: %w", err)
 		}
+		inserted = 1
 	}
+	remaining, err := e.Where("repo_id = ? AND user_id = ?", repo.ID, uid).Count(&Access{})
+	if err != nil {
+		return fmt.Errorf("count user accesses: %w", err)
+	}
+	span.SetAttributes(
+		attribute.Int("access_user_mode_wanted", int(accessMode)),
+		attribute.Int("access_user_mode_min_kept", int(minMode)),
+		attribute.Int("access_rows_inserted", inserted),
+		attribute.Int64("access_rows_deleted", deleted),
+		attribute.Int64("access_user_rows_after", remaining),
+	)
+	outcome = "refreshed"
 	return nil
 }
 

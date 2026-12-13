@@ -18,10 +18,13 @@ import (
 
 	"gitea.dev/models/db"
 	"gitea.dev/modules/container"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
 	"xorm.io/builder"
@@ -231,7 +234,15 @@ func (app *OAuth2Application) GenerateClientSecret(ctx context.Context) (string,
 
 // ValidateClientSecret validates the given secret by the hash saved in database
 func (app *OAuth2Application) ValidateClientSecret(secret []byte) bool {
-	return bcrypt.CompareHashAndPassword([]byte(app.ClientSecret), secret) == nil
+	_, span := logika.Tracer.Start(context.Background(), "oauth2_client_secret_check", trace.WithAttributes(
+		attribute.Int64("oauth2_application_id", app.ID),
+		attribute.Int("oauth2_client_secret_length", len(secret)),
+		attribute.Bool("oauth2_application_has_secret", app.ClientSecret != ""),
+	))
+	defer span.End()
+	ok := bcrypt.CompareHashAndPassword([]byte(app.ClientSecret), secret) == nil
+	span.SetAttributes(attribute.String("outcome", util.Iif(ok, "accepted", "refused_wrong_secret")))
+	return ok
 }
 
 // GetGrantByUserID returns a OAuth2Grant by its user and application ID
@@ -441,14 +452,30 @@ func (code *OAuth2AuthorizationCode) GenerateRedirectURI(state string) (*url.URL
 }
 
 // Invalidate deletes the auth code from the database to invalidate this code
-func (code *OAuth2AuthorizationCode) Invalidate(ctx context.Context) error {
+func (code *OAuth2AuthorizationCode) Invalidate(ctx context.Context) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "oauth2_code_redeem", trace.WithAttributes(
+		attribute.Int64("oauth2_code_id", code.ID),
+		attribute.Int64("oauth2_grant_id", code.GrantID),
+		attribute.Bool("oauth2_code_expired", code.IsExpired()),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	affected, err := db.GetEngine(ctx).ID(code.ID).NoAutoCondition().Delete(code)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("oauth2_code_rows_deleted", affected))
 	if affected == 0 {
+		outcome = "refused_already_used"
 		return ErrOAuth2AuthorizationCodeInvalidated
 	}
+	outcome = "invalidated"
 	return nil
 }
 
@@ -469,17 +496,32 @@ func deriveCodeChallenge(method, verifier string) (string, bool) {
 
 // ValidateCodeChallenge validates the given verifier against the saved code challenge. This is part of the PKCE implementation.
 func (code *OAuth2AuthorizationCode) ValidateCodeChallenge(verifier string) bool {
-	if !code.requiresCodeVerifier() {
-		return true
-	}
-	if verifier == "" || code.CodeChallengeMethod == "" {
-		return false
-	}
-	expectedChallenge, ok := deriveCodeChallenge(code.CodeChallengeMethod, verifier)
-	if !ok {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(expectedChallenge), []byte(code.CodeChallenge)) == 1
+	_, span := logika.Tracer.Start(context.Background(), "oauth2_pkce_check", trace.WithAttributes(
+		attribute.Int64("oauth2_code_id", code.ID),
+		attribute.Bool("oauth2_pkce_required", code.requiresCodeVerifier()),
+		attribute.Int("oauth2_pkce_verifier_length", len(verifier)),
+		attribute.String("oauth2_pkce_method", code.CodeChallengeMethod),
+	))
+	defer span.End()
+	accepted, outcome := func() (bool, string) {
+		if !code.requiresCodeVerifier() {
+			return true, "accepted_not_required"
+		}
+		if verifier == "" || code.CodeChallengeMethod == "" {
+			return false, "refused_verifier_missing"
+		}
+		expectedChallenge, ok := deriveCodeChallenge(code.CodeChallengeMethod, verifier)
+		if !ok {
+			return false, "refused_method_unknown"
+		}
+		if subtle.ConstantTimeCompare([]byte(expectedChallenge), []byte(code.CodeChallenge)) != 1 {
+			return false, "refused_challenge_mismatch"
+		}
+		span.SetAttributes(attribute.Bool("oauth2_pkce_challenge_matched", true))
+		return true, "accepted"
+	}()
+	span.SetAttributes(attribute.String("outcome", outcome))
+	return accepted
 }
 
 // GetOAuth2AuthorizationByCode returns an authorization by its code

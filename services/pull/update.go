@@ -18,13 +18,39 @@ import (
 	"gitea.dev/modules/globallock"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Update updates pull request with base branch.
-func Update(pr *issues_model.PullRequest, doer *user_model.User, message string, rebase bool) error {
+func Update(pr *issues_model.PullRequest, doer *user_model.User, message string, rebase bool) (retErr error) {
 	ctx := graceful.GetManager().HammerContext() // don't abort the git operation even if the user's request is canceled
+	updateStyle := "merge"
+	if rebase {
+		updateStyle = "rebase"
+	}
+	ctx, span := logika.Tracer.Start(ctx, "pull_update_head", trace.WithAttributes(
+		attribute.Int64("pull_request_id", pr.ID),
+		attribute.Int64("actor_user_id", doer.ID),
+		attribute.String("pull_update_style", updateStyle),
+		attribute.Bool("pull_agit_flow", pr.Flow == issues_model.PullRequestFlowAGit),
+	))
+	outcome := "updated"
+	defer func() {
+		if retErr != nil && outcome == "updated" {
+			outcome = pullMergeFailureOutcome(retErr)
+			if outcome == "error" {
+				logika.Fail(span, retErr)
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if pr.Flow == issues_model.PullRequestFlowAGit {
 		// TODO: update of agit flow pull request's head branch is unsupported
+		outcome = "refused_agit_flow"
 		return errors.New("update of agit flow pull request's head branch is unsupported")
 	}
 
@@ -45,7 +71,10 @@ func Update(pr *issues_model.PullRequest, doer *user_model.User, message string,
 		diffCount, err := git.GetDivergingCommits(ctx, pr.BaseRepo, pr.BaseBranch, pr.GetGitHeadRefName())
 		if err != nil {
 			return err
-		} else if diffCount.Behind == 0 {
+		}
+		span.SetAttributes(attribute.Int("pull_update_commits_behind", diffCount.Behind))
+		if diffCount.Behind == 0 {
+			outcome = "refused_up_to_date"
 			return fmt.Errorf("HeadBranch of PR %d is up to date", pr.Index)
 		}
 	}

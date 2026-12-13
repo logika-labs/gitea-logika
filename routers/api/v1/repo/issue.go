@@ -7,6 +7,8 @@ package repo
 import (
 	"errors"
 	"fmt"
+	"gitea.dev/modules/logika"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strconv"
 	"strings"
@@ -947,7 +949,19 @@ func UpdateIssueDeadline(ctx *context.APIContext) {
 }
 
 func closeOrReopenIssue(ctx *context.APIContext, issue *issues_model.Issue, state api.StateType) {
+	outcome := "unchanged"
+	span := utils.StartAction(ctx, "api_issue_state_change",
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull_request", issue.IsPull),
+		attribute.String("state_requested", string(state)),
+		attribute.Bool("issue_was_closed", issue.IsClosed))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if state != api.StateOpen && state != api.StateClosed {
+		outcome = "refused_unknown_state"
 		ctx.APIError(http.StatusPreconditionFailed, fmt.Sprintf("unknown state: %s", state))
 		return
 	}
@@ -955,17 +969,24 @@ func closeOrReopenIssue(ctx *context.APIContext, issue *issues_model.Issue, stat
 	if state == api.StateClosed && !issue.IsClosed {
 		if err := issue_service.CloseIssue(ctx, issue, ctx.Doer, ""); err != nil {
 			if issues_model.IsErrDependenciesLeft(err) {
+				outcome = "refused_dependencies_left"
 				ctx.APIError(http.StatusPreconditionFailed, "cannot close this issue or pull request because it still has open dependencies")
 				return
 			}
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.APIErrorInternal(err)
 			return
 		}
+		outcome = "closed"
 	} else if state == api.StateOpen && issue.IsClosed {
 		if err := issue_service.ReopenIssue(ctx, issue, ctx.Doer, ""); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			ctx.APIErrorInternal(err)
 			return
 		}
+		outcome = "reopened"
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	packages_model "gitea.dev/models/packages"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	packages_module "gitea.dev/modules/packages"
 	packages_service "gitea.dev/services/packages"
@@ -21,6 +22,9 @@ import (
 	container_service "gitea.dev/services/packages/container"
 	debian_service "gitea.dev/services/packages/debian"
 	rpm_service "gitea.dev/services/packages/rpm"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // CleanupTask executes cleanup rules and cleanup expired package data
@@ -32,27 +36,30 @@ func CleanupTask(ctx context.Context, olderThan time.Duration) error {
 	return CleanupExpiredData(ctx, olderThan)
 }
 
-func executeCleanupOneRulePackage(ctx context.Context, pcr *packages_model.PackageCleanupRule, p *packages_model.Package) (versionDeleted bool, err error) {
-	olderThan := time.Now().AddDate(0, 0, -pcr.RemoveDays)
+func executeCleanupOneRulePackage(ctx context.Context, pcr *packages_model.PackageCleanupRule, p *packages_model.Package) (versionsDeleted int, err error) {
+	now := time.Now()
+	olderThan := now.AddDate(0, 0, -pcr.RemoveDays)
 	pvs, _, err := packages_model.SearchVersions(ctx, &packages_model.PackageSearchOptions{
 		PackageID:  p.ID,
 		IsInternal: optional.Some(false),
 		Sort:       packages_model.SortCreatedDesc,
 	})
 	if err != nil {
-		return false, fmt.Errorf("CleanupRule [%d]: SearchVersions failed: %w", pcr.ID, err)
+		return 0, fmt.Errorf("CleanupRule [%d]: SearchVersions failed: %w", pcr.ID, err)
 	}
+	firstRank := 0
 	if pcr.KeepCount > 0 {
 		if pcr.KeepCount < len(pvs) {
+			firstRank = pcr.KeepCount
 			pvs = pvs[pcr.KeepCount:]
 		} else {
 			pvs = nil
 		}
 	}
-	for _, pv := range pvs {
+	for i, pv := range pvs {
 		if pcr.Type == packages_model.TypeContainer {
 			if skip, err := container_service.ShouldBeSkipped(ctx, pcr, p, pv); err != nil {
-				return false, fmt.Errorf("CleanupRule [%d]: container.ShouldBeSkipped failed: %w", pcr.ID, err)
+				return versionsDeleted, fmt.Errorf("CleanupRule [%d]: container.ShouldBeSkipped failed: %w", pcr.ID, err)
 			} else if skip {
 				log.Debug("Rule[%d]: keep '%s/%s' (container)", pcr.ID, p.Name, pv.Version)
 				continue
@@ -75,16 +82,22 @@ func executeCleanupOneRulePackage(ctx context.Context, pcr *packages_model.Packa
 			continue
 		}
 		log.Debug("Rule[%d]: remove '%s/%s'", pcr.ID, p.Name, pv.Version)
-		if err := packages_service.DeletePackageVersionAndReferences(ctx, pv); err != nil {
-			log.Error("CleanupRule [%d]: DeletePackageVersionAndReferences failed: %v", pcr.ID, err)
+		errDelete := packages_service.DeletePackageVersionAndReferences(ctx, pv)
+		recordVersionDeletion(ctx, pcr, p, pv, firstRank+i, now, toMatch, errDelete)
+		if errDelete != nil {
+			log.Error("CleanupRule [%d]: DeletePackageVersionAndReferences failed: %v", pcr.ID, errDelete)
 			continue
 		}
-		versionDeleted = true
+		versionsDeleted++
 	}
-	return versionDeleted, nil
+	return versionsDeleted, nil
 }
 
-func executeCleanupOneRule(ctx context.Context, pcr *packages_model.PackageCleanupRule) error {
+func executeCleanupOneRule(ctx context.Context, pcr *packages_model.PackageCleanupRule) (err error) {
+	ctx, span := startRuleSpan(ctx, pcr)
+	packagesFailed, versionsDeletedTotal := 0, 0
+	defer func() { endRuleSpan(span, err, packagesFailed, versionsDeletedTotal) }()
+
 	if err := pcr.CompiledPattern(); err != nil {
 		return fmt.Errorf("CleanupRule [%d]: CompilePattern failed: %w", pcr.ID, err)
 	}
@@ -95,18 +108,22 @@ func executeCleanupOneRule(ctx context.Context, pcr *packages_model.PackageClean
 	}
 
 	anyVersionDeleted := false
+	span.SetAttributes(attribute.Int("package_cleanup_packages", len(packages)))
 	for _, p := range packages {
-		versionDeleted := false
+		versionsDeleted := 0
 		err = db.WithTx(ctx, func(ctx context.Context) (err error) {
-			versionDeleted, err = executeCleanupOneRulePackage(ctx, pcr, p)
+			versionsDeleted, err = executeCleanupOneRulePackage(ctx, pcr, p)
 			return err
 		})
 		if err != nil {
 			log.Error("CleanupRule [%d]: executeCleanupOneRulePackage(%d) failed: %v", pcr.ID, p.ID, err)
+			logika.Fail(span, err)
+			packagesFailed++
 			continue
 		}
-		anyVersionDeleted = anyVersionDeleted || versionDeleted
-		if versionDeleted {
+		versionsDeletedTotal += versionsDeleted
+		anyVersionDeleted = anyVersionDeleted || versionsDeleted > 0
+		if versionsDeleted > 0 {
 			if pcr.Type == packages_model.TypeCargo {
 				owner, err := user_model.GetUserByID(ctx, pcr.OwnerID)
 				if err != nil {
@@ -164,8 +181,29 @@ func ExecuteCleanupRules(ctx context.Context) error {
 	})
 }
 
-func CleanupExpiredData(ctx context.Context, olderThan time.Duration) error {
-	pbs := make([]*packages_model.PackageBlob, 0, 100)
+func CleanupExpiredData(ctx context.Context, olderThan time.Duration) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "package_cleanup_expired", trace.WithAttributes(
+		attribute.Float64("package_cleanup_older_than_hours", olderThan.Hours()),
+	))
+	packagesRemoved, storeDeleted, storeFailed := 0, 0, 0
+	var pbs []*packages_model.PackageBlob
+	defer func() {
+		outcome := "completed"
+		if err != nil {
+			logika.Fail(span, err)
+			outcome = "failed"
+		} else if storeFailed > 0 {
+			outcome = "completed_with_failures"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("package_cleanup_unreferenced_packages_removed", packagesRemoved),
+			attribute.Int("package_cleanup_blobs_found", len(pbs)),
+			attribute.Int("package_cleanup_blobs_store_deleted", storeDeleted),
+			attribute.Int("package_cleanup_blobs_store_failed", storeFailed),
+		)
+		span.End()
+	}()
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		if err := container_service.Cleanup(ctx, olderThan); err != nil {
 			return err
@@ -182,6 +220,7 @@ func CleanupExpiredData(ctx context.Context, olderThan time.Duration) error {
 			if err := packages_model.DeletePackageByID(ctx, p.ID); err != nil {
 				return err
 			}
+			packagesRemoved++
 		}
 
 		// HINT: PACKAGE-DEFER-STORAGE-DELETE: Handle blob deletion for package storage
@@ -204,7 +243,11 @@ func CleanupExpiredData(ctx context.Context, olderThan time.Duration) error {
 	for _, pb := range pbs {
 		if err := contentStore.Delete(packages_module.BlobHash256Key(pb.HashSHA256)); err != nil {
 			log.Error("Error deleting package blob [%v]: %v", pb.ID, err)
+			logika.Fail(span, err)
+			storeFailed++
+			continue
 		}
+		storeDeleted++
 	}
 
 	return nil

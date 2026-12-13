@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
@@ -17,6 +20,7 @@ import (
 	"gitea.dev/modules/glob"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
@@ -133,16 +137,24 @@ func checkBranchFilter(branchFilter string, ref git.RefName) bool {
 // Unlike PrepareWebhook, it ignores event subscriptions and branch filters so the
 // Test Push Event control can verify delivery even when those gates would suppress
 // a real event.
-func PrepareTestWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) error {
+func PrepareTestWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) (err error) {
+	ctx, span := startPrepareSpan(ctx, w, event, p, true)
+	outcome, taskID := "skipped_disabled", int64(0)
+	defer func() { endPrepareSpan(span, outcome, taskID) }()
+
 	if setting.DisableWebhooks {
 		return nil
 	}
 
+	outcome = "failed_payload"
 	payload, err := p.JSONPayload()
 	if err != nil {
-		return fmt.Errorf("JSONPayload for %s: %w", event, err)
+		err = fmt.Errorf("JSONPayload for %s: %w", event, err)
+		logika.Fail(span, err)
+		return err
 	}
 
+	outcome = "failed_create_task"
 	task, err := webhook_model.CreateHookTask(ctx, &webhook_model.HookTask{
 		HookID:         w.ID,
 		PayloadContent: string(payload),
@@ -150,23 +162,67 @@ func PrepareTestWebhook(ctx context.Context, w *webhook_model.Webhook, event web
 		PayloadVersion: 2,
 	})
 	if err != nil {
-		return fmt.Errorf("CreateHookTask for %s: %w", event, err)
+		err = fmt.Errorf("CreateHookTask for %s: %w", event, err)
+		logika.Fail(span, err)
+		return err
 	}
+	taskID = task.ID
 
-	return enqueueHookTask(task.ID)
+	outcome = "failed_enqueue"
+	if err = enqueueHookTask(task.ID); err != nil {
+		logika.Fail(span, err)
+		return err
+	}
+	outcome = "queued"
+	return nil
+}
+
+func startPrepareSpan(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader, isTest bool) (context.Context, trace.Span) {
+	attrs := []attribute.KeyValue{
+		attribute.Int64("webhook_id", w.ID),
+		attribute.String("webhook_type", string(w.Type)),
+		attribute.String("webhook_event_type", string(event)),
+		attribute.Bool("webhook_is_test", isTest),
+		attribute.Bool("webhook_subscribed", w.HasEvent(event)),
+		attribute.String("webhook_branch_filter", w.BranchFilter),
+		attribute.String("webhook_payload_ref", string(getPayloadRef(p))),
+	}
+	if pushEvent, ok := p.(*api.PushPayload); ok {
+		attrs = append(attrs, attribute.Int("webhook_payload_commits", len(pushEvent.Commits)))
+	}
+	return logika.Tracer.Start(ctx, "webhook_prepare", trace.WithAttributes(attrs...))
+}
+
+func endPrepareSpan(span trace.Span, outcome string, taskID int64) {
+	span.SetAttributes(attribute.String("outcome", outcome))
+	if taskID != 0 {
+		span.SetAttributes(attribute.Int64("webhook_task_id", taskID))
+	}
+	span.End()
 }
 
 // PrepareWebhook creates a hook task and enqueues it for processing.
 // The payload is saved as-is. The adjustments depending on the webhook type happen
 // right before delivery, in the [Deliver] method.
 func PrepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) error {
+	_, err := prepareWebhook(ctx, w, event, p)
+	return err
+}
+
+func prepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) (outcome string, err error) {
+	ctx, span := startPrepareSpan(ctx, w, event, p, false)
+	outcome = "skipped_disabled"
+	taskID := int64(0)
+	defer func() { endPrepareSpan(span, outcome, taskID) }()
+
 	// Skip sending if webhooks are disabled.
 	if setting.DisableWebhooks {
-		return nil
+		return outcome, nil
 	}
 
+	outcome = "skipped_event"
 	if !w.HasEvent(event) {
-		return nil
+		return outcome, nil
 	}
 
 	// Avoid sending "0 new commits" to non-integration relevant webhooks (e.g. slack, discord, etc.).
@@ -174,22 +230,28 @@ func PrepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook
 	if pushEvent, ok := p.(*api.PushPayload); ok &&
 		w.Type != webhook_module.GITEA && w.Type != webhook_module.GOGS &&
 		len(pushEvent.Commits) == 0 {
-		return nil
+		outcome = "skipped_empty_push"
+		return outcome, nil
 	}
 
 	// If payload has no associated branch (e.g. it's a new tag, issue, etc.), branch filter has no effect.
 	if ref := getPayloadRef(p); ref != "" {
 		// Check the payload's git ref against the webhook's branch filter.
 		if !checkBranchFilter(w.BranchFilter, ref) {
-			return nil
+			outcome = "skipped_branch_filter"
+			return outcome, nil
 		}
 	}
 
+	outcome = "failed_payload"
 	payload, err := p.JSONPayload()
 	if err != nil {
-		return fmt.Errorf("JSONPayload for %s: %w", event, err)
+		err = fmt.Errorf("JSONPayload for %s: %w", event, err)
+		logika.Fail(span, err)
+		return outcome, err
 	}
 
+	outcome = "failed_create_task"
 	task, err := webhook_model.CreateHookTask(ctx, &webhook_model.HookTask{
 		HookID:         w.ID,
 		PayloadContent: string(payload),
@@ -197,25 +259,54 @@ func PrepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook
 		PayloadVersion: 2,
 	})
 	if err != nil {
-		return fmt.Errorf("CreateHookTask for %s: %w", event, err)
+		err = fmt.Errorf("CreateHookTask for %s: %w", event, err)
+		logika.Fail(span, err)
+		return outcome, err
 	}
+	taskID = task.ID
 
-	return enqueueHookTask(task.ID)
+	outcome = "failed_enqueue"
+	if err = enqueueHookTask(task.ID); err != nil {
+		logika.Fail(span, err)
+		return outcome, err
+	}
+	outcome = "queued"
+	return outcome, nil
 }
 
 // PrepareWebhooks adds new webhooks to task queue for given payload.
-func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_module.HookEventType, p api.Payloader) error {
+func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_module.HookEventType, p api.Payloader) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "webhook_dispatch", trace.WithAttributes(
+		attribute.String("webhook_event_type", string(event)),
+	))
+	outcome := "failed_list_hooks"
+	var found, queued, skipped, failed int
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("webhook_hooks_found", found),
+			attribute.Int("webhook_hooks_queued", queued),
+			attribute.Int("webhook_hooks_skipped", skipped),
+			attribute.Int("webhook_hooks_failed", failed),
+			attribute.Int("webhook_hooks_not_attempted", found-queued-skipped-failed),
+		)
+		span.End()
+	}()
+
 	owner := source.Owner
 
 	var ws []*webhook_model.Webhook
 
 	if source.Repository != nil {
+		span.SetAttributes(attribute.Int64("repo_id", source.Repository.ID))
 		repoHooks, err := db.Find[webhook_model.Webhook](ctx, webhook_model.ListWebhookOptions{
 			RepoID:   source.Repository.ID,
 			IsActive: optional.Some(true),
 		})
 		if err != nil {
-			return fmt.Errorf("ListWebhooksByOpts: %w", err)
+			err = fmt.Errorf("ListWebhooksByOpts: %w", err)
+			logika.Fail(span, err)
+			return err
 		}
 		ws = append(ws, repoHooks...)
 
@@ -224,12 +315,15 @@ func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_modu
 
 	// append additional webhooks of a user or organization
 	if owner != nil {
+		span.SetAttributes(attribute.Int64("owner_id", owner.ID))
 		ownerHooks, err := db.Find[webhook_model.Webhook](ctx, webhook_model.ListWebhookOptions{
 			OwnerID:  owner.ID,
 			IsActive: optional.Some(true),
 		})
 		if err != nil {
-			return fmt.Errorf("ListWebhooksByOpts: %w", err)
+			err = fmt.Errorf("ListWebhooksByOpts: %w", err)
+			logika.Fail(span, err)
+			return err
 		}
 		ws = append(ws, ownerHooks...)
 	}
@@ -237,17 +331,30 @@ func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_modu
 	// Add any admin-defined system webhooks
 	systemHooks, err := webhook_model.GetSystemWebhooks(ctx, optional.Some(true))
 	if err != nil {
-		return fmt.Errorf("GetSystemWebhooks: %w", err)
+		err = fmt.Errorf("GetSystemWebhooks: %w", err)
+		logika.Fail(span, err)
+		return err
 	}
 	ws = append(ws, systemHooks...)
+	found = len(ws)
 
 	if len(ws) == 0 {
+		outcome = "no_hooks"
 		return nil
 	}
 
+	outcome = "dispatched"
 	for _, w := range ws {
-		if err := PrepareWebhook(ctx, w, event, p); err != nil {
+		hookOutcome, err := prepareWebhook(ctx, w, event, p)
+		if err != nil {
+			failed++
+			outcome = "stopped_on_failure"
 			return err
+		}
+		if hookOutcome == "queued" {
+			queued++
+		} else {
+			skipped++
 		}
 	}
 	return nil

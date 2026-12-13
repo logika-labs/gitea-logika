@@ -68,25 +68,30 @@ func isValidFileName(filename string) bool {
 func UploadPackage(ctx *context.Context) {
 	packageName := ctx.PathParam("packagename")
 	filename := ctx.PathParam("filename")
+	packageVersion := ctx.PathParam("packageversion")
+	rec := startUpload(ctx, packageName, filename, packageVersion)
 
 	if !isValidPackageName(packageName) {
+		rec.end("refused_invalid_name", http.StatusBadRequest, 0, nil)
 		apiError(ctx, http.StatusBadRequest, errors.New("invalid package name"))
 		return
 	}
 
 	if !isValidFileName(filename) {
+		rec.end("refused_invalid_filename", http.StatusBadRequest, 0, nil)
 		apiError(ctx, http.StatusBadRequest, errors.New("invalid filename"))
 		return
 	}
 
-	packageVersion := ctx.PathParam("packageversion")
 	if packageVersion != strings.TrimSpace(packageVersion) {
+		rec.end("refused_invalid_version", http.StatusBadRequest, 0, nil)
 		apiError(ctx, http.StatusBadRequest, errors.New("invalid package version"))
 		return
 	}
 
 	upload, needToClose, err := ctx.UploadStream()
 	if err != nil {
+		rec.end("failed", http.StatusInternalServerError, 0, err)
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
@@ -96,6 +101,7 @@ func UploadPackage(ctx *context.Context) {
 
 	buf, err := packages_module.CreateHashedBufferFromReader(upload)
 	if err != nil {
+		rec.end("failed", http.StatusInternalServerError, 0, err)
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
@@ -124,15 +130,19 @@ func UploadPackage(ctx *context.Context) {
 	if err != nil {
 		switch err {
 		case packages_model.ErrDuplicatePackageFile:
+			rec.end("refused_duplicate_file", http.StatusConflict, buf.Size(), nil)
 			apiError(ctx, http.StatusConflict, err)
 		case packages_service.ErrQuotaTotalCount, packages_service.ErrQuotaTypeSize, packages_service.ErrQuotaTotalSize:
+			rec.end("refused_quota", http.StatusForbidden, buf.Size(), nil)
 			apiError(ctx, http.StatusForbidden, err)
 		default:
+			rec.end("failed", http.StatusInternalServerError, buf.Size(), err)
 			apiError(ctx, http.StatusInternalServerError, err)
 		}
 		return
 	}
 
+	rec.end("stored", http.StatusCreated, buf.Size(), nil)
 	ctx.Status(http.StatusCreated)
 }
 

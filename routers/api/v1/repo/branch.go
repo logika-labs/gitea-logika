@@ -6,6 +6,7 @@ package repo
 
 import (
 	"errors"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 
 	audit_model "gitea.dev/models/audit"
@@ -122,6 +123,13 @@ func DeleteBranch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAction(ctx, "api_branch_delete",
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Bool("repo_is_empty", ctx.Repo.Repository.IsEmpty),
+		attribute.Bool("repo_is_mirror", ctx.Repo.Repository.IsMirror),
+		attribute.Bool("branch_is_default", ctx.PathParam("*") == ctx.Repo.Repository.DefaultBranch))
+	defer utils.EndAction(ctx, span)
+
 	if ctx.Repo.Repository.IsEmpty {
 		ctx.APIError(http.StatusNotFound, "Git Repository is empty.")
 		return

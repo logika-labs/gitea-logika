@@ -15,18 +15,42 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
 // ApproveRuns returns the approved runs in the same order as runIDs.
-func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, runIDs []int64) ([]*actions_model.ActionRun, error) {
+func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, runIDs []int64) (_ []*actions_model.ActionRun, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "actions_run_approve", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int("actions_runs_requested", len(runIDs)),
+	))
+	outcome := "approved"
+	var runsApproved, jobsReleased, jobsCancelledConcurrency, runsStillAwaiting int
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("actions_runs_approved", runsApproved),
+			attribute.Int("actions_jobs_released", jobsReleased),
+			attribute.Int("actions_jobs_cancelled_by_concurrency", jobsCancelledConcurrency),
+			attribute.Int("actions_runs_still_awaiting_approval", runsStillAwaiting),
+		)
+		if outcome != "refused_run_not_found" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	updatedJobs := make([]*actions_model.ActionRunJob, 0)
 	cancelledConcurrencyJobs := make([]*actions_model.ActionRunJob, 0)
 	approvedRunIDs := make(container.Set[int64])
 
-	err := db.WithTx(ctx, func(ctx context.Context) (err error) {
+	err = db.WithTx(ctx, func(ctx context.Context) (err error) {
 		for _, runID := range runIDs {
 			run, err := actions_model.GetRunByRepoAndID(ctx, repo.ID, runID)
 			if err != nil {
@@ -131,8 +155,16 @@ func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_mo
 		}
 		return nil
 	})
+	runsApproved, jobsReleased, jobsCancelledConcurrency = len(approvedRunIDs), len(updatedJobs), len(cancelledConcurrencyJobs)
 	if err != nil {
+		outcome = "failed"
+		if errors.Is(err, util.ErrNotExist) {
+			outcome = "refused_run_not_found"
+		}
 		return nil, err
+	}
+	if runsApproved == 0 {
+		outcome = "nothing_awaiting"
 	}
 
 	// The emitter skipped these runs while they awaited approval
@@ -151,7 +183,13 @@ func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_mo
 	// approving alters a run's status, so reload purely to answer the caller.
 	reloaded, err := actions_model.GetRunsByRepoAndID(ctx, repo.ID, runIDs)
 	if err != nil {
+		outcome = "failed"
 		return nil, fmt.Errorf("GetRunsByRepoAndID: %w", err)
+	}
+	for _, run := range reloaded {
+		if approvedRunIDs.Contains(run.ID) && run.IsAwaitingApproval() {
+			runsStillAwaiting++
+		}
 	}
 	runsByID := make(map[int64]*actions_model.ActionRun, len(reloaded))
 	for _, run := range reloaded {
@@ -163,6 +201,7 @@ func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_mo
 	for _, runID := range runIDs {
 		run := runsByID[runID]
 		if run == nil {
+			outcome = "failed"
 			return nil, util.NewNotExistErrorf("run %d no longer exists after approval", runID)
 		}
 		approvedRuns = append(approvedRuns, run)

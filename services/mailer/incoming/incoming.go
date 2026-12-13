@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/setting"
 	"gitea.dev/services/mailer/token"
@@ -20,6 +21,8 @@ import (
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
 	"github.com/jhillyerd/enmime/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func Init(ctx context.Context) error {
@@ -196,7 +199,24 @@ loop:
 				return nil
 			}
 
-			err := func() error {
+			err := func() (err error) {
+				ctx, span := logika.Tracer.Start(ctx, "incoming_mail", trace.WithAttributes(
+					attribute.Int64("incoming_mail_uid", int64(msg.Uid)),
+				))
+				outcome := "failed_read"
+				tokenFound, autoReply := false, false
+				handlerType := "none"
+				defer func() {
+					span.SetAttributes(
+						attribute.String("outcome", outcome),
+						attribute.Bool("incoming_mail_token_found", tokenFound),
+						attribute.Bool("incoming_mail_auto_reply", autoReply),
+						attribute.String("incoming_mail_handler", handlerType),
+					)
+					logika.Fail(span, err)
+					span.End()
+				}()
+
 				r := msg.GetBody(section)
 				if r == nil {
 					return errors.New("could not get body from message")
@@ -209,36 +229,50 @@ loop:
 
 				if isAutomaticReply(env) {
 					log.Debug("Skipping automatic email reply")
+					autoReply = true
+					outcome = "skipped_auto_reply"
 					return nil
 				}
 
 				t := searchTokenInHeaders(env)
 				if t == "" {
 					log.Debug("Incoming email token not found in headers")
+					outcome = "skipped_no_token"
 					return nil
 				}
+				tokenFound = true
 
-				handlerType, user, payload, err := token.DecodeToken(ctx, t)
+				outcome = "failed_decode"
+				handlerTypeValue, user, payload, err := token.DecodeToken(ctx, t)
 				if err != nil {
 					if _, ok := err.(*token.ErrToken); ok {
 						log.Info("Invalid incoming email token: %v", err)
+						outcome = "refused_invalid_token"
 						return nil
 					}
 					return err
 				}
 
-				handler, ok := handlers[handlerType]
+				handler, ok := handlers[handlerTypeValue]
 				if !ok {
-					return fmt.Errorf("unexpected handler type: %v", handlerType)
+					return fmt.Errorf("unexpected handler type: %v", handlerTypeValue)
+				}
+				switch handlerTypeValue {
+				case token.ReplyHandlerType:
+					handlerType = "reply"
+				case token.UnsubscribeHandlerType:
+					handlerType = "unsubscribe"
 				}
 
 				content := getContentFromMailReader(env)
 
+				outcome = "failed_handle"
 				if err := handler.Handle(ctx, content, user, payload); err != nil {
 					return fmt.Errorf("could not handle message: %w", err)
 				}
 
 				handledSet.AddNum(msg.SeqNum)
+				outcome = "handled"
 
 				return nil
 			}()

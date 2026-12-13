@@ -30,6 +30,8 @@ import (
 	"gitea.dev/services/forms"
 	pull_service "gitea.dev/services/pull"
 	"gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -113,7 +115,18 @@ func SettingsProtectedBranch(c *context.Context) {
 func SettingsProtectedBranchPost(ctx *context.Context) {
 	f := web.GetForm[*forms.ProtectBranchForm](ctx)
 	var protectBranch *git_model.ProtectedBranch
+	u := repo.BeginUnit(ctx, "protected_branch_rule_save",
+		attribute.Int64("repo_id", repo.RepoID(ctx)),
+		attribute.Int64("user_id", repo.DoerID(ctx)),
+		attribute.String("protect_rule_name", f.RuleName),
+		attribute.Int64("protect_rule_id_requested", f.RuleID),
+		attribute.String("protect_push_mode", f.EnablePush),
+		attribute.String("protect_force_push_mode", f.EnableForcePush),
+		attribute.Int64("protect_required_approvals_requested", f.RequiredApprovals),
+	)
+	defer u.End()
 	if f.RuleName == "" {
+		u.Outcome("refused_rule_name_required")
 		ctx.Flash.Error(ctx.Tr("repo.settings.protected_branch_required_rule_name"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings/branches/edit")
 		return
@@ -124,6 +137,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 		// If the RuleID isn't 0, it must be an edit operation. So we get rule by id.
 		protectBranch, err = git_model.GetProtectedBranchRuleByID(ctx, ctx.Repo.Repository.ID, f.RuleID)
 		if err != nil {
+			u.Fail(err)
 			ctx.ServerError("GetProtectBranchOfRepoByID", err)
 			return
 		}
@@ -132,10 +146,12 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 			// If a rule with the same name exists, an error should be returned.
 			sameNameProtectBranch, err := git_model.GetProtectedBranchRuleByName(ctx, ctx.Repo.Repository.ID, f.RuleName)
 			if err != nil {
+				u.Fail(err)
 				ctx.ServerError("GetProtectBranchOfRepoByName", err)
 				return
 			}
 			if sameNameProtectBranch != nil {
+				u.Outcome("refused_duplicate_rule_name")
 				ctx.Flash.Error(ctx.Tr("repo.settings.protected_branch_duplicate_rule_name"))
 				ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, protectBranch.RuleName))
 				return
@@ -147,10 +163,12 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 		// But we cannot modify this logic now because many unit tests rely on it.
 		protectBranch, err = git_model.GetProtectedBranchRuleByName(ctx, ctx.Repo.Repository.ID, f.RuleName)
 		if err != nil {
+			u.Fail(err)
 			ctx.ServerError("GetProtectBranchOfRepoByName", err)
 			return
 		}
 	}
+	u.Set(attribute.Bool("protect_rule_existed_before", protectBranch != nil))
 	isNewProtectedBranch := false
 	if protectBranch == nil {
 		// No options found, create defaults.
@@ -164,6 +182,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 	var whitelistUsers, whitelistTeams, forcePushAllowlistUsers, forcePushAllowlistTeams, mergeWhitelistUsers, mergeWhitelistTeams, approvalsWhitelistUsers, approvalsWhitelistTeams, bypassAllowlistUsers, bypassAllowlistTeams []int64
 	protectBranch.RuleName = f.RuleName
 	if f.RequiredApprovals < 0 {
+		u.Outcome("refused_negative_approvals")
 		ctx.Flash.Error(ctx.Tr("repo.settings.protected_branch_required_approvals_min"))
 		ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, f.RuleName))
 		return
@@ -241,6 +260,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 				continue
 			}
 			if _, err := glob.Compile(trimmed); err != nil {
+				u.Outcome("refused_invalid_status_check_pattern")
 				ctx.Flash.Error(ctx.Tr("repo.settings.protect_invalid_status_check_pattern", pattern))
 				ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, url.QueryEscape(protectBranch.RuleName)))
 				return
@@ -248,6 +268,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 			validPatterns = append(validPatterns, trimmed)
 		}
 		if len(validPatterns) == 0 {
+			u.Outcome("refused_no_status_check_patterns")
 			// if status check is enabled, patterns slice is not allowed to be empty
 			ctx.Flash.Error(ctx.Tr("repo.settings.protect_no_valid_status_check_patterns"))
 			ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, url.QueryEscape(protectBranch.RuleName)))
@@ -291,8 +312,18 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 		BypassUserIDs:    bypassAllowlistUsers,
 		BypassTeamIDs:    bypassAllowlistTeams,
 	}); err != nil {
+		u.Fail(err)
 		ctx.ServerError("CreateOrUpdateProtectedBranch", err)
 		return
+	}
+	u.Outcome("saved")
+	if stored, err := git_model.GetProtectedBranchRuleByID(ctx, ctx.Repo.Repository.ID, protectBranch.ID); err == nil && stored != nil {
+		u.Set(attribute.Bool("protect_rule_found_after", true),
+			attribute.Bool("protect_can_push_stored", stored.CanPush),
+			attribute.Bool("protect_can_force_push_stored", stored.CanForcePush),
+			attribute.Int64("protect_required_approvals_stored", stored.RequiredApprovals))
+	} else {
+		u.Set(attribute.Bool("protect_rule_found_after", false))
 	}
 
 	if isNewProtectedBranch {

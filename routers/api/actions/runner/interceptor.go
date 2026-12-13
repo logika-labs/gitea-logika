@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -14,11 +15,14 @@ import (
 	actions_model "gitea.dev/models/actions"
 	auth_model "gitea.dev/models/auth"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
 	"connectrpc.com/connect"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -41,16 +45,35 @@ var withRunner = connect.WithInterceptors(connect.UnaryInterceptorFunc(func(unar
 		uuid := request.Header().Get(uuidHeaderKey)
 		token := request.Header().Get(tokenHeaderKey)
 
+		_, span := logika.Tracer.Start(ctx, "actions_runner_auth", trace.WithAttributes(
+			attribute.String("actions_runner_method", methodName),
+			attribute.Int("actions_runner_token_length", len(token)),
+		))
 		runner, err := actions_model.GetRunnerByUUID(ctx, uuid)
 		if err != nil {
+			defer span.End()
+			span.SetAttributes(attribute.Bool("actions_runner_found", false))
 			if errors.Is(err, util.ErrNotExist) {
+				span.SetAttributes(attribute.String("outcome", "refused_unregistered"), attribute.Bool("actions_runner_token_matched", false))
 				return nil, status.Error(codes.Unauthenticated, "unregistered runner")
 			}
+			span.SetAttributes(attribute.String("outcome", "failed"), attribute.Bool("actions_runner_token_matched", false))
+			logika.Fail(span, err)
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		if !verifyRunnerToken(runner, token) {
+		matched := verifyRunnerToken(runner, token)
+		span.SetAttributes(
+			attribute.Bool("actions_runner_found", true),
+			attribute.Bool("actions_runner_token_matched", matched),
+			attribute.Int64("actions_runner_id", runner.ID),
+		)
+		if !matched {
+			span.SetAttributes(attribute.String("outcome", "refused_unregistered"))
+			span.End()
 			return nil, status.Error(codes.Unauthenticated, "unregistered runner")
 		}
+		span.SetAttributes(attribute.String("outcome", "authenticated"))
+		span.End()
 
 		now := time.Now()
 		cols := make([]string, 0, 2)
@@ -71,6 +94,7 @@ var withRunner = connect.WithInterceptors(connect.UnaryInterceptorFunc(func(unar
 		if len(cols) > 0 {
 			if err := actions_model.UpdateRunner(ctx, runner, cols...); err != nil {
 				log.Error("can't update runner status: %v", err)
+				slog.ErrorContext(ctx, "actions: runner liveness not stored", "runner_id", runner.ID, "error", err)
 			}
 		}
 

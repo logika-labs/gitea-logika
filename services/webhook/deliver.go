@@ -18,11 +18,15 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	user_model "gitea.dev/models/user"
 	webhook_model "gitea.dev/models/webhook"
 	"gitea.dev/modules/egress"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
@@ -144,11 +148,40 @@ func addDefaultHeaders(req *http.Request, secret []byte, w *webhook_model.Webhoo
 
 // Deliver creates the [http.Request] (depending on the webhook type), sends it
 // and records the status and response.
-func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
+func Deliver(ctx context.Context, t *webhook_model.HookTask) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "webhook_delivery", trace.WithAttributes(
+		attribute.Int64("webhook_task_id", t.ID),
+		attribute.Int64("webhook_id", t.HookID),
+		attribute.String("webhook_delivery_uuid", t.UUID),
+		attribute.String("webhook_event_type", string(t.EventType)),
+		attribute.Int("webhook_payload_version", t.PayloadVersion),
+		attribute.Bool("webhook_delivery_disabled", setting.DisableWebhooks),
+	))
+	outcome := "failed_load_webhook"
+	responseStatus := 0
+	responseBytes := 0
+	hasSecret, signed, isActive := false, false, false
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("webhook_response_status", responseStatus),
+			attribute.Int("webhook_response_bytes", responseBytes),
+			attribute.Bool("webhook_task_succeeded", t.IsSucceed),
+			attribute.Bool("webhook_is_active", isActive),
+			attribute.Bool("webhook_has_secret", hasSecret),
+			attribute.Bool("webhook_signed", signed),
+		)
+		span.End()
+	}()
+
 	w, err := webhook_model.GetWebhookByID(ctx, t.HookID)
 	if err != nil {
+		logika.Fail(span, err)
 		return err
 	}
+	isActive = w.IsActive
+	hasSecret = w.Secret != ""
+	span.SetAttributes(attribute.String("webhook_type", string(w.Type)))
 
 	defer func() {
 		err := recover()
@@ -156,6 +189,8 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 			return
 		}
 		// There was a panic whilst delivering a hook...
+		outcome = "failed_panic"
+		logika.Fail(span, fmt.Errorf("panic delivering webhook task %d: %v", t.ID, err))
 		log.Error("PANIC whilst trying to deliver webhook task[%d] to webhook %s Panic: %v\nStacktrace: %s", t.ID, w.URL, err, log.Stack(2))
 	}()
 
@@ -166,10 +201,15 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 		newRequest = newDefaultRequest
 	}
 
+	outcome = "failed_build_request"
 	req, body, err := newRequest(ctx, w, t)
 	if err != nil {
-		return fmt.Errorf("cannot create http request for webhook %s[%d %s]: %w", w.Type, w.ID, w.URL, err)
+		err = fmt.Errorf("cannot create http request for webhook %s[%d %s]: %w", w.Type, w.ID, w.URL, err)
+		logika.Fail(span, err)
+		return err
 	}
+	signed = req.Header.Get("X-Gitea-Signature") != ""
+	span.SetAttributes(attribute.String("webhook_http_method", req.Method))
 
 	// Record delivery information.
 	t.RequestInfo = &webhook_model.HookRequest{
@@ -185,7 +225,9 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 	// Add Authorization Header
 	authorization, err := w.HeaderAuthorization()
 	if err != nil {
-		return fmt.Errorf("cannot get Authorization header for webhook %s[%d %s]: %w", w.Type, w.ID, w.URL, err)
+		err = fmt.Errorf("cannot get Authorization header for webhook %s[%d %s]: %w", w.Type, w.ID, w.URL, err)
+		logika.Fail(span, err)
+		return err
 	}
 	if authorization != "" {
 		req.Header.Set("Authorization", authorization)
@@ -198,14 +240,18 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 
 	// OK We're now ready to attempt to deliver the task - we must double check that it
 	// has not been delivered in the meantime
+	outcome = "failed_mark_delivered"
 	updated, err := webhook_model.MarkTaskDelivered(ctx, t)
 	if err != nil {
 		log.Error("MarkTaskDelivered[%d]: %v", t.ID, err)
-		return fmt.Errorf("unable to mark task[%d] delivered in the db: %w", t.ID, err)
+		err = fmt.Errorf("unable to mark task[%d] delivered in the db: %w", t.ID, err)
+		logika.Fail(span, err)
+		return err
 	}
 	if !updated {
 		// This webhook task has already been attempted to be delivered or is in the process of being delivered
 		log.Trace("Webhook Task[%d] already delivered", t.ID)
+		outcome = "skipped_already_delivered"
 		return nil
 	}
 
@@ -222,6 +268,7 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 
 		if err := webhook_model.UpdateHookTask(ctx, t); err != nil {
 			log.Error("UpdateHookTask [%d]: %v", t.ID, err)
+			logika.Fail(span, fmt.Errorf("UpdateHookTask [%d]: %w", t.ID, err))
 		}
 
 		// Update webhook last delivery status.
@@ -230,23 +277,27 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 		} else {
 			w.LastStatus = webhook_module.HookStatusFail
 		}
-		if err = webhook_model.UpdateWebhookLastStatus(ctx, w); err != nil {
+		if err := webhook_model.UpdateWebhookLastStatus(ctx, w); err != nil {
 			log.Error("UpdateWebhookLastStatus: %v", err)
+			logika.Fail(span, fmt.Errorf("UpdateWebhookLastStatus: %w", err))
 			return
 		}
 	}()
 
 	if setting.DisableWebhooks {
+		outcome = "skipped_disabled"
 		return fmt.Errorf("webhook task skipped (webhooks disabled): [%d]", t.ID)
 	}
 
 	if !w.IsActive {
 		log.Trace("Webhook %s in Webhook Task[%d] is not active", w.URL, t.ID)
+		outcome = "skipped_inactive"
 		return nil
 	}
 
 	resp, err := webhookHTTPClient.Do(req.WithContext(ctx))
 	if err != nil {
+		outcome = "unreachable"
 		t.ResponseInfo.Body = fmt.Sprintf("Delivery: %v", err)
 		return fmt.Errorf("unable to deliver webhook task[%d] in %s due to error in http client: %w", t.ID, w.URL, err)
 	}
@@ -255,6 +306,12 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 	// Status code is 20x can be seen as succeed.
 	t.IsSucceed = resp.StatusCode/100 == 2
 	t.ResponseInfo.Status = resp.StatusCode
+	responseStatus = resp.StatusCode
+	if t.IsSucceed {
+		outcome = "delivered"
+	} else {
+		outcome = "receiver_refused"
+	}
 	for k, vals := range resp.Header {
 		t.ResponseInfo.Headers[k] = strings.Join(vals, ",")
 	}
@@ -264,6 +321,7 @@ func Deliver(ctx context.Context, t *webhook_model.HookTask) error {
 		t.ResponseInfo.Body = fmt.Sprintf("read body: %s", err)
 		return fmt.Errorf("unable to deliver webhook task[%d] in %s as unable to read response body: %w", t.ID, w.URL, err)
 	}
+	responseBytes = len(p)
 	t.ResponseInfo.Body = string(p)
 	return nil
 }

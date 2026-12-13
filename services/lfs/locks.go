@@ -4,6 +4,7 @@
 package lfs
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,10 +15,14 @@ import (
 	"gitea.dev/modules/json"
 	lfs_module "gitea.dev/modules/lfs"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func handleLockListOut(ctx *context.Context, repo *repo_model.Repository, lock *git_model.LFSLock, err error) {
@@ -132,7 +137,7 @@ func GetListLockHandler(ctx *context.Context) {
 }
 
 // PostLockHandler create lock
-func PostLockHandler(ctx *context.Context) {
+func postLockHandler(ctx *context.Context) {
 	userName := ctx.PathParam("username")
 	repoName := strings.TrimSuffix(ctx.PathParam("reponame"), ".git")
 	authorization := ctx.Req.Header.Get("Authorization")
@@ -265,7 +270,7 @@ func VerifyLockHandler(ctx *context.Context) {
 }
 
 // UnLockHandler delete locks
-func UnLockHandler(ctx *context.Context) {
+func unLockHandler(ctx *context.Context) {
 	userName := ctx.PathParam("username")
 	repoName := strings.TrimSuffix(ctx.PathParam("reponame"), ".git")
 	authorization := ctx.Req.Header.Get("Authorization")
@@ -317,4 +322,41 @@ func UnLockHandler(ctx *context.Context) {
 		return
 	}
 	ctx.JSON(http.StatusOK, api.LFSLockResponse{Lock: convert.ToLFSLock(ctx, lock)})
+}
+
+// PostLockHandler creates a lock on a path.
+func PostLockHandler(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx.Req.Context(), "lfs_lock_create")
+	defer finishLockSpan(span, ctx, http.StatusCreated, "created")
+	postLockHandler(ctx)
+}
+
+// UnLockHandler deletes a lock.
+func UnLockHandler(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx.Req.Context(), "lfs_lock_delete", trace.WithAttributes(attribute.Int64("lfs_lock_id", ctx.PathParamInt64("lid"))))
+	defer finishLockSpan(span, ctx, http.StatusOK, "deleted")
+	unLockHandler(ctx)
+}
+
+// finishLockSpan closes a lock span with the outcome the status the handler answered gives.
+func finishLockSpan(span trace.Span, ctx *context.Context, okStatus int, okOutcome string) {
+	status := ctx.Resp.WrittenStatus()
+	if status == 0 {
+		status = http.StatusOK
+	}
+	outcome := okOutcome
+	switch {
+	case status == okStatus:
+	case status == http.StatusConflict:
+		outcome = "refused_already_locked"
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		outcome = "refused_access"
+	case status >= 400 && status < 500:
+		outcome = "refused_bad_request"
+	default:
+		outcome = "error"
+		logika.Fail(span, fmt.Errorf("lfs lock request answered %d", status))
+	}
+	span.SetAttributes(attribute.Int("lfs_http_status", status), attribute.String("outcome", outcome))
+	span.End()
 }

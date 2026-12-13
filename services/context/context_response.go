@@ -17,11 +17,15 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web/middleware"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // RedirectToUser redirect to a differently-named user
@@ -180,8 +184,18 @@ func (ctx *Context) ServerError(logMsg string, logErr error) {
 }
 
 func (ctx *Context) serverErrorInternal(skip int, logMsg string, logErr error) {
+	_, span := logika.Tracer.Start(ctx, "web_server_error", trace.WithAttributes(
+		attribute.String("server_error_site", logMsg),
+		attribute.Bool("server_error_has_cause", logErr != nil),
+	))
+	defer span.End()
 	if logErr != nil {
-		logLevel := util.Iif(httplib.IsClientOrNetworkError(ctx, logErr), log.DEBUG, log.ERROR)
+		clientOrNetwork := httplib.IsClientOrNetworkError(ctx, logErr)
+		span.SetAttributes(attribute.Bool("server_error_client_or_network", clientOrNetwork))
+		if !clientOrNetwork {
+			logika.Fail(span, logErr)
+		}
+		logLevel := util.Iif(clientOrNetwork, log.DEBUG, log.ERROR)
 		log.Log(skip+1, logLevel, "%s: %v", logMsg, logErr)
 	}
 

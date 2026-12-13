@@ -5,13 +5,16 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"gitea.dev/models/auth"
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
+	"gitea.dev/modules/util"
 	"gitea.dev/services/auth/source/oauth2"
 	"gitea.dev/services/auth/source/smtp"
 
@@ -20,11 +23,44 @@ import (
 	_ "gitea.dev/services/auth/source/pam"  // register the pam source
 	_ "gitea.dev/services/auth/source/sspi" // register the sspi source
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
 // UserSignIn validates user name and password.
-func UserSignIn(ctx context.Context, username, password string) (*user_model.User, *auth.Source, error) {
+func UserSignIn(ctx context.Context, username, password string) (user *user_model.User, source *auth.Source, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "credential_login", trace.WithAttributes(
+		attribute.Bool("login_name_is_email", strings.Contains(username, "@")),
+		attribute.Int("login_name_length", len(strings.TrimSpace(username))),
+		attribute.Int("login_password_length", len(password)),
+	))
+	defer func() {
+		outcome := "authenticated"
+		switch {
+		case err == nil:
+			span.SetAttributes(
+				attribute.Int64("user_id", user.ID),
+				attribute.Bool("user_prohibit_login", user.ProhibitLogin),
+				attribute.String("auth_source_type", source.TypeName()),
+			)
+		case user_model.IsErrUserNotExist(err) || user_model.IsErrEmailAddressNotExist(err) || errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrInvalidArgument):
+			outcome = "refused_credentials"
+		case user_model.IsErrUserProhibitLogin(err):
+			outcome = "refused_prohibited"
+		case errors.Is(err, oauth2.ErrAuthSourceNotActivated) || errors.Is(err, smtp.ErrUnsupportedLoginType):
+			outcome = "refused_source_unusable"
+		default:
+			outcome = "error"
+			logika.Fail(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+	return userSignIn(ctx, username, password)
+}
+
+func userSignIn(ctx context.Context, username, password string) (*user_model.User, *auth.Source, error) {
 	var user *user_model.User
 	isEmail := false
 	if strings.Contains(username, "@") {

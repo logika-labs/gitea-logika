@@ -14,11 +14,14 @@ import (
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -63,17 +66,34 @@ func jobEmitterQueueHandler(items ...*jobUpdate) []*jobUpdate {
 	return ret
 }
 
-func checkJobsByRunID(ctx context.Context, runID int64) error {
+func checkJobsByRunID(ctx context.Context, runID int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "actions_run_emit", trace.WithAttributes(attribute.Int64("actions_run_id", runID)))
+	outcome := "checked"
+	var result jobsCheckResult
+	defer func() {
+		if err != nil {
+			outcome = "failed"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("actions_jobs_inspected", len(result.Jobs)),
+			attribute.Int("actions_jobs_resolved", len(result.UpdatedJobs)),
+			attribute.Int("actions_jobs_cancelled", len(result.CancelledJobs)),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	run, exist, err := db.GetByID[actions_model.ActionRun](ctx, runID)
 	if err != nil {
 		return fmt.Errorf("get action run: %w", err)
 	}
 	if !exist {
+		outcome = "run_gone"
 		// a deleted run never comes back, returning an error here would requeue the update forever
 		log.Debug("check run %d: run no longer exists, dropping the queued update", runID)
 		return nil
 	}
-	var result jobsCheckResult
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		// check jobs of the current run
 		r, err := checkJobsOfCurrentRunAttempt(ctx, run)
@@ -528,6 +548,38 @@ func (r *jobStatusResolver) resolveCheckNeeds(id int64) (allDone, allSucceed boo
 	return allDone, allSucceed
 }
 
+// traceJobDecision records, as a moment, what the resolver read of a job's needs when it moved the job out of blocked.
+func (r *jobStatusResolver) traceJobDecision(ctx context.Context, job *actions_model.ActionRunJob, newStatus actions_model.Status) {
+	total, done, unsuccessful := 0, 0, 0
+	for _, need := range r.needs[job.ID] {
+		total++
+		needStatus := r.statuses[need]
+		if needStatus.IsDone() {
+			done++
+		}
+		if needJob := r.jobMap[need]; needJob != nil && needJob.ContinueOnError && needStatus == actions_model.StatusFailure {
+			continue
+		}
+		if needStatus.In(actions_model.StatusFailure, actions_model.StatusCancelled, actions_model.StatusSkipped) {
+			unsuccessful++
+		}
+	}
+	hasExplicitIf := false
+	if parsed, err := job.ParseJob(); err == nil {
+		hasExplicitIf = parsed.If.Value != ""
+	}
+	_, span := logika.Tracer.Start(ctx, "actions_job_resolve", trace.WithAttributes(
+		attribute.Int64("actions_job_id", job.ID),
+		attribute.Int64("actions_run_id", job.RunID),
+		attribute.Int("actions_job_needs_total", total),
+		attribute.Int("actions_job_needs_done", done),
+		attribute.Int("actions_job_needs_unsuccessful", unsuccessful),
+		attribute.Bool("actions_job_has_explicit_if", hasExplicitIf),
+		attribute.String("actions_job_new_status", newStatus.String()),
+	))
+	span.End()
+}
+
 func updateBlockedJobStatus(ctx context.Context, job *actions_model.ActionRunJob, status actions_model.Status) error {
 	job.Status = status
 	if n, err := actions_model.UpdateRunJob(ctx, job, builder.Eq{"status": actions_model.StatusBlocked}, "status"); err != nil {
@@ -600,6 +652,7 @@ func (r *jobStatusResolver) resolve(ctx context.Context) (map[int64]actions_mode
 		}
 		if !shouldStartJob {
 			ret[id] = actions_model.StatusSkipped
+			r.traceJobDecision(ctx, actionRunJob, actions_model.StatusSkipped)
 			continue
 		}
 
@@ -666,6 +719,7 @@ func (r *jobStatusResolver) resolve(ctx context.Context) (map[int64]actions_mode
 
 		if newStatus != actions_model.StatusBlocked {
 			ret[id] = newStatus
+			r.traceJobDecision(ctx, actionRunJob, newStatus)
 			r.admittedGroups = append(r.admittedGroups, actionRunJob.ConcurrencyGroup)
 		}
 	}

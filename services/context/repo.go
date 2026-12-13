@@ -30,6 +30,7 @@ import (
 	"gitea.dev/modules/httplib"
 	code_indexer "gitea.dev/modules/indexer/code"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
@@ -37,6 +38,8 @@ import (
 	asymkey_service "gitea.dev/services/asymkey"
 
 	"github.com/editorconfig/editorconfig-core-go/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // PullRequestContext contains context information for making a new pull request
@@ -441,16 +444,40 @@ func RedirectToRepo(ctx *Base, redirectRepoID int64) {
 func repoAssignmentLegacy(ctx *Context, data *repoAssignmentPrepareDataStruct) {
 	var err error
 	repo := data.repo
+	attrs := []attribute.KeyValue{
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("repo_owner_id", repo.OwnerID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.Bool("doer_signed_in", ctx.Doer != nil),
+	}
+	if ctx.Doer != nil {
+		attrs = append(attrs,
+			attribute.Int64("user_id", ctx.Doer.ID),
+			attribute.Bool("doer_is_admin", ctx.Doer.IsAdmin),
+			attribute.Bool("doer_is_repo_owner", ctx.Doer.ID == repo.OwnerID),
+		)
+	}
+	_, span := logika.Tracer.Start(ctx, "repo_access", trace.WithAttributes(attrs...))
+	outcome := "error"
+	twoFactorBlocked := false
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Bool("two_factor_blocked", twoFactorBlocked))
+		span.End()
+	}()
+
 	if err = repo.LoadOwner(ctx); err != nil {
+		logika.Fail(span, err)
 		ctx.ServerError("LoadOwner", err)
 		return
 	}
 
 	if ctx.DoerNeedTwoFactorAuth() {
+		twoFactorBlocked = true
 		ctx.Repo.Permission = access_model.PermissionNoAccess()
 	} else {
 		ctx.Repo.Permission, err = access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
 		if err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("GetDoerRepoPermission", err)
 			return
 		}
@@ -461,7 +488,18 @@ func repoAssignmentLegacy(ctx *Context, data *repoAssignmentPrepareDataStruct) {
 		c.Put(cachegroup.RepoUserPermission, access_model.RepoUserPermissionCacheKey(repo.ID, ctx.Doer), ctx.Repo.Permission)
 	}
 
-	if !ctx.Repo.Permission.HasAnyUnitAccessOrPublicAccess() && !canWriteAsMaintainer(ctx) {
+	hasAnyAccess := ctx.Repo.Permission.HasAnyUnitAccessOrPublicAccess()
+	maintainerWrite := false
+	if !hasAnyAccess {
+		maintainerWrite = canWriteAsMaintainer(ctx)
+	}
+	span.SetAttributes(
+		attribute.Bool("permission_has_any_access", hasAnyAccess),
+		attribute.Bool("permission_maintainer_write", maintainerWrite),
+		attribute.Bool("permission_can_read_code", ctx.Repo.Permission.CanRead(unit_model.TypeCode)),
+	)
+	if !hasAnyAccess && !maintainerWrite {
+		outcome = "refused_no_access"
 		if ctx.FormString("go-get") == "1" {
 			EarlyResponseForGoGetMeta(ctx)
 			return
@@ -476,11 +514,13 @@ func repoAssignmentLegacy(ctx *Context, data *repoAssignmentPrepareDataStruct) {
 		if err == nil {
 			ctx.Data["PullMirror"] = pullMirror
 		} else if err != repo_model.ErrMirrorNotExist {
+			logika.Fail(span, err)
 			ctx.ServerError("GetMirrorByRepoID", err)
 			return
 		}
 	}
 
+	outcome = "granted"
 	ctx.Repo.Repository = repo
 	ctx.Data["RepoName"] = ctx.Repo.Repository.Name
 	ctx.Data["IsEmptyRepo"] = ctx.Repo.Repository.IsEmpty

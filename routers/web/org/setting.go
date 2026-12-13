@@ -10,11 +10,13 @@ import (
 	"net/url"
 
 	"gitea.dev/models/db"
+	org_model "gitea.dev/models/organization"
 	packages_model "gitea.dev/models/packages"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/models/webhook"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
@@ -29,6 +31,9 @@ import (
 	"gitea.dev/services/forms"
 	org_service "gitea.dev/services/org"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -126,23 +131,42 @@ func SettingsDeleteAvatar(ctx *context.Context) {
 
 // SettingsDeleteOrgPost response for deleting an organization
 func SettingsDeleteOrgPost(ctx *context.Context) {
+	_, span := logika.Tracer.Start(ctx, "org_delete", trace.WithAttributes(
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_org_owner", ctx.Org.IsOwner),
+		attribute.Bool("org_name_confirmed", ctx.Org.Organization.Name == ctx.FormString("org_name")),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if ctx.Org.Organization.Name != ctx.FormString("org_name") {
+		outcome = "refused_name_mismatch"
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_org_name"))
 		return
 	}
 
 	if err := org_service.DeleteOrganization(ctx, ctx.Org.Organization, false /* no purge */); err != nil {
 		if repo_model.IsErrUserOwnRepos(err) {
+			outcome = "refused_owns_repos"
 			ctx.JSONError(ctx.Tr("form.org_still_own_repo"))
 		} else if packages_model.IsErrUserOwnPackages(err) {
+			outcome = "refused_owns_packages"
 			ctx.JSONError(ctx.Tr("form.org_still_own_packages"))
 		} else {
+			logika.Fail(span, err)
 			log.Error("DeleteOrganization: %v", err)
 			ctx.JSONError(util.Iif(ctx.Doer.IsAdmin, err.Error(), string(ctx.Tr("org.settings.delete_failed"))))
 		}
 		return
 	}
 
+	outcome = "deleted"
+	_, getErr := org_model.GetOrgByID(ctx, ctx.Org.Organization.ID)
+	span.SetAttributes(attribute.Bool("org_remaining", getErr == nil))
 	ctx.Flash.Success(ctx.Tr("org.settings.delete_successful", ctx.Org.Organization.Name))
 	ctx.JSONRedirect(setting.AppSubURL + "/")
 }

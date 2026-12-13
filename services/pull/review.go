@@ -16,10 +16,14 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/gitcmd"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/gitdiff"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func isErrBlameNotFoundOrNotEnoughLines(err error) bool {
@@ -298,7 +302,29 @@ func createCodeComment(ctx context.Context, doer *user_model.User, repo *repo_mo
 }
 
 // SubmitReview creates a review out of the existing pending review or creates a new one if no pending review exist
-func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repository, issue *issues_model.Issue, reviewType issues_model.ReviewType, content, commitID string, attachmentUUIDs []string) (*issues_model.Review, *issues_model.Comment, error) {
+func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repository, issue *issues_model.Issue, reviewType issues_model.ReviewType, content, commitID string, attachmentUUIDs []string) (retReview *issues_model.Review, retComment *issues_model.Comment, retErr error) {
+	ctx, span := logika.Tracer.Start(ctx, "pull_review_submit", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("actor_user_id", doer.ID),
+		attribute.Int("review_type", int(reviewType)),
+		attribute.Bool("review_commit_id_given", commitID != ""),
+	))
+	outcome := "submitted"
+	defer func() {
+		if retErr != nil {
+			outcome = "error"
+			if errors.Is(retErr, ErrSubmitReviewOnClosedPR) {
+				outcome = "refused_closed_pull"
+			} else {
+				logika.Fail(span, retErr)
+			}
+		} else if retReview != nil {
+			span.SetAttributes(attribute.Int64("review_id", retReview.ID), attribute.Bool("review_stale", retReview.Stale))
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if err := issue.LoadPullRequest(ctx); err != nil {
 		return nil, nil, err
 	}

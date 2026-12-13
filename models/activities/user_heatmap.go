@@ -9,8 +9,12 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // UserHeatmapData represents the data needed to create a heatmap
@@ -29,10 +33,21 @@ func GetUserHeatmapDataByOrgTeam(ctx context.Context, org *organization.Organiza
 	return getUserHeatmapData(ctx, org.AsUser(), team, doer)
 }
 
-func getUserHeatmapData(ctx context.Context, user *user_model.User, team *organization.Team, doer *user_model.User) ([]*UserHeatmapData, error) {
+func getUserHeatmapData(ctx context.Context, user *user_model.User, team *organization.Team, doer *user_model.User) (_ []*UserHeatmapData, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "user_heatmap_read", trace.WithAttributes(
+		attribute.Int64("heatmap_user_id", user.ID),
+		attribute.Int64("heatmap_doer_id", userIDOf(doer)),
+		attribute.Bool("heatmap_doer_is_admin", doer != nil && doer.IsAdmin),
+		attribute.Bool("heatmap_user_keeps_activity_private", user.KeepActivityPrivate),
+		attribute.Bool("heatmap_user_is_organization", user.IsOrganization()),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
+
 	hdata := make([]*UserHeatmapData, 0)
 
 	if !ActivityReadable(user, doer) {
+		outcome = "hidden_private_activity"
 		return hdata, nil
 	}
 
@@ -63,7 +78,7 @@ func getUserHeatmapData(ctx context.Context, user *user_model.User, team *organi
 	}
 
 	// HINT: USER-ACTIVITY-PUSH-COMMITS: it only uses the doer's action time, it doesn't use git commit's time
-	return hdata, db.GetEngine(ctx).
+	err = db.GetEngine(ctx).
 		Select(groupBy+" AS timestamp, count(user_id) as contributions").
 		Table("action").
 		Where(cond).
@@ -71,4 +86,13 @@ func getUserHeatmapData(ctx context.Context, user *user_model.User, team *organi
 		GroupBy(groupByName).
 		OrderBy("timestamp").
 		Find(&hdata)
+	if err == nil {
+		var contributions int64
+		for _, d := range hdata {
+			contributions += d.Contributions
+		}
+		span.SetAttributes(attribute.Int64("heatmap_buckets", int64(len(hdata))), attribute.Int64("heatmap_contributions", contributions))
+		outcome = "read"
+	}
+	return hdata, err
 }

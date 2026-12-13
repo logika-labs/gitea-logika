@@ -11,7 +11,11 @@ import (
 	"gitea.dev/models/db"
 	access_model "gitea.dev/models/perm/access"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -410,6 +414,39 @@ func RemoveDuplicateExclusiveLabels(labels []*Label) []*Label {
 // ReplaceIssueLabels removes all current labels and add new labels to the issue.
 // Triggers appropriate WebHooks, if any.
 func ReplaceIssueLabels(ctx context.Context, issue *Issue, labels []*Label, doer *user_model.User) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_labels_replace", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("user_id", doerIDOf(doer)),
+		attribute.Int64("issue_labels_requested", int64(len(labels))),
+	))
+	defer func() {
+		if err == nil {
+			if n, countErr := db.GetEngine(ctx).Where("issue_id = ?", issue.ID).Count(new(IssueLabel)); countErr == nil {
+				span.SetAttributes(attribute.Int64("issue_labels_stored", n))
+			}
+			// labels attached that belong to neither the issue's repository nor its owner
+			if n, countErr := db.GetEngine(ctx).Table("issue_label").
+				Join("INNER", "label", "issue_label.label_id = label.id").
+				Join("INNER", "repository", "repository.id = ?", issue.RepoID).
+				Where("issue_label.issue_id = ? AND label.repo_id <> ? AND label.org_id <> repository.owner_id", issue.ID, issue.RepoID).
+				Count(); countErr == nil {
+				span.SetAttributes(attribute.Int64("issue_labels_stored_foreign", n))
+			}
+			scopes := map[string]int{}
+			duplicateScopes := 0
+			for _, l := range issue.Labels {
+				if scope := l.ExclusiveScope(); scope != "" {
+					scopes[scope]++
+					if scopes[scope] == 2 {
+						duplicateScopes++
+					}
+				}
+			}
+			span.SetAttributes(attribute.Int64("issue_labels_stored_scope_duplicates", int64(duplicateScopes)))
+		}
+		endSpan(span, util.Iif(err == nil, "replaced", "error"), err)
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		if err = issue.LoadRepo(ctx); err != nil {
 			return err
@@ -420,6 +457,10 @@ func ReplaceIssueLabels(ctx context.Context, issue *Issue, labels []*Label, doer
 		}
 
 		labels = RemoveDuplicateExclusiveLabels(labels)
+		span.SetAttributes(
+			attribute.Int64("issue_labels_wanted", int64(len(labels))),
+			attribute.Int64("issue_labels_before", int64(len(issue.Labels))),
+		)
 
 		sort.Sort(labelSorter(labels))
 		sort.Sort(labelSorter(issue.Labels))

@@ -149,7 +149,7 @@ type mutableContext interface {
 // So here we use our "reqctx" framework to achieve the same result: web request context could always see the latest "span".
 func (t *Tracer) StartInContext(ctx mutableContext, spanName string) (*TraceSpan, func()) {
 	curTraceSpan := GetContextSpan(ctx)
-	_, newTraceSpan := GetTracer().Start(ctx, spanName)
+	_, newTraceSpan := GetTracer().Start(ctx, spanName) // logika: legacy[dynamic-span-name]
 	ctx.SetContextValue(contextKeySpan, newTraceSpan)
 	return newTraceSpan, func() {
 		newTraceSpan.End()

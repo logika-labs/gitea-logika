@@ -13,7 +13,11 @@ import (
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // SyncResult describes a reference update detected during sync.
@@ -43,7 +47,19 @@ func SyncRepoBranches(ctx context.Context, repoID, doerID int64) (int64, error) 
 	return count, err
 }
 
-func SyncRepoBranchesWithRepo(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, doerID int64) (int64, []*SyncResult, error) {
+func SyncRepoBranchesWithRepo(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, doerID int64) (total int64, results []*SyncResult, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_branches_sync", trace.WithAttributes(attribute.Int64("repo_id", repo.ID), attribute.Int64("user_id", doerID)))
+	defer span.End()
+	added, updated, removed, dbBefore := 0, 0, 0, 0
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("repo_git_branches", total))
+		}
+		span.SetAttributes(attribute.Int64("repo_db_branches_before", int64(dbBefore)),
+			attribute.Int64("repo_branches_added", int64(added)), attribute.Int64("repo_branches_updated", int64(updated)),
+			attribute.Int64("repo_branches_removed", int64(removed)))
+		logika.Fail(span, err)
+	}()
 	objFmt, err := gitRepo.GetObjectFormat(ctx)
 	if err != nil {
 		return 0, nil, fmt.Errorf("GetObjectFormat: %w", err)
@@ -134,6 +150,8 @@ func SyncRepoBranchesWithRepo(ctx context.Context, repo *repo_model.Repository, 
 		}
 	}
 
+	dbBefore = len(dbBranches)
+	added, updated, removed = len(toAdd), len(toUpdate), len(toRemove)
 	log.Trace("SyncRepoBranches[%s]: toAdd: %v, toUpdate: %v, toRemove: %v", repo.FullName(), toAdd, toUpdate, toRemove)
 
 	if len(toAdd) == 0 && len(toRemove) == 0 && len(toUpdate) == 0 {

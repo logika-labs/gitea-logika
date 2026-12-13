@@ -41,6 +41,7 @@ import (
 
 func reqPackageAccess(accessMode perm.AccessMode) func(ctx *context.Context) {
 	return func(ctx *context.Context) {
+		decision := startAccessDecision(ctx, accessMode)
 		scope, hasApiTokenScope := ctx.Data["ApiTokenScope"].(auth_model.AccessTokenScope)
 		if hasApiTokenScope {
 			{ // request authenticated by a scoped token; enforce package scope restrictions
@@ -50,17 +51,21 @@ func reqPackageAccess(accessMode perm.AccessMode) func(ctx *context.Context) {
 				case perm.AccessModeRead:
 					scopeMatched, err = scope.HasScope(auth_model.AccessTokenScopeReadPackage)
 					if err != nil {
+						decision.end("failed", http.StatusInternalServerError, err)
 						ctx.HTTPError(http.StatusInternalServerError, "HasScope", err.Error())
 						return
 					}
 				case perm.AccessModeWrite:
 					scopeMatched, err = scope.HasScope(auth_model.AccessTokenScopeWritePackage)
 					if err != nil {
+						decision.end("failed", http.StatusInternalServerError, err)
 						ctx.HTTPError(http.StatusInternalServerError, "HasScope", err.Error())
 						return
 					}
 				}
 				if !scopeMatched {
+					decision.scope(string(scope), false, false)
+					decision.end("refused_scope", http.StatusUnauthorized, nil)
 					ctx.Resp.Header().Set("WWW-Authenticate", `Basic realm="Gitea Package API"`)
 					ctx.HTTPError(http.StatusUnauthorized, "reqPackageAccess", "user should have specific permission or be a site admin")
 					return
@@ -69,14 +74,18 @@ func reqPackageAccess(accessMode perm.AccessMode) func(ctx *context.Context) {
 				// check if scope only applies to public resources
 				publicOnly, err := scope.PublicOnly()
 				if err != nil {
+					decision.scope(string(scope), true, false)
+					decision.end("failed", http.StatusForbidden, err)
 					ctx.HTTPError(http.StatusForbidden, "tokenRequiresScope", "parsing public resource scope failed: "+err.Error())
 					return
 				}
+				decision.scope(string(scope), true, publicOnly)
 
 				if publicOnly {
 					// a public-only token must not reach limited-visibility owners either,
 					// matching how orgs/users are enforced elsewhere in this file
 					if ctx.Package != nil && !ctx.Package.Owner.Visibility.IsPublic() {
+						decision.end("refused_public_only", http.StatusForbidden, nil)
 						ctx.HTTPError(http.StatusForbidden, "reqToken", "token scope is limited to public packages")
 						return
 					}
@@ -85,10 +94,12 @@ func reqPackageAccess(accessMode perm.AccessMode) func(ctx *context.Context) {
 		}
 
 		if ctx.Package.AccessMode < accessMode && !ctx.IsUserSiteAdmin() {
+			decision.end("refused_permission", http.StatusUnauthorized, nil)
 			ctx.Resp.Header().Set("WWW-Authenticate", `Basic realm="Gitea Package API"`)
 			ctx.HTTPError(http.StatusUnauthorized, "reqPackageAccess", "user should have specific permission or be a site admin")
 			return
 		}
+		decision.end("granted", http.StatusOK, nil)
 	}
 }
 
@@ -106,10 +117,11 @@ func verifyAuth(r *web.Router, authMethods []auth.Method, opts verifyAuthOptions
 		var err error
 		ctx.Doer, err = authGroup.Verify(ctx.Req, ctx.Resp, ctx, ctx.Session)
 		ctx.IsSigned = ctx.Doer != nil
+		recordAuth(ctx, len(authMethods), err)
 		if opts.afterAuthCallback != nil {
 			opts.afterAuthCallback(ctx, err)
 		} else if err != nil {
-			log.Error("Failed to verify user: %v", err)
+			log.Warn("Failed to verify user: %v", err)
 			ctx.HTTPError(http.StatusUnauthorized, "Failed to authenticate user")
 		}
 	})

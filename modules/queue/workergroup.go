@@ -11,6 +11,10 @@ import (
 	"time"
 
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -92,6 +96,17 @@ func (q *WorkerPoolQueue[T]) doDispatchBatchToWorker(wg *workerGroup[T], flushCh
 // doWorkerHandle calls the safeHandler to handle a batch of items, and it increases/decreases the active worker number.
 // If the context has been canceled, it should not be caller because the "Push" still needs the context, in such case, call q.safeHandler directly
 func (q *WorkerPoolQueue[T]) doWorkerHandle(batch []T) {
+	_, span := logika.Tracer.Start(context.Background(), "queue_batch_handle", trace.WithNewRoot(),
+		trace.WithAttributes(attribute.String("queue_name", q.GetName()), attribute.Int64("queue_batch_items", int64(len(batch)))))
+	defer span.End()
+	requeued, requeueLost := 0, 0
+	flushing := q.isFlushing.Load()
+	outcome := "handled"
+	defer func() {
+		span.SetAttributes(attribute.String("queue_batch_outcome", outcome), attribute.Int64("queue_batch_requeued", int64(requeued)),
+			attribute.Int64("queue_batch_lost", int64(requeueLost)), attribute.Bool("queue_flushing", flushing))
+	}()
+
 	q.workerNumMu.Lock()
 	q.workerActiveNum++
 	q.workerNumMu.Unlock()
@@ -103,10 +118,19 @@ func (q *WorkerPoolQueue[T]) doWorkerHandle(batch []T) {
 	}()
 
 	unhandled := q.safeHandler(batch...)
+	span.SetAttributes(attribute.Int64("queue_batch_unhandled", int64(len(unhandled))))
+	switch {
+	case len(unhandled) == 0:
+	case len(unhandled) == len(batch):
+		outcome = "failed_all"
+	default:
+		outcome = "partial"
+	}
 	// if none of the items were handled, it should back-off for a few seconds
 	// in this case the handler (eg: document indexer) may have encountered some errors/failures
 	if len(unhandled) == len(batch) && unhandledItemRequeueDuration.Load() != 0 {
-		if q.isFlushing.Load() {
+		if flushing {
+			outcome = "failed_all_flushing"
 			return // do not requeue items when flushing, since all items failed, requeue them will continue failing.
 		}
 		log.Error("Queue %q failed to handle batch of %d items, backoff for a few seconds", q.GetName(), len(batch))
@@ -119,9 +143,16 @@ func (q *WorkerPoolQueue[T]) doWorkerHandle(batch []T) {
 	}
 	for _, item := range unhandled {
 		if err := q.Push(item); err != nil {
-			if !q.basePushForShutdown(item) {
+			if q.basePushForShutdown(item) {
+				requeued++
+			} else {
+				requeueLost++
+				outcome = "requeue_lost"
+				logika.Fail(span, err)
 				log.Error("Failed to requeue item for queue %q when calling handler: %v", q.GetName(), err)
 			}
+		} else {
+			requeued++
 		}
 	}
 }

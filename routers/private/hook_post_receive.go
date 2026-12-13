@@ -13,6 +13,7 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/private"
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
@@ -22,6 +23,8 @@ import (
 	gitea_context "gitea.dev/services/context"
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func hookPostReceiveCollectPushUpdates(opts *private.HookOptions, repo *repo_model.Repository) []*repo_module.PushUpdateOptions {
@@ -88,14 +91,32 @@ func HookPostReceive(ctx *gitea_context.PrivateContext) {
 	// So even if any error happens, nothing can be stopped or undone, so the errors should be skipped
 	repo := ctx.Repo.Repository
 	wasEmpty := repo.IsEmpty
+	branchTagRefs := 0
+	for _, ref := range opts.RefFullNames {
+		if ref.IsBranch() || ref.IsTag() {
+			branchTagRefs++
+		}
+	}
+	s := startCheck(ctx, "git_post_receive",
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", opts.UserID),
+		attribute.Int("refs_received", len(opts.RefFullNames)),
+		attribute.Int("branch_tag_refs_received", branchTagRefs),
+		attribute.Bool("repo_was_empty", wasEmpty))
+	defer s.end()
+	s.outcome = "completed"
 	updates := hookPostReceiveCollectPushUpdates(opts, repo)
-	hookPostReceiveUpdateRepoByOptions(ctx, opts, repo) // push options are only honored while the repo is still empty
+	hookPostReceiveUpdateRepoByOptions(ctx, opts, repo, s) // push options are only honored while the repo is still empty
 	hookPostReceiveSyncDatabaseBranches(ctx, opts, repo, updates)
 
 	// handle async updates (e.g.: notification, cache management, repo update time, etc.)
-	if err := repo_service.PushUpdates(updates...); err != nil {
-		log.Error("failed to push updates: %v", err)
+	pushErr := repo_service.PushUpdates(updates...)
+	if pushErr != nil {
+		s.outcome = "push_updates_failed"
+		logika.Fail(s.span, pushErr)
+		log.Error("failed to push updates: %v", pushErr)
 	}
+	s.set(attribute.Int("push_updates_queued", util.Iif(pushErr == nil, len(updates), 0)))
 
 	if wasEmpty && !repo.IsFork {
 		ctx.JSON(http.StatusOK, private.HookPostReceiveResult{})
@@ -104,19 +125,27 @@ func HookPostReceive(ctx *gitea_context.PrivateContext) {
 	hookPostReceiveRespondWithTrailer(ctx, opts, repo)
 }
 
-func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, opts *private.HookOptions, repo *repo_model.Repository) {
+func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, opts *private.HookOptions, repo *repo_model.Repository, s *checkSpan) {
 	isPrivate := opts.GitPushOptions.Bool(private.GitPushOptionRepoPrivate)
 	isTemplate := opts.GitPushOptions.Bool(private.GitPushOptionRepoTemplate)
 	// Handle Push Options
 	if !isPrivate.Has() && !isTemplate.Has() {
 		return
 	}
+	wasPrivate, wasTemplate := repo.IsPrivate, repo.IsTemplate
+	doerIsRepoAdmin := false
+	defer func() {
+		s.set(attribute.Bool("push_options_doer_is_admin", doerIsRepoAdmin),
+			attribute.Bool("visibility_changed", repo.IsPrivate != wasPrivate),
+			attribute.Bool("template_flag_changed", repo.IsTemplate != wasTemplate))
+	}()
 
 	if !loadContextDoerPermission(ctx, opts.UserID, opts.UserExtDoerData) {
 		return
 	}
 
-	if !ctx.Repo.Permission.IsAdmin() {
+	doerIsRepoAdmin = ctx.Repo.Permission.IsAdmin()
+	if !doerIsRepoAdmin {
 		return
 	}
 

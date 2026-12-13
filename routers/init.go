@@ -15,6 +15,7 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/gitcmd"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/markup"
 	"gitea.dev/modules/markup/external"
 	"gitea.dev/modules/setting"
@@ -55,24 +56,41 @@ import (
 	"gitea.dev/services/uinotification"
 	"gitea.dev/services/webhook"
 	websocket_service "gitea.dev/services/websocket"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func mustInit(fn func() error) {
+	name := runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name()
+	_, span := logika.Tracer.Start(context.Background(), "server_init_step", trace.WithAttributes(attribute.String("init_step", name)))
 	err := fn()
+	endInitStep(span, err)
 	if err != nil {
-		ptr := reflect.ValueOf(fn).Pointer()
-		fi := runtime.FuncForPC(ptr)
-		log.Fatal("%s failed: %v", fi.Name(), err)
+		log.Fatal("%s failed: %v", name, err)
 	}
 }
 
 func mustInitCtx(ctx context.Context, fn func(ctx context.Context) error) {
+	name := runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name()
+	ctx, span := logika.Tracer.Start(ctx, "server_init_step", trace.WithAttributes(attribute.String("init_step", name)))
 	err := fn(ctx)
+	endInitStep(span, err)
 	if err != nil {
-		ptr := reflect.ValueOf(fn).Pointer()
-		fi := runtime.FuncForPC(ptr)
-		log.Fatal("%s(ctx) failed: %v", fi.Name(), err)
+		log.Fatal("%s(ctx) failed: %v", name, err)
 	}
+}
+
+// endInitStep closes an init step's span; log.Fatal exits the process right after, so a failed step is the last thing
+// the span can say about the process.
+func endInitStep(span trace.Span, err error) {
+	outcome := "succeeded"
+	if err != nil {
+		outcome = "failed"
+		logika.Fail(span, err)
+	}
+	span.SetAttributes(attribute.String("outcome", outcome))
+	span.End()
 }
 
 func syncAppConfForGit(ctx context.Context) error {

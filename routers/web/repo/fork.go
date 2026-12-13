@@ -24,6 +24,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -144,10 +146,19 @@ func ForkPost(ctx *context.Context) {
 	if ctx.Written() {
 		return
 	}
+	u := BeginUnit(ctx, "repo_fork_web",
+		attribute.Int64("repo_id", forkRepo.ID),
+		attribute.Int64("user_id", DoerID(ctx)),
+		attribute.Int64("repo_owner_id", forkRepo.OwnerID),
+		attribute.Int64("fork_owner_user_id", ctxUser.ID),
+		attribute.Bool("fork_owner_is_organization", ctxUser.IsOrganization()),
+	)
+	defer u.End()
 
 	ctx.Data["ContextUser"] = ctxUser
 
 	if ctx.HasError() {
+		u.Outcome("refused_invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
@@ -156,11 +167,14 @@ func ForkPost(ctx *context.Context) {
 	traverseParentRepo := forkRepo
 	for {
 		if !repository.CanUserForkBetweenOwners(ctxUser.ID, traverseParentRepo.OwnerID) {
+			u.Outcome("refused_same_owner")
 			ctx.JSONError(ctx.Tr("repo.settings.new_owner_has_same_repo"))
 			return
 		}
 		repo := repo_model.GetForkedRepo(ctx, ctxUser.ID, traverseParentRepo.ID)
 		if repo != nil {
+			u.Outcome("existing_fork")
+			u.Set(attribute.Int64("fork_repo_id", repo.ID))
 			ctx.JSONRedirect(ctxUser.HomeLink() + "/" + url.PathEscape(repo.Name))
 			return
 		}
@@ -169,6 +183,7 @@ func ForkPost(ctx *context.Context) {
 		}
 		traverseParentRepo, err = repo_model.GetRepositoryByID(ctx, traverseParentRepo.ForkID)
 		if err != nil {
+			u.Fail(err)
 			ctx.ServerError("GetRepositoryByID", err)
 			return
 		}
@@ -178,14 +193,20 @@ func ForkPost(ctx *context.Context) {
 	if ctxUser.IsOrganization() {
 		isAllowedToFork, err := organization.OrgFromUser(ctxUser).CanCreateOrgRepo(ctx, ctx.Doer.ID)
 		if err != nil {
+			u.Fail(err)
 			ctx.ServerError("CanCreateOrgRepo", err)
 			return
 		} else if !isAllowedToFork {
+			u.Set(attribute.Bool("doer_can_create_org_repo", false))
+			u.Outcome("refused_not_org_member")
 			ctx.HTTPError(http.StatusForbidden)
 			return
 		}
 	}
 
+	if ctxUser.IsOrganization() {
+		u.Set(attribute.Bool("doer_can_create_org_repo", true))
+	}
 	repo := ForkRepoTo(ctx, ctxUser, repo_service.ForkRepoOptions{
 		BaseRepo:     forkRepo,
 		Name:         form.RepoName,
@@ -194,6 +215,11 @@ func ForkPost(ctx *context.Context) {
 	})
 	if ctx.Written() {
 		return
+	}
+	u.Outcome("forked")
+	stored, err := repo_model.GetRepositoryByID(ctx, repo.ID)
+	if err == nil {
+		u.Set(attribute.Int64("fork_repo_id", stored.ID), attribute.Int64("fork_parent_repo_id_stored", stored.ForkID), attribute.Int64("fork_owner_user_id_stored", stored.OwnerID))
 	}
 	ctx.JSONRedirect(ctxUser.HomeLink() + "/" + url.PathEscape(repo.Name))
 }

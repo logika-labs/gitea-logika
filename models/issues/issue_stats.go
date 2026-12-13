@@ -8,7 +8,11 @@ import (
 	"fmt"
 
 	"gitea.dev/models/db"
+	"gitea.dev/modules/logika"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -80,7 +84,26 @@ func CountIssues(ctx context.Context, opts *IssuesOptions, otherConds ...builder
 }
 
 // GetIssueStats returns issue statistic information by given conditions.
-func GetIssueStats(ctx context.Context, opts *IssuesOptions) (*IssueStats, error) {
+func GetIssueStats(ctx context.Context, opts *IssuesOptions) (stats *IssueStats, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_stats", trace.WithAttributes(
+		attribute.Int64("stats_repo_ids", int64(len(opts.RepoIDs))),
+		attribute.Int64("stats_issue_ids", int64(len(opts.IssueIDs))),
+		attribute.Int64("stats_label_filters", int64(len(opts.LabelIDs)+len(opts.IncludedLabelNames)+len(opts.ExcludedLabelNames))),
+		attribute.Bool("stats_has_pull_filter", opts.IsPull.Has()),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("stats_open_count", stats.OpenCount),
+				attribute.Int64("stats_closed_count", stats.ClosedCount),
+			)
+			if len(opts.RepoIDs) == 1 && opts.IsPull.Has() && isUnfilteredRepoStats(opts) {
+				span.SetAttributes(attribute.Int64("stats_scope_repo_id", opts.RepoIDs[0]))
+				RecordRepoIssueCounters(ctx, span, opts.RepoIDs[0], opts.IsPull.Value())
+			}
+		}
+		endSpan(span, util.Iif(err == nil, "counted", "error"), err)
+	}()
 	if len(opts.IssueIDs) <= MaxQueryParameters {
 		return getIssueStatsChunk(ctx, opts, opts.IssueIDs)
 	}
@@ -176,4 +199,12 @@ func CountOrphanedIssues(ctx context.Context) (int64, error) {
 		Where(builder.IsNull{"repository.id"}).
 		Select("COUNT(`issue`.`id`)").
 		Count()
+}
+
+// isUnfilteredRepoStats reports whether the options select every issue (or pull request) of one repository, the set its
+// stored counters stand for.
+func isUnfilteredRepoStats(opts *IssuesOptions) bool {
+	return len(opts.IssueIDs) == 0 && len(opts.LabelIDs) == 0 && len(opts.IncludedLabelNames) == 0 && len(opts.ExcludedLabelNames) == 0 &&
+		len(opts.MilestoneIDs) == 0 && len(opts.IncludeMilestones) == 0 && len(opts.ProjectIDs) == 0 &&
+		opts.AssigneeID == "" && opts.PosterID == "" && opts.MentionedID == 0 && opts.ReviewRequestedID == 0 && opts.ReviewedID == 0
 }

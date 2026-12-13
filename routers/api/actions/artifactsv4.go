@@ -107,6 +107,7 @@ import (
 	actions_module "gitea.dev/modules/actions"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
@@ -115,6 +116,9 @@ import (
 	"gitea.dev/modules/web"
 	"gitea.dev/services/actions"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -132,6 +136,8 @@ func ArtifactV4Contexter() func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			ctx := newArtifactContext(resp, req)
+			reqSpan := startArtifactRequest(ctx, "v4_signed")
+			defer reqSpan.end(ctx)
 			next.ServeHTTP(ctx.Resp, ctx.Req)
 		})
 	}
@@ -493,13 +499,23 @@ func (r *artifactV4Routes) finalizeArtifact(ctx *ArtifactContext) {
 		return
 	}
 
+	_, span := logika.Tracer.Start(ctx, "actions_artifact_finalize", trace.WithAttributes(
+		attribute.Int64("actions_run_id", runID),
+		attribute.Int64("actions_task_id", ctx.ActionTask.ID),
+		attribute.Int64("actions_artifact_requested_size", req.Size),
+		attribute.Bool("actions_artifact_hash_given", req.GetHash().GetValue() != ""),
+	))
+	defer span.End()
+
 	// get artifact by name
 	artifact, err := r.getOwnAttemptArtifactByName(ctx, runID, ctx.ActionTask.Job.RunAttemptID, req.Name)
 	if err != nil {
+		span.SetAttributes(attribute.String("outcome", "refused_artifact_not_found"))
 		log.Error("Error artifact not found: %v", err)
 		ctx.HTTPError(http.StatusNotFound, "Error artifact not found")
 		return
 	}
+	span.SetAttributes(attribute.Int64("actions_artifact_id", artifact.ID))
 
 	if setting.Actions.ArtifactStorage.ServeDirect() && setting.Actions.ArtifactStorage.Type == setting.AzureBlobStorageType {
 		r.finalizeAzureServeDirect(ctx, &req, artifact)
@@ -509,8 +525,15 @@ func (r *artifactV4Routes) finalizeArtifact(ctx *ArtifactContext) {
 
 	// Return on finalize error
 	if ctx.Written() {
+		span.SetAttributes(attribute.String("outcome", "failed"), attribute.Int64("actions_artifact_stored_size", artifact.FileSize))
+		span.SetStatus(codes.Error, "artifact not finalized")
 		return
 	}
+	span.SetAttributes(
+		attribute.String("outcome", "confirmed"),
+		attribute.Int64("actions_artifact_stored_size", artifact.FileSize),
+		attribute.Bool("actions_artifact_upload_confirmed", artifact.Status == actions_model.ArtifactStatusUploadConfirmed),
+	)
 
 	respData := FinalizeArtifactResponse{
 		Ok:         true,

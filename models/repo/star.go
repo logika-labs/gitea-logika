@@ -8,8 +8,11 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -26,16 +29,32 @@ func init() {
 }
 
 // StarRepo or unstar repository.
-func StarRepo(ctx context.Context, doer *user_model.User, repo *Repository, star bool) error {
+func StarRepo(ctx context.Context, doer *user_model.User, repo *Repository, star bool) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "repo_star", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.Bool("repo_star_requested", star),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		staring := IsStaring(ctx, doer.ID, repo.ID)
+		span.SetAttributes(attribute.Bool("repo_star_was_starred", staring))
 
 		if star {
 			if user_model.IsUserBlockedBy(ctx, doer, repo.OwnerID) {
+				outcome = "refused_blocked"
 				return user_model.ErrBlockedUser
 			}
 
 			if staring {
+				outcome = "skipped_already_starred"
 				return nil
 			}
 
@@ -48,8 +67,10 @@ func StarRepo(ctx context.Context, doer *user_model.User, repo *Repository, star
 			if _, err := db.Exec(ctx, "UPDATE `user` SET num_stars = num_stars + 1 WHERE id = ?", doer.ID); err != nil {
 				return err
 			}
+			outcome = "starred"
 		} else {
 			if !staring {
+				outcome = "skipped_not_starred"
 				return nil
 			}
 
@@ -62,8 +83,18 @@ func StarRepo(ctx context.Context, doer *user_model.User, repo *Repository, star
 			if _, err := db.Exec(ctx, "UPDATE `user` SET num_stars = num_stars - 1 WHERE id = ?", doer.ID); err != nil {
 				return err
 			}
+			outcome = "unstarred"
 		}
 
+		var stored int64
+		if _, err := db.GetEngine(ctx).Table("repository").Where("id = ?", repo.ID).Cols("num_stars").Get(&stored); err != nil {
+			return err
+		}
+		rows, err := db.GetEngine(ctx).Where("repo_id = ?", repo.ID).Count(&Star{})
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("repo_num_stars_stored", stored), attribute.Int64("repo_star_rows", rows))
 		return nil
 	})
 }

@@ -21,11 +21,15 @@ import (
 	"gitea.dev/modules/globallock"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	packages_module "gitea.dev/modules/packages"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -91,6 +95,13 @@ func CreatePackageOrAddFileToExisting(ctx context.Context, pvci *PackageCreation
 }
 
 func createPackageAndAddFile(ctx context.Context, pvci *PackageCreationInfo, pfci *PackageFileCreationInfo, allowDuplicate bool) (*packages_model.PackageVersion, *packages_model.PackageFile, error) {
+	ctx, span := startUpload(ctx, &pvci.PackageInfo, pfci)
+	pv, pf, err := createPackageAndAddFileInTx(ctx, pvci, pfci, allowDuplicate)
+	endUpload(ctx, span, pf, err)
+	return pv, pf, err
+}
+
+func createPackageAndAddFileInTx(ctx context.Context, pvci *PackageCreationInfo, pfci *PackageFileCreationInfo, allowDuplicate bool) (*packages_model.PackageVersion, *packages_model.PackageFile, error) {
 	dbCtx, committer, err := db.TxContext(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -101,6 +112,8 @@ func createPackageAndAddFile(ctx context.Context, pvci *PackageCreationInfo, pfc
 	if err != nil {
 		return nil, nil, err
 	}
+
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("package_version_created", created))
 
 	pf, pb, blobCreated, err := addFileToPackageVersion(dbCtx, pv, &pvci.PackageInfo, pfci)
 	removeBlob := false
@@ -203,7 +216,8 @@ func createPackageAndVersion(ctx context.Context, pvci *PackageCreationInfo, all
 
 // AddFileToExistingPackage adds a file to an existing package. If the package does not exist, ErrPackageNotExist is returned
 func AddFileToExistingPackage(ctx context.Context, pvi *PackageInfo, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
-	return addFileToPackageWrapper(ctx, func(ctx context.Context) (*packages_model.PackageFile, *packages_model.PackageBlob, bool, error) {
+	ctx, span := startUpload(ctx, pvi, pfci)
+	pf, err := addFileToPackageWrapper(ctx, func(ctx context.Context) (*packages_model.PackageFile, *packages_model.PackageBlob, bool, error) {
 		pv, err := packages_model.GetVersionByNameAndVersion(ctx, pvi.Owner.ID, pvi.PackageType, pvi.Name, pvi.Version)
 		if err != nil {
 			return nil, nil, false, err
@@ -211,6 +225,8 @@ func AddFileToExistingPackage(ctx context.Context, pvi *PackageInfo, pfci *Packa
 
 		return addFileToPackageVersion(ctx, pv, pvi, pfci)
 	})
+	endUpload(ctx, span, pf, err)
+	return pf, err
 }
 
 // AddFileToPackageVersionInternal adds a file to the package
@@ -364,24 +380,31 @@ func addFileToPackageVersionUnchecked(ctx context.Context, pv *packages_model.Pa
 // CheckCountQuotaExceeded checks if the owner has more than the allowed packages
 // The check is skipped if the doer is an admin.
 func CheckCountQuotaExceeded(ctx context.Context, doer, owner *user_model.User) error {
+	limit := setting.Packages.LimitTotalOwnerCount
 	if doer.IsAdmin {
+		recordQuota(ctx, "count", doer, owner, limit, 0, 0, "skipped_admin", nil)
 		return nil
 	}
 
-	if setting.Packages.LimitTotalOwnerCount > -1 {
+	if limit > -1 {
 		totalCount, err := packages_model.CountVersions(ctx, &packages_model.PackageSearchOptions{
 			OwnerID:    owner.ID,
 			IsInternal: optional.Some(false),
 		})
 		if err != nil {
 			log.Error("CountVersions failed: %v", err)
+			recordQuota(ctx, "count", doer, owner, limit, 0, 0, "failed", err)
 			return err
 		}
-		if totalCount > setting.Packages.LimitTotalOwnerCount {
+		outcome := quotaOutcome(limit, totalCount, 0)
+		recordQuota(ctx, "count", doer, owner, limit, totalCount, 0, outcome, nil)
+		if outcome == "exceeded" {
 			return ErrQuotaTotalCount
 		}
+		return nil
 	}
 
+	recordQuota(ctx, "count", doer, owner, limit, 0, 0, "unlimited", nil)
 	return nil
 }
 
@@ -389,6 +412,7 @@ func CheckCountQuotaExceeded(ctx context.Context, doer, owner *user_model.User) 
 // The check is skipped if the doer is an admin.
 func CheckSizeQuotaExceeded(ctx context.Context, doer, owner *user_model.User, packageType packages_model.Type, uploadSize int64) error {
 	if doer.IsAdmin {
+		recordQuota(ctx, "total_size", doer, owner, setting.Packages.LimitTotalOwnerSize, 0, uploadSize, "skipped_admin", nil)
 		return nil
 	}
 
@@ -441,23 +465,31 @@ func CheckSizeQuotaExceeded(ctx context.Context, doer, owner *user_model.User, p
 	case packages_model.TypeVagrant:
 		typeSpecificSize = setting.Packages.LimitSizeVagrant
 	}
-	if typeSpecificSize > -1 && typeSpecificSize < uploadSize {
+	typeOutcome := quotaOutcome(typeSpecificSize, 0, uploadSize)
+	recordQuota(ctx, "type_size", doer, owner, typeSpecificSize, 0, uploadSize, typeOutcome, nil)
+	if typeOutcome == "exceeded" {
 		return ErrQuotaTypeSize
 	}
 
-	if setting.Packages.LimitTotalOwnerSize > -1 {
+	limit := setting.Packages.LimitTotalOwnerSize
+	if limit > -1 {
 		totalSize, err := packages_model.CalculateFileSize(ctx, &packages_model.PackageFileSearchOptions{
 			OwnerID: owner.ID,
 		})
 		if err != nil {
 			log.Error("CalculateFileSize failed: %v", err)
+			recordQuota(ctx, "total_size", doer, owner, limit, 0, uploadSize, "failed", err)
 			return err
 		}
-		if totalSize+uploadSize > setting.Packages.LimitTotalOwnerSize {
+		outcome := quotaOutcome(limit, totalSize, uploadSize)
+		recordQuota(ctx, "total_size", doer, owner, limit, totalSize, uploadSize, outcome, nil)
+		if outcome == "exceeded" {
 			return ErrQuotaTotalSize
 		}
+		return nil
 	}
 
+	recordQuota(ctx, "total_size", doer, owner, limit, 0, uploadSize, "unlimited", nil)
 	return nil
 }
 
@@ -512,11 +544,15 @@ func RemovePackageVersionByNameAndVersion(ctx context.Context, doer *user_model.
 }
 
 // RemovePackageVersion deletes the package version and all associated files
-func RemovePackageVersion(ctx context.Context, doer *user_model.User, pv *packages_model.PackageVersion) error {
+func RemovePackageVersion(ctx context.Context, doer *user_model.User, pv *packages_model.PackageVersion) (err error) {
+	ctx, span := startRemove(ctx, "version", doer, pv.PackageID, pv.ID)
+	defer func() { endRemove(ctx, span, err, packages_model.HasVersionFileReferences, pv.ID) }()
+
 	pd, err := packages_model.GetPackageDescriptor(ctx, pv)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("package_owner_id", pd.Package.OwnerID))
 	if err := GetSpecManager().Get(pd.Package.Type).OnBeforeRemovePackageVersion(ctx, doer, pd); err != nil {
 		return err
 	}
@@ -643,6 +679,8 @@ func OpenBlobStream(pb *packages_model.PackageBlob) (io.ReadSeekCloser, error) {
 // OpenBlobForDownload returns the content of the specific package blob and increases the download counter.
 // If the storage supports direct serving and it's enabled, only the direct serving url is returned.
 func OpenBlobForDownload(ctx context.Context, pf *packages_model.PackageFile, pb *packages_model.PackageBlob, method string, serveDirectReqParams *storage.ServeDirectOptions) (io.ReadSeekCloser, *url.URL, *packages_model.PackageFile, error) {
+	ctx, span := startDownload(ctx, pf, pb, method)
+	defer span.End()
 	key := packages_module.BlobHash256Key(pb.HashSHA256)
 
 	cs := packages_module.NewContentStore()
@@ -661,19 +699,34 @@ func OpenBlobForDownload(ctx context.Context, pf *packages_model.PackageFile, pb
 		s, err = cs.OpenBlob(key)
 	}
 	if err != nil {
+		logika.Fail(span, err)
+		span.SetAttributes(attribute.String("outcome", "failed"))
 		return nil, nil, nil, err
 	}
 
+	counted := false
 	if pf.IsLead && method == http.MethodGet {
 		if err := packages_model.IncrementDownloadCounter(ctx, pf.VersionID); err != nil {
 			log.Error("Error incrementing download counter: %v", err)
+			logika.Fail(span, err)
+		} else {
+			counted = true
 		}
 	}
+	outcome := "served"
+	if u != nil {
+		outcome = "redirected_direct"
+	}
+	span.SetAttributes(attribute.String("outcome", outcome), attribute.Bool("package_download_counted", counted))
 	return s, u, pf, nil
 }
 
 // RemovePackage deletes the package and all its versions
-func RemovePackage(ctx context.Context, doer *user_model.User, p *packages_model.Package) error {
+func RemovePackage(ctx context.Context, doer *user_model.User, p *packages_model.Package) (err error) {
+	ctx, span := startRemove(ctx, "package", doer, p.ID, 0)
+	span.SetAttributes(attribute.Int64("package_owner_id", p.OwnerID))
+	defer func() { endRemovePackage(ctx, span, err, p.ID) }()
+
 	pds, err := packages_model.GetAllPackageDescriptors(ctx, p)
 	if err != nil {
 		return err

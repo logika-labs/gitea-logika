@@ -55,7 +55,7 @@ func deleteOrganization(ctx context.Context, org *org_model.Organization) error 
 }
 
 // DeleteOrganization completely and permanently deletes everything of organization.
-func DeleteOrganization(ctx context.Context, org *org_model.Organization, purge bool) error {
+func deleteOrganizationAndData(ctx context.Context, org *org_model.Organization, purge bool) error {
 	// outside the transaction below, because each repository deletion owns one and deletes storage after committing
 	if purge {
 		if err := repo_service.DeleteOwnerRepositoriesDirectly(ctx, org.AsUser()); err != nil {
@@ -157,7 +157,7 @@ func updateRepoForVisibilityChanged(ctx context.Context, repo *repo_model.Reposi
 	return nil
 }
 
-func ChangeOrganizationVisibility(ctx context.Context, org *org_model.Organization, visibility structs.VisibleType) error {
+func changeOrganizationVisibility(ctx context.Context, org *org_model.Organization, visibility structs.VisibleType) error {
 	if org.Visibility == visibility {
 		return nil
 	}

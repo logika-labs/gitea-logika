@@ -10,7 +10,11 @@ import (
 	issues_model "gitea.dev/models/issues"
 	access_model "gitea.dev/models/perm/access"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ClearLabels clears all of an issue's labels
@@ -45,7 +49,23 @@ func AddLabels(ctx context.Context, issue *issues_model.Issue, doer *user_model.
 }
 
 // RemoveLabel removes a label from issue by given ID.
-func RemoveLabel(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, label *issues_model.Label) error {
+func RemoveLabel(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, label *issues_model.Label) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_label_remove", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int64("label_id", label.ID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		if err := issue.LoadRepo(ctx); err != nil {
 			return err
@@ -55,7 +75,10 @@ func RemoveLabel(ctx context.Context, issue *issues_model.Issue, doer *user_mode
 		if err != nil {
 			return err
 		}
-		if !perm.CanWriteIssuesOrPulls(issue.IsPull) {
+		canWrite := perm.CanWriteIssuesOrPulls(issue.IsPull)
+		span.SetAttributes(attribute.Bool("doer_can_write_issues", canWrite))
+		if !canWrite {
+			outcome = "refused_no_write"
 			if label.OrgID > 0 {
 				return issues_model.ErrOrgLabelNotExist{}
 			}
@@ -66,6 +89,10 @@ func RemoveLabel(ctx context.Context, issue *issues_model.Issue, doer *user_mode
 	}); err != nil {
 		return err
 	}
+	if n, countErr := db.GetEngine(ctx).Where("issue_id = ? AND label_id = ?", issue.ID, label.ID).Count(new(issues_model.IssueLabel)); countErr == nil {
+		span.SetAttributes(attribute.Int64("issue_label_rows_remaining", n))
+	}
+	outcome = "removed"
 
 	notify_service.IssueChangeLabels(ctx, doer, issue, nil, []*issues_model.Label{label})
 	return nil

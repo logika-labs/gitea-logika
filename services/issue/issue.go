@@ -19,18 +19,56 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/storage"
 	"gitea.dev/modules/util"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // NewIssue creates new issue with labels for repository.
-func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_model.Issue, labelIDs []int64, uuids []string, assigneeIDs, projectIDs []int64) error {
+func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_model.Issue, labelIDs []int64, uuids []string, assigneeIDs, projectIDs []int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_open", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("repo_owner_id", repo.OwnerID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("issue_assignees_requested", int64(len(assigneeIDs))),
+		attribute.Int64("issue_projects_requested", int64(len(projectIDs))),
+		attribute.Int64("issue_labels_requested", int64(len(labelIDs))),
+	))
+	outcome := "error"
+	defer func() {
+		if outcome == "created" {
+			span.SetAttributes(attribute.Int64("issue_id", issue.ID))
+			if n, countErr := db.GetEngine(ctx).Where("issue_id = ?", issue.ID).Count(new(issues_model.IssueAssignees)); countErr == nil {
+				span.SetAttributes(attribute.Int64("issue_assignees_stored", n))
+			}
+			if n, countErr := db.GetEngine(ctx).Where("issue_id = ?", issue.ID).Count(new(project_model.ProjectIssue)); countErr == nil {
+				span.SetAttributes(attribute.Int64("issue_projects_stored", n))
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	if err := issue.LoadPoster(ctx); err != nil {
 		return err
 	}
 
-	if user_model.IsUserBlockedBy(ctx, issue.Poster, repo.OwnerID) || user_model.IsUserBlockedBy(ctx, issue.Poster, assigneeIDs...) {
+	blockedByOwner := user_model.IsUserBlockedBy(ctx, issue.Poster, repo.OwnerID)
+	blockedByAssignee := user_model.IsUserBlockedBy(ctx, issue.Poster, assigneeIDs...)
+	span.SetAttributes(
+		attribute.Int64("issue_poster_id", issue.PosterID),
+		attribute.Bool("issue_poster_blocked_by_owner", blockedByOwner),
+		attribute.Bool("issue_poster_blocked_by_assignee", blockedByAssignee),
+	)
+	if blockedByOwner || blockedByAssignee {
+		outcome = "refused_blocked_user"
 		return user_model.ErrBlockedUser
 	}
 
@@ -44,6 +82,7 @@ func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_mo
 			assignee, err := user_model.GetUserByID(ctx, assigneeID)
 			if err != nil {
 				log.Error("GetUserByID: %v", err)
+				logika.Fail(span, fmt.Errorf("assignee %d dropped: %w", assigneeID, err))
 				continue
 			}
 			assignees[assigneeID] = assignee
@@ -68,6 +107,7 @@ func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_mo
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("issue_mention_count", int64(len(mentions))))
 
 	notify_service.NewIssue(ctx, issue, mentions)
 	if len(issue.Labels) > 0 {
@@ -83,6 +123,7 @@ func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_mo
 		}
 	}
 
+	outcome = "created"
 	return nil
 }
 
@@ -150,7 +191,28 @@ func ChangeIssueRef(ctx context.Context, issue *issues_model.Issue, doer *user_m
 }
 
 // DeleteIssue deletes an issue
-func DeleteIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Issue) error {
+func DeleteIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Issue) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_remove", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Bool("issue_is_closed_before", issue.IsClosed),
+		attribute.Int64("user_id", func() int64 {
+			if doer == nil {
+				return 0
+			}
+			return doer.ID
+		}()),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+
 	// load issue before deleting it
 	if err := issue.LoadAttributes(ctx); err != nil {
 		return err
@@ -158,12 +220,26 @@ func DeleteIssue(ctx context.Context, doer *user_model.User, issue *issues_model
 	if err := issue.LoadPullRequest(ctx); err != nil {
 		return err
 	}
+	labelIDs := make([]int64, 0, len(issue.Labels))
+	for _, label := range issue.Labels {
+		labelIDs = append(labelIDs, label.ID)
+	}
+	span.SetAttributes(attribute.Int64("issue_labels_before", int64(len(labelIDs))))
 
 	// delete entries in database
 	attachmentPaths, err := deleteIssue(ctx, issue)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.Int64("issue_attachment_files", int64(len(attachmentPaths))),
+		attribute.Int64("issue_child_rows_remaining", issues_model.IssueChildRows(ctx, issue.ID)),
+		attribute.Int64("issue_label_counters_stale", issues_model.LabelsWithStaleCounters(ctx, labelIDs)),
+	)
+	if n, countErr := db.GetEngine(ctx).ID(issue.ID).Count(new(issues_model.Issue)); countErr == nil {
+		span.SetAttributes(attribute.Int64("issue_rows_remaining", n))
+	}
+	issues_model.RecordRepoIssueCounters(ctx, span, issue.RepoID, issue.IsPull)
 	for _, attachmentPath := range attachmentPaths {
 		system_model.RemoveStorageWithNotice(ctx, storage.Attachments, "Delete issue attachment", attachmentPath)
 	}
@@ -180,6 +256,7 @@ func DeleteIssue(ctx context.Context, doer *user_model.User, issue *issues_model
 
 	notify_service.DeleteIssue(ctx, doer, issue)
 
+	outcome = "deleted"
 	return nil
 }
 

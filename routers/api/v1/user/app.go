@@ -6,6 +6,7 @@ package user
 
 import (
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strconv"
 	"strings"
@@ -102,6 +103,13 @@ func CreateAccessToken(ctx *context.APIContext) {
 
 	form := web.GetForm[*api.CreateAccessTokenOption](ctx)
 
+	span := utils.StartAction(ctx, "api_token_create",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("token_owner_id", ctx.ContextUser.ID),
+		attribute.Int("token_scopes_requested", len(form.Scopes)))
+	defer utils.EndAction(ctx, span)
+
 	t := &auth_model.AccessToken{
 		UID:  ctx.ContextUser.ID,
 		Name: form.Name,
@@ -130,12 +138,14 @@ func CreateAccessToken(ctx *context.APIContext) {
 
 	// a token-authenticated request must not mint a token with a broader scope than its own
 	apiTokenScope, hasApiTokenScope := ctx.Data["ApiTokenScope"].(auth_model.AccessTokenScope)
+	span.SetAttributes(attribute.String("token_scope_requested", string(scope)), attribute.Bool("created_by_token", hasApiTokenScope))
 	if hasApiTokenScope {
 		hasScope, err := apiTokenScope.CanCreateChildScope(scope)
 		if err != nil {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		span.SetAttributes(attribute.String("authenticating_token_scope", string(apiTokenScope)), attribute.Bool("parent_token_allows_scope", hasScope))
 		if !hasScope {
 			ctx.APIError(http.StatusForbidden, "cannot create an access token with a broader scope than the authenticating token")
 			return
@@ -190,6 +200,12 @@ func DeleteAccessToken(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/error"
+
+	span := utils.StartAction(ctx, "api_token_delete",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("token_owner_id", ctx.ContextUser.ID))
+	defer utils.EndAction(ctx, span)
 
 	token := ctx.PathParam("id")
 	tokenID, _ := strconv.ParseInt(token, 0, 64)

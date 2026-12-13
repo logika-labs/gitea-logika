@@ -12,6 +12,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	"gitea.dev/services/repository/files"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func CherryPick(ctx *context.Context) {
@@ -42,11 +44,14 @@ func CherryPick(ctx *context.Context) {
 
 func CherryPickPost(ctx *context.Context) {
 	fromCommitID := ctx.PathParam("sha")
-	parsed := prepareEditorCommitSubmittedForm[*forms.CherryPickForm](ctx)
+	u := BeginUnit(ctx, "repo_file_commit", attribute.Int64("repo_id", RepoID(ctx)), attribute.Int64("user_id", DoerID(ctx)))
+	defer u.End()
+	parsed := prepareEditorCommitSubmittedForm[*forms.CherryPickForm](ctx, u)
 	if ctx.Written() {
 		return
 	}
 
+	u.Set(attribute.String("file_commit_operation", util.Iif(parsed.form.Revert, "revert", "cherry_pick")))
 	defaultCommitMessage := util.Iif(parsed.form.Revert, ctx.Locale.TrString("repo.commit.revert-header", fromCommitID), ctx.Locale.TrString("repo.commit.cherry-pick-header", fromCommitID))
 	opts := &files.ApplyDiffPatchOptions{
 		LastCommitID: parsed.form.LastCommit,
@@ -75,9 +80,11 @@ func CherryPickPost(ctx *context.Context) {
 			}
 		}
 		if err != nil {
-			editorHandleFileOperationError(ctx, parsed.NewBranchName, err)
+			editorHandleFileOperationError(ctx, u, parsed.NewBranchName, err)
 			return
 		}
 	}
+	u.Outcome("committed")
+	u.Set(attribute.Bool("file_commit_branch_exists_after", ctx.Repo.GitRepo.IsBranchExist(ctx, parsed.NewBranchName)))
 	redirectForCommitChoice(ctx, parsed, parsed.form.TreePath)
 }

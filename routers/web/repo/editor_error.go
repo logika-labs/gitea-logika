@@ -37,16 +37,21 @@ func editorHandleFileOperationErrorRender(ctx *context_service.Context, message,
 	}
 }
 
-func editorHandleFileOperationError(ctx *context_service.Context, targetBranchName string, err error) {
+func editorHandleFileOperationError(ctx *context_service.Context, u *Unit, targetBranchName string, err error) {
 	if errAs := util.ErrorAsTranslatable(err); errAs != nil {
+		u.Outcome("refused_invalid_change")
 		ctx.JSONError(errAs.Translate(ctx.Locale))
 	} else if errAs, ok := errorAs[git.ErrNotExist](err); ok {
+		u.Outcome("refused_file_missing")
 		ctx.JSONError(ctx.Tr("repo.editor.file_modifying_no_longer_exists", errAs.RelPath))
 	} else if errAs, ok := errorAs[git_model.ErrLFSFileLocked](err); ok {
+		u.Outcome("refused_lfs_locked")
 		ctx.JSONError(ctx.Tr("repo.editor.upload_file_is_locked", errAs.Path, errAs.UserName))
 	} else if errAs, ok := errorAs[files_service.ErrFilenameInvalid](err); ok {
+		u.Outcome("refused_invalid_path")
 		ctx.JSONError(ctx.Tr("repo.editor.filename_is_invalid", errAs.Path))
 	} else if errAs, ok := errorAs[files_service.ErrFilePathInvalid](err); ok {
+		u.Outcome("refused_invalid_path")
 		switch errAs.Type {
 		case git.EntryModeSymlink:
 			ctx.JSONError(ctx.Tr("repo.editor.file_is_a_symlink", errAs.Path))
@@ -58,24 +63,33 @@ func editorHandleFileOperationError(ctx *context_service.Context, targetBranchNa
 			ctx.JSONError(ctx.Tr("repo.editor.filename_is_invalid", errAs.Path))
 		}
 	} else if errAs, ok := errorAs[files_service.ErrRepoFileAlreadyExists](err); ok {
+		u.Outcome("refused_file_exists")
 		ctx.JSONError(ctx.Tr("repo.editor.file_already_exists", errAs.Path))
 	} else if errAs, ok := errorAs[git.ErrBranchNotExist](err); ok {
+		u.Outcome("refused_branch_missing")
 		ctx.JSONError(ctx.Tr("repo.editor.branch_does_not_exist", errAs.Name))
 	} else if errAs, ok := errorAs[git_model.ErrBranchAlreadyExists](err); ok {
+		u.Outcome("refused_branch_exists")
 		ctx.JSONError(ctx.Tr("repo.editor.branch_already_exists", errAs.BranchName))
 	} else if files_service.IsErrCommitIDDoesNotMatch(err) {
+		u.Outcome("refused_stale_edit")
 		ctx.JSONError(ctx.Tr("repo.editor.commit_id_not_matching"))
 	} else if files_service.IsErrCommitIDDoesNotMatch(err) || git.IsErrPushOutOfDate(err) {
+		u.Outcome("refused_stale_edit")
 		ctx.JSONError(ctx.Tr("repo.editor.file_changed_while_editing", ctx.Repo.RepoLink+"/compare/"+util.PathEscapeSegments(ctx.Repo.CommitID)+"..."+util.PathEscapeSegments(targetBranchName)))
 	} else if errAs, ok := errorAs[*git.ErrPushRejected](err); ok {
+		u.Outcome("push_rejected")
 		if errAs.Message == "" {
 			ctx.JSONError(ctx.Tr("repo.editor.push_rejected_no_message"))
 		} else {
 			editorHandleFileOperationErrorRender(ctx, ctx.Locale.TrString("repo.editor.push_rejected"), ctx.Locale.TrString("repo.editor.push_rejected_summary"), errAs.Message)
 		}
 	} else if errors.Is(err, util.ErrNotExist) {
+		u.Outcome("refused_not_found")
 		ctx.JSONError(ctx.Tr("error.not_found"))
 	} else {
+		u.Outcome("error")
+		u.Fail(err)
 		setting.PanicInDevOrTesting("unclear err %T: %v", err, err)
 		editorHandleFileOperationErrorRender(ctx, ctx.Locale.TrString("repo.editor.failed_to_commit"), ctx.Locale.TrString("repo.editor.failed_to_commit_summary"), err.Error())
 	}

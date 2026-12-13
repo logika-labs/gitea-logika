@@ -270,7 +270,7 @@ func getRepoPullMirrorLockKey(repoID int64) string {
 }
 
 // SyncPullMirror starts the sync of the pull mirror and schedules the next run.
-func SyncPullMirror(ctx context.Context, repoID int64) bool {
+func syncPullMirror(ctx context.Context, repoID int64) bool {
 	log.Trace("SyncMirrors [repo_id: %v]", repoID)
 	defer func() {
 		err := recover()

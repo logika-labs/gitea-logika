@@ -22,9 +22,13 @@ import (
 	"gitea.dev/modules/generate"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -158,7 +162,20 @@ func keyPermissions(keyID int64) *gossh.Permissions {
 // publicKeyHandler only offers the candidate keys, it does not verify them. x/crypto assigns the
 // returned Permissions to the ssh conn once it verified the signature for that key, so a user
 // offering keys A (with a private key) and B (without one) authenticates and is served as A.
-func publicKeyHandler(ctx context.Context, conn gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+func publicKeyHandler(ctx context.Context, conn gossh.ConnMetadata, key gossh.PublicKey) (perms *gossh.Permissions, err error) {
+	_, span := logika.Tracer.Start(ctx, "ssh_public_key_auth", trace.WithAttributes(
+		attribute.String("ssh_user_requested", conn.User()), attribute.String("ssh_user_expected", setting.SSH.BuiltinServerUser),
+		attribute.Int64("ssh_trusted_cas", int64(len(setting.SSH.TrustedUserCAKeys)))))
+	defer span.End()
+	outcome, isCert, principals := "granted", false, 0
+	var keyID int64
+	defer func() {
+		span.SetAttributes(attribute.String("ssh_auth_outcome", outcome), attribute.Bool("ssh_is_certificate", isCert),
+			attribute.Int64("ssh_principals_offered", int64(principals)), attribute.Int64("public_key_id", keyID))
+		if outcome == "failed_lookup" {
+			logika.Fail(span, err)
+		}
+	}()
 	sshPubKey := string(gossh.MarshalAuthorizedKey(key))
 	fingerprint := gossh.FingerprintSHA256(key)
 	log.Debug("Handle Public Key: Fingerprint: %s from %s", fingerprint, conn.RemoteAddr())
@@ -166,22 +183,26 @@ func publicKeyHandler(ctx context.Context, conn gossh.ConnMetadata, key gossh.Pu
 	if conn.User() != setting.SSH.BuiltinServerUser {
 		log.Warn("Invalid SSH username %s - must use %s for all git operations via ssh", conn.User(), setting.SSH.BuiltinServerUser)
 		log.Warn("Failed authentication attempt from %s", conn.RemoteAddr())
+		outcome = "refused_wrong_user"
 		return nil, util.ErrPermissionDenied
 	}
 
 	// check if we have a certificate
 	if cert, ok := key.(*gossh.Certificate); ok {
+		isCert, principals = true, len(cert.ValidPrincipals)
 		log.Debug("Handle Certificate: %s Fingerprint: %s is a certificate", conn.RemoteAddr(), fingerprint)
 
 		if len(setting.SSH.TrustedUserCAKeys) == 0 {
 			log.Warn("Certificate Rejected: No trusted certificate authorities for this server")
 			log.Warn("Failed authentication attempt from %s", conn.RemoteAddr())
+			outcome = "refused_no_trusted_ca"
 			return nil, util.ErrPermissionDenied
 		}
 
 		if cert.CertType != gossh.UserCert {
 			log.Warn("Certificate Rejected: Not a user certificate")
 			log.Warn("Failed authentication attempt from %s", conn.RemoteAddr())
+			outcome = "refused_not_user_cert"
 			return nil, util.ErrPermissionDenied
 		}
 
@@ -201,6 +222,7 @@ func publicKeyHandler(ctx context.Context, conn gossh.ConnMetadata, key gossh.Pu
 		if !certChecker.IsUserAuthority(cert.SignatureKey) {
 			log.Warn("Principal Rejected: %s Untrusted Authority Signature Fingerprint %s", conn.RemoteAddr(), gossh.FingerprintSHA256(cert.SignatureKey))
 			log.Warn("Failed authentication attempt from %s", conn.RemoteAddr())
+			outcome = "refused_untrusted_ca"
 			return nil, util.ErrPermissionDenied
 		}
 
@@ -213,6 +235,7 @@ func publicKeyHandler(ctx context.Context, conn gossh.ConnMetadata, key gossh.Pu
 					continue principalLoop
 				}
 				log.Error("SearchPrincipalKey: %v", err)
+				outcome = "failed_lookup"
 				return nil, util.ErrPermissionDenied
 			}
 
@@ -221,15 +244,18 @@ func publicKeyHandler(ctx context.Context, conn gossh.ConnMetadata, key gossh.Pu
 				// User is presenting an invalid certificate - STOP any further processing
 				log.Warn("Invalid Certificate KeyID %s with Signature Fingerprint %s presented for Principal: %s from %s", cert.KeyId, gossh.FingerprintSHA256(cert.SignatureKey), principal, conn.RemoteAddr())
 				log.Warn("Failed authentication attempt from %s", conn.RemoteAddr())
+				outcome = "refused_invalid_cert"
 				return nil, util.ErrPermissionDenied
 			}
 
+			keyID = pkey.ID
 			log.Debug("Successfully authenticated: %s Certificate Fingerprint: %s Principal: %s", conn.RemoteAddr(), fingerprint, principal)
 			return keyPermissions(pkey.ID), nil
 		}
 
 		log.Warn("From %s Fingerprint: %s is a certificate, but no valid principals found", conn.RemoteAddr(), fingerprint)
 		log.Warn("Failed authentication attempt from %s", conn.RemoteAddr())
+		outcome = "refused_no_principal"
 		return nil, util.ErrPermissionDenied
 	}
 
@@ -240,12 +266,15 @@ func publicKeyHandler(ctx context.Context, conn gossh.ConnMetadata, key gossh.Pu
 		if asymkey_model.IsErrKeyNotExist(err) {
 			log.Warn("Unknown public key: %s from %s", fingerprint, conn.RemoteAddr())
 			log.Warn("Failed authentication attempt from %s", conn.RemoteAddr())
+			outcome = "refused_unknown_key"
 			return nil, util.ErrPermissionDenied
 		}
 		log.Error("SearchPublicKeyForSSH: %v", err)
+		outcome = "failed_lookup"
 		return nil, util.ErrPermissionDenied
 	}
 
+	keyID = pkey.ID
 	log.Debug("Successfully authenticated: %s Public Key Fingerprint: %s", conn.RemoteAddr(), fingerprint)
 	return keyPermissions(pkey.ID), nil
 }

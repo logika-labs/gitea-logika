@@ -12,7 +12,11 @@ import (
 
 	"gitea.dev/models/actions"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -32,9 +36,26 @@ func validateArtifactName(ctx *ArtifactContext, artifactName string) bool {
 	return true
 }
 
+// traceRunCheck records whether an artifact call names the run of the task making it.
+func traceRunCheck(ctx *ArtifactContext, source string, requestRunID, taskRunID int64, matched bool) {
+	outcome := "accepted"
+	if !matched {
+		outcome = "refused_other_run"
+	}
+	_, span := logika.Tracer.Start(ctx, "actions_artifact_run_check", trace.WithAttributes(
+		attribute.Int64("actions_request_run_id", requestRunID),
+		attribute.Int64("actions_task_run_id", taskRunID),
+		attribute.Int64("actions_task_id", ctx.ActionTask.ID),
+		attribute.String("actions_run_id_source", source),
+		attribute.String("outcome", outcome),
+	))
+	span.End()
+}
+
 func validateRunID(ctx *ArtifactContext) (*actions.ActionTask, int64, bool) {
 	task := ctx.ActionTask
 	runID := ctx.PathParamInt64("run_id")
+	traceRunCheck(ctx, "path", runID, task.Job.RunID, task.Job.RunID == runID)
 	if task.Job.RunID != runID {
 		log.Error("Error runID not match")
 		ctx.HTTPError(http.StatusBadRequest, "run-id does not match")
@@ -46,6 +67,7 @@ func validateRunID(ctx *ArtifactContext) (*actions.ActionTask, int64, bool) {
 func validateRunIDV4(ctx *ArtifactContext, rawRunID string) (*actions.ActionTask, int64, bool) {
 	task := ctx.ActionTask
 	runID, err := strconv.ParseInt(rawRunID, 10, 64)
+	traceRunCheck(ctx, "body", runID, task.Job.RunID, err == nil && task.Job.RunID == runID)
 	if err != nil || task.Job.RunID != runID {
 		log.Error("Error runID not match")
 		ctx.HTTPError(http.StatusBadRequest, "run-id does not match")

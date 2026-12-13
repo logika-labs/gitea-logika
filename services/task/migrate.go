@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	admin_model "gitea.dev/models/admin"
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
@@ -17,6 +20,7 @@ import (
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/migration"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/structs"
@@ -46,6 +50,29 @@ func handleCreateError(owner *user_model.User, err error) error {
 }
 
 func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "migrate_task", trace.WithAttributes(
+		attribute.Int64("migrate_task_id", t.ID),
+		attribute.Int64("user_id", t.DoerID),
+		attribute.Int64("owner_id", t.OwnerID),
+		attribute.Int64("repo_id", t.RepoID),
+	))
+	skippedReady := false
+	defer func() {
+		outcome := "migrated"
+		switch {
+		case err != nil:
+			outcome = "failed"
+		case skippedReady:
+			outcome = "skipped_repo_ready"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("migrate_task_status", int(t.Status)),
+		)
+		logika.Fail(span, err)
+		span.End()
+	}()
+
 	defer func(ctx context.Context) {
 		if e := recover(); e != nil {
 			err = fmt.Errorf("PANIC whilst trying to do migrate task: %v", e)
@@ -79,6 +106,7 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 
 	// if repository is ready, then just finish the task
 	if t.Repo.Status == repo_model.RepositoryReady {
+		skippedReady = true
 		return nil
 	}
 

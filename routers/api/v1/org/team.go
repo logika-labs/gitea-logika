@@ -6,6 +6,7 @@ package org
 
 import (
 	"errors"
+	"go.opentelemetry.io/otel/attribute"
 	"maps"
 	"net/http"
 
@@ -470,6 +471,12 @@ func AddTeamMember(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	span := utils.StartAction(ctx, "api_team_member_add",
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+		attribute.Int64("org_id", ctx.Org.Team.OrgID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("member_user_id", u.ID))
+	defer utils.EndAction(ctx, span)
 	if err := org_service.AddTeamMember(ctx, ctx.Org.Team, u); err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {
 			ctx.APIError(http.StatusForbidden, err.Error())
@@ -478,6 +485,12 @@ func AddTeamMember(ctx *context.APIContext) {
 		}
 		return
 	}
+	inTeam, err := organization.IsTeamMember(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, u.ID)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.SetAttributes(attribute.Bool("member_in_team_after", inTeam))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -511,10 +524,22 @@ func RemoveTeamMember(ctx *context.APIContext) {
 		return
 	}
 
+	span := utils.StartAction(ctx, "api_team_member_remove",
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+		attribute.Int64("org_id", ctx.Org.Team.OrgID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("member_user_id", u.ID))
+	defer utils.EndAction(ctx, span)
 	if err := org_service.RemoveTeamMember(ctx, ctx.Org.Team, u); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	inTeam, err := organization.IsTeamMember(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, u.ID)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.SetAttributes(attribute.Bool("member_in_team_after", inTeam))
 	ctx.Status(http.StatusNoContent)
 }
 

@@ -11,11 +11,15 @@ import (
 
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
+	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -204,7 +208,83 @@ func (actions ActionList) LoadIssues(ctx context.Context) error {
 }
 
 // GetFeeds returns actions according to the provided options
-func GetFeeds(ctx context.Context, opts GetFeedsOptions) (ActionList, int64, error) {
+func GetFeeds(ctx context.Context, opts GetFeedsOptions) (actions ActionList, count int64, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "activity_feed_read", trace.WithAttributes(
+		attribute.Int64("feed_actor_id", userIDOf(opts.Actor)),
+		attribute.Bool("feed_actor_is_admin", opts.Actor != nil && opts.Actor.IsAdmin),
+		attribute.Int64("feed_requested_user_id", userIDOf(opts.RequestedUser)),
+		attribute.Int64("feed_requested_repo_id", func() int64 {
+			if opts.RequestedRepo == nil {
+				return 0
+			}
+			return opts.RequestedRepo.ID
+		}()),
+		attribute.Bool("feed_include_private", opts.IncludePrivate),
+		attribute.Bool("feed_include_deleted", opts.IncludeDeleted),
+		attribute.Bool("feed_only_performed_by", opts.OnlyPerformedBy),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("feed_items_returned", int64(len(actions))),
+				attribute.Int64("feed_items_total", count),
+				attribute.Int64("feed_items_private_unrequested", countFeedItems(actions, func(a *Action) bool { return a.IsPrivate && !opts.IncludePrivate })),
+				attribute.Int64("feed_items_deleted_unrequested", countFeedItems(actions, func(a *Action) bool { return a.IsDeleted && !opts.IncludeDeleted })),
+				attribute.Int64("feed_items_unreadable_repo", unreadableFeedRepos(ctx, opts.Actor, actions)),
+			)
+		}
+		endSpan(span, util.Iif(err == nil, "read", "error"), err)
+	}()
+	return getFeeds(ctx, opts)
+}
+
+func userIDOf(u *user_model.User) int64 {
+	if u == nil {
+		return 0
+	}
+	return u.ID
+}
+
+func countFeedItems(actions ActionList, match func(*Action) bool) int64 {
+	var n int64
+	for _, a := range actions {
+		if match(a) {
+			n++
+		}
+	}
+	return n
+}
+
+// unreadableFeedRepos counts the feed items whose repository the viewing actor cannot read in any unit, judged again per
+// repository rather than by the query's accessible-repositories subselect. Administrators read everything.
+func unreadableFeedRepos(ctx context.Context, actor *user_model.User, actions ActionList) int64 {
+	if actor != nil && actor.IsAdmin {
+		return 0
+	}
+	readable := map[int64]bool{}
+	var n int64
+	for _, a := range actions {
+		ok, seen := readable[a.RepoID]
+		if !seen {
+			repo, err := repo_model.GetRepositoryByID(ctx, a.RepoID)
+			if err != nil {
+				continue
+			}
+			perm, err := access_model.GetDoerRepoPermission(ctx, repo, actor)
+			if err != nil {
+				continue
+			}
+			ok = perm.HasAnyUnitAccessOrPublicAccess()
+			readable[a.RepoID] = ok
+		}
+		if !ok {
+			n++
+		}
+	}
+	return n
+}
+
+func getFeeds(ctx context.Context, opts GetFeedsOptions) (ActionList, int64, error) {
 	if opts.RequestedUser == nil && opts.RequestedTeam == nil && opts.RequestedRepo == nil {
 		return nil, 0, errors.New("need at least one of these filters: RequestedUser, RequestedTeam, RequestedRepo")
 	}

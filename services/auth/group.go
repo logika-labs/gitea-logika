@@ -8,6 +8,10 @@ import (
 	"strings"
 
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Ensure the struct implements the interface.
@@ -44,9 +48,11 @@ func (b *Group) Name() string {
 func (b *Group) Verify(req *http.Request, w http.ResponseWriter, store DataStore, sess SessionStore) (*user_model.User, error) {
 	// Try to sign in with each of the enabled plugins
 	var retErr error
+	failedMethods := 0
 	for _, m := range b.methods {
 		user, err := m.Verify(req, w, store, sess)
 		if err != nil {
+			failedMethods++
 			if retErr == nil {
 				retErr = err
 			}
@@ -63,10 +69,25 @@ func (b *Group) Verify(req *http.Request, w http.ResponseWriter, store DataStore
 			if store.GetData()["AuthedMethod"] == nil {
 				store.GetData()["AuthedMethod"] = m.Name()
 			}
+			_, span := logika.Tracer.Start(req.Context(), "auth_request", trace.WithAttributes(
+				attribute.String("outcome", "authenticated"),
+				attribute.String("auth_method", m.Name()),
+				attribute.Int64("user_id", user.ID),
+				attribute.Int("auth_methods_failed_before", failedMethods),
+			))
+			span.End()
 			return user, nil
 		}
 	}
 
 	// If no method returns a user, return the error returned by the first method.
+	if retErr != nil {
+		_, span := logika.Tracer.Start(req.Context(), "auth_request", trace.WithAttributes(
+			attribute.String("outcome", "refused_credentials"),
+			attribute.String("auth_method", "none"),
+			attribute.Int("auth_methods_failed_before", failedMethods),
+		))
+		span.End()
+	}
 	return nil, retErr
 }

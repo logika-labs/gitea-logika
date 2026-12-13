@@ -7,9 +7,13 @@ import (
 	"context"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	audit_model "gitea.dev/models/audit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/reqctx"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
@@ -24,6 +28,11 @@ type RecordParams struct {
 	Impersonator    *audit_model.EntityRef
 	Scope           audit_model.EntityRef
 	Metadata        map[string]any
+
+	// scopeFallback and metadataArgs are set by RecordAs: the scope it was handed was not a supported type, and how
+	// many values the caller passed as metadata (0 when the caller built the params itself).
+	scopeFallback bool
+	metadataArgs  int
 }
 
 type originContextKeyType struct{}
@@ -124,6 +133,8 @@ func RecordAs(ctx context.Context, doer *user_model.User, action audit_model.Act
 		Impersonator:    impersonatorRef(ImpersonatorFromContext(ctx), doer),
 		Scope:           scopeRef(scope),
 		Metadata:        metaPairs(metadata...),
+		scopeFallback:   !scopeSupported(scope),
+		metadataArgs:    len(metadata),
 	})
 }
 
@@ -135,9 +146,30 @@ func writeEvent(ctx context.Context, params RecordParams) {
 
 	e := buildEvent(ctx, params)
 
-	if err := audit_model.InsertEvent(ctx, e); err != nil {
-		log.Error("Error writing audit event action=%s actor=%s scope=%s/%d to database: %v", e.Action, e.ActorName, e.ScopeType, e.ScopeID, err)
+	ctx, span := logika.Tracer.Start(ctx, "audit_record", trace.WithAttributes(
+		attribute.String("audit_action", string(e.Action)),
+		attribute.Int64("user_id", e.ActorID),
+		attribute.Bool("audit_actor_known", e.ActorID != 0),
+		attribute.String("audit_scope_type", string(e.ScopeType)),
+		attribute.Int64("audit_scope_id", e.ScopeID),
+		attribute.Bool("audit_scope_fallback", params.scopeFallback),
+		attribute.String("audit_origin", string(e.Origin)),
+		attribute.Bool("audit_has_ip", e.IPAddress != ""),
+		attribute.Bool("audit_impersonated", e.ImpersonatorID != 0),
+		attribute.Int("audit_metadata_keys", len(params.Metadata)),
+	))
+	if params.metadataArgs > 0 {
+		span.SetAttributes(attribute.Int("audit_metadata_args", params.metadataArgs))
 	}
+	defer span.End()
+
+	if err := audit_model.InsertEvent(ctx, e); err != nil {
+		span.SetAttributes(attribute.String("outcome", "failed_write"))
+		logika.Fail(span, err)
+		log.Error("Error writing audit event action=%s actor=%s scope=%s/%d to database: %v", e.Action, e.ActorName, e.ScopeType, e.ScopeID, err)
+		return
+	}
+	span.SetAttributes(attribute.String("outcome", "written"))
 }
 
 func FindEvents(ctx context.Context, opts *audit_model.EventSearchOptions) ([]*audit_model.Event, int64, error) {

@@ -9,8 +9,12 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrDependencyExists represents a "DependencyAlreadyExists" kind of error.
@@ -121,14 +125,26 @@ const (
 )
 
 // CreateIssueDependency creates a new dependency for an issue
-func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, dep *Issue) error {
+func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, dep *Issue) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_dependency_change", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("dependency_issue_id", dep.ID),
+		attribute.Int64("dependency_repo_id", dep.RepoID),
+		attribute.Int64("user_id", doerIDOf(user)),
+		attribute.String("dependency_action", "add"),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		// Check if it already exists
 		exists, err := issueDepExists(ctx, issue.ID, dep.ID)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("dependency_existed", exists))
 		if exists {
+			outcome = "refused_exists"
 			return ErrDependencyExists{issue.ID, dep.ID}
 		}
 		// And if it would be circular
@@ -136,7 +152,9 @@ func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, de
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("dependency_reverse_existed", circular))
 		if circular {
+			outcome = "refused_circular"
 			return ErrCircularDependency{issue.ID, dep.ID}
 		}
 
@@ -149,12 +167,29 @@ func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, de
 		}
 
 		// Add comment referencing the new dependency
-		return createIssueDependencyComment(ctx, user, issue, dep, true)
+		if err := createIssueDependencyComment(ctx, user, issue, dep, true); err != nil {
+			return err
+		}
+		if n, countErr := db.GetEngine(ctx).Where("issue_id = ? AND dependency_id = ?", issue.ID, dep.ID).Count(new(IssueDependency)); countErr == nil {
+			span.SetAttributes(attribute.Int64("dependency_rows_after", n))
+		}
+		outcome = "changed"
+		return nil
 	})
 }
 
 // RemoveIssueDependency removes a dependency from an issue
 func RemoveIssueDependency(ctx context.Context, user *user_model.User, issue, dep *Issue, depType DependencyType) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "issue_dependency_change", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("dependency_issue_id", dep.ID),
+		attribute.Int64("dependency_repo_id", dep.RepoID),
+		attribute.Int64("user_id", doerIDOf(user)),
+		attribute.String("dependency_action", "remove"),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		var issueDepToDelete IssueDependency
 
@@ -164,6 +199,7 @@ func RemoveIssueDependency(ctx context.Context, user *user_model.User, issue, de
 		case DependencyTypeBlocking:
 			issueDepToDelete = IssueDependency{IssueID: dep.ID, DependencyID: issue.ID}
 		default:
+			outcome = "refused_unknown_type"
 			return ErrUnknownDependencyType{depType}
 		}
 
@@ -174,11 +210,19 @@ func RemoveIssueDependency(ctx context.Context, user *user_model.User, issue, de
 
 		// If we deleted nothing, the dependency did not exist
 		if affected <= 0 {
+			outcome = "refused_not_exists"
 			return ErrDependencyNotExists{issue.ID, dep.ID}
 		}
 
 		// Add comment referencing the removed dependency
-		return createIssueDependencyComment(ctx, user, issue, dep, false)
+		if err := createIssueDependencyComment(ctx, user, issue, dep, false); err != nil {
+			return err
+		}
+		if n, countErr := db.GetEngine(ctx).Where("issue_id = ? AND dependency_id = ?", issueDepToDelete.IssueID, issueDepToDelete.DependencyID).Count(new(IssueDependency)); countErr == nil {
+			span.SetAttributes(attribute.Int64("dependency_rows_after", n))
+		}
+		outcome = "changed"
+		return nil
 	})
 }
 

@@ -6,6 +6,7 @@ package pull
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"gitea.dev/modules/gtprof"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/references"
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
@@ -39,6 +41,9 @@ import (
 	"gitea.dev/modules/util"
 	issue_service "gitea.dev/services/issue"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // getMergeMessage composes the message used when merging a pull request.
@@ -304,9 +309,28 @@ func hasPullRequestCommitBeenMerged(ctx context.Context, pr *issues_model.PullRe
 
 // Merge merges pull request to base repository.
 // Caller should check PR is ready to be merged (review and status checks)
-func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeStyle repo_model.MergeStyle, expectedHeadCommitID, message string, wasAutoMerged bool) error {
+func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeStyle repo_model.MergeStyle, expectedHeadCommitID, message string, wasAutoMerged bool) (retErr error) {
+	outerCtx, logikaSpan := logika.Tracer.Start(outerCtx, "pull_merge", trace.WithAttributes(
+		attribute.Int64("pull_request_id", prID),
+		attribute.Int64("actor_user_id", doer.ID),
+		attribute.String("merge_style", string(mergeStyle)),
+		attribute.Bool("pull_merge_was_auto", wasAutoMerged),
+		attribute.Bool("pull_merge_head_commit_pinned", expectedHeadCommitID != ""),
+	))
+	outcome := "merged"
+	defer func() {
+		if retErr != nil {
+			outcome = pullMergeFailureOutcome(retErr)
+			if outcome == "error" {
+				logika.Fail(logikaSpan, retErr)
+			}
+		}
+		logikaSpan.SetAttributes(attribute.String("outcome", outcome))
+		logikaSpan.End()
+	}()
 	outerCtxId := uuid.NewV4().String()
 
+	// logika: ignore[dynamic-span-name] -- Gitea's own gtprof tracer, not an event
 	_, outerSpan := gtprof.GetTracer().Start(outerCtx, gtprof.TraceSpanContext)
 	outerSpan.SetAttributeString("context.trace-id", outerCtxId) // this attribute is only used internally for debugging purpose
 	defer outerSpan.End()
@@ -314,6 +338,7 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 	// TODO: in the future, the contexts from graceful.GetManager() should be wrapped with gtprof tracing, refactor the code to framework-level support
 	ctx := graceful.GetManager().HammerContext() // don't abort the git operation even if the user's request is canceled
 
+	// logika: ignore[dynamic-span-name] -- Gitea's own gtprof tracer, not an event
 	ctx, span := gtprof.GetTracer().Start(ctx, gtprof.TraceSpanContext)
 	span.SetAttributeString(gtprof.TraceAttrGeneralName, "merge-pull-request")
 	span.SetAttributeString(gtprof.TraceAttrGeneralDesc, fmt.Sprintf("merge pull request %d with merge style %s", prID, mergeStyle))
@@ -336,6 +361,20 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 		prConfig := pr.BaseRepo.MustGetUnit(ctx, unit.TypePullRequests).PullRequestsConfig()
 
 		// Check if merge style is correct and allowed
+		allowedStyles := []string{}
+		for style, allowed := range map[repo_model.MergeStyle]bool{
+			repo_model.MergeStyleMerge:           prConfig.AllowMerge,
+			repo_model.MergeStyleRebase:          prConfig.AllowRebase,
+			repo_model.MergeStyleRebaseMerge:     prConfig.AllowRebaseMerge,
+			repo_model.MergeStyleSquash:          prConfig.AllowSquash,
+			repo_model.MergeStyleFastForwardOnly: prConfig.AllowFastForwardOnly,
+			repo_model.MergeStyleManuallyMerged:  prConfig.AllowManualMerge,
+		} {
+			if allowed {
+				allowedStyles = append(allowedStyles, string(style))
+			}
+		}
+		logikaSpan.SetAttributes(attribute.StringSlice("pull_merge_allowed_styles", allowedStyles), attribute.Int64("repo_id", pr.BaseRepoID))
 		if !prConfig.IsMergeStyleAllowed(mergeStyle) {
 			return ErrInvalidMergeStyle{ID: pr.BaseRepo.ID, Style: mergeStyle}
 		}
@@ -345,6 +384,9 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 			return err
 		}
 
+		if hasCommitBeenMerged {
+			outcome = "already_on_base"
+		}
 		if !hasCommitBeenMerged {
 			_, err = doMergeAndPush(ctx, pr, doer, mergeStyle, message, mergeAndPushOptions{
 				expectedHeadCommitID: expectedHeadCommitID,
@@ -378,6 +420,10 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 	if err != nil {
 		return err
 	}
+	logikaSpan.SetAttributes(
+		attribute.Bool("pull_has_merged_after", pr.HasMerged),
+		attribute.String("pull_merged_commit_id", pr.MergedCommitID),
+	)
 	addTestPullRequestTaskAfterWebOperation(pr, doer) // keep the same behavior as old code: always call AddTestPullRequestTask
 	return nil
 }
@@ -692,15 +738,37 @@ func isUserAllowedToMergeInRepoBranch(ctx context.Context, repoID int64, branch 
 
 // CheckPullBranchProtections checks whether the PR is ready to be merged (reviews and status checks)
 func CheckPullBranchProtections(ctx context.Context, pr *issues_model.PullRequest, skipProtectedFilesCheck bool) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "pull_protection_check", trace.WithAttributes(
+		attribute.Int64("pull_request_id", pr.ID),
+		attribute.String("pull_base_branch", pr.BaseBranch),
+		attribute.Bool("pull_protection_files_check_skipped", skipProtectedFilesCheck),
+	))
+	outcome := "passed"
+	defer func() {
+		if err != nil && outcome == "passed" {
+			outcome = "error"
+			logika.Fail(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+	refuse := func(reason, msg string) error {
+		outcome = reason
+		return util.ErrorWrap(ErrNotReadyToMerge, "%s", msg)
+	}
+
 	if err = pr.LoadBaseRepo(ctx); err != nil {
 		return fmt.Errorf("LoadBaseRepo: %w", err)
 	}
+	span.SetAttributes(attribute.Int64("repo_id", pr.BaseRepoID))
 
 	pb, err := git_model.GetFirstMatchProtectedBranchRule(ctx, pr.BaseRepoID, pr.BaseBranch)
 	if err != nil {
 		return fmt.Errorf("LoadProtectedBranch: %v", err)
 	}
+	span.SetAttributes(attribute.Bool("pull_protection_rule_found", pb != nil))
 	if pb == nil {
+		outcome = "no_rule"
 		return nil
 	}
 
@@ -708,34 +776,55 @@ func CheckPullBranchProtections(ctx context.Context, pr *issues_model.PullReques
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("pull_protection_status_checks_pass", isPass))
 	if !isPass {
-		return util.ErrorWrap(ErrNotReadyToMerge, "Not all required status checks successful")
+		return refuse("refused_status_checks", "Not all required status checks successful")
 	}
 
-	if !issues_model.HasEnoughApprovals(ctx, pb, pr) {
-		return util.ErrorWrap(ErrNotReadyToMerge, "Does not have enough approvals")
+	granted := issues_model.GetGrantedApprovalsCount(ctx, pb, pr)
+	enoughApprovals := issues_model.HasEnoughApprovals(ctx, pb, pr)
+	span.SetAttributes(
+		attribute.Int64("pull_protection_required_approvals", pb.RequiredApprovals),
+		attribute.Int64("pull_protection_granted_approvals", granted),
+		attribute.Bool("pull_protection_enough_approvals", enoughApprovals),
+	)
+	if !enoughApprovals {
+		return refuse("refused_approvals", "Does not have enough approvals")
 	}
-	if issues_model.MergeBlockedByRejectedReview(ctx, pb, pr) {
-		return util.ErrorWrap(ErrNotReadyToMerge, "There are requested changes")
+	rejected := issues_model.MergeBlockedByRejectedReview(ctx, pb, pr)
+	span.SetAttributes(attribute.Bool("pull_protection_blocked_by_rejected_review", rejected))
+	if rejected {
+		return refuse("refused_rejected_review", "There are requested changes")
 	}
-	if issues_model.MergeBlockedByOfficialReviewRequests(ctx, pb, pr) {
-		return util.ErrorWrap(ErrNotReadyToMerge, "There are official review requests")
+	officialRequests := issues_model.MergeBlockedByOfficialReviewRequests(ctx, pb, pr)
+	span.SetAttributes(attribute.Bool("pull_protection_blocked_by_review_requests", officialRequests))
+	if officialRequests {
+		return refuse("refused_review_requests", "There are official review requests")
 	}
 
-	if issues_model.MergeBlockedByOutdatedBranch(pb, pr) {
-		return util.ErrorWrap(ErrNotReadyToMerge, "The head branch is behind the base branch")
+	outdated := issues_model.MergeBlockedByOutdatedBranch(pb, pr)
+	span.SetAttributes(attribute.Bool("pull_protection_blocked_by_outdated_branch", outdated))
+	if outdated {
+		return refuse("refused_outdated_branch", "The head branch is behind the base branch")
 	}
 
-	if !issue_service.HasAllRequiredCodeownerReviews(ctx, pb, pr) {
-		return util.ErrorWrap(ErrNotReadyToMerge, "There are missing code owner reviews")
+	codeowners := issue_service.HasAllRequiredCodeownerReviews(ctx, pb, pr)
+	span.SetAttributes(attribute.Bool("pull_protection_codeowner_reviews_complete", codeowners))
+	if !codeowners {
+		return refuse("refused_codeowner_reviews", "There are missing code owner reviews")
 	}
 
 	if skipProtectedFilesCheck {
 		return nil
 	}
 
-	if pb.MergeBlockedByProtectedFiles(pr.ChangedProtectedFiles) {
-		return util.ErrorWrap(ErrNotReadyToMerge, "Changed protected files")
+	filesBlocked := pb.MergeBlockedByProtectedFiles(pr.ChangedProtectedFiles)
+	span.SetAttributes(
+		attribute.Int("pull_protection_changed_protected_files", len(pr.ChangedProtectedFiles)),
+		attribute.Bool("pull_protection_blocked_by_protected_files", filesBlocked),
+	)
+	if filesBlocked {
+		return refuse("refused_protected_files", "Changed protected files")
 	}
 
 	return nil
@@ -887,4 +976,29 @@ func ShouldDeleteBranchAfterMerge(ctx context.Context, userOption *bool, repo *r
 		return false, err
 	}
 	return prUnit.PullRequestsConfig().DefaultDeleteBranchAfterMerge, nil
+}
+
+// pullMergeFailureOutcome names why a merge did not happen: a refusal the user caused is an outcome, anything else an error.
+func pullMergeFailureOutcome(err error) string {
+	var invalidStyle ErrInvalidMergeStyle
+	var conflicts ErrMergeConflicts
+	var unrelated ErrMergeUnrelatedHistories
+	var divergingFF ErrMergeDivergingFastForwardOnly
+	var rebaseConflicts ErrRebaseConflicts
+	var shaMismatch ErrSHADoesNotMatch
+	var outOfDate *git.ErrPushOutOfDate
+	var rejected *git.ErrPushRejected
+	switch {
+	case errors.As(err, &invalidStyle):
+		return "refused_merge_style"
+	case errors.As(err, &conflicts), errors.As(err, &rebaseConflicts), errors.As(err, &unrelated), errors.As(err, &divergingFF):
+		return "refused_conflict"
+	case errors.As(err, &shaMismatch):
+		return "refused_head_changed"
+	case errors.As(err, &outOfDate):
+		return "refused_push_out_of_date"
+	case errors.As(err, &rejected):
+		return "refused_push_rejected"
+	}
+	return "error"
 }

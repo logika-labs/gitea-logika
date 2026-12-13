@@ -55,7 +55,7 @@ func deleteDeployKeyFromDB(ctx context.Context, key *deploykey_model.DeployKey) 
 
 // DeleteDeployKey deletes deploy key from its repository authorized_keys file if needed,
 // and returns the key it deleted. Permissions check should be done outside.
-func DeleteDeployKey(ctx context.Context, repo *repo_model.Repository, id int64) (*deploykey_model.DeployKey, error) {
+func deleteDeployKey(ctx context.Context, repo *repo_model.Repository, id int64) (*deploykey_model.DeployKey, error) {
 	deleted, err := db.WithTx2(ctx, func(ctx context.Context) (*deploykey_model.DeployKey, error) {
 		key, err := deploykey_model.GetDeployKeyByID(ctx, repo.ID, id)
 		if err != nil {

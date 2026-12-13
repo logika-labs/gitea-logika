@@ -26,6 +26,8 @@ import (
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/forms"
 	files_service "gitea.dev/services/repository/files"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -111,9 +113,10 @@ func (f *preparedEditorCommitForm[T]) GetCommitMessage(defaultCommitMessage stri
 	return commitMessage
 }
 
-func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *context.Context) *preparedEditorCommitForm[T] {
+func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *context.Context, u *Unit) *preparedEditorCommitForm[T] {
 	form := web.GetForm[T](ctx)
 	if ctx.HasError() {
+		u.Outcome("refused_invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return nil
 	}
@@ -123,10 +126,12 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 
 	commitFormOptions, err := context.PrepareCommitFormOptions(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.Permission, ctx.Repo.RefFullName)
 	if err != nil {
+		u.Fail(err)
 		ctx.ServerError("PrepareCommitFormOptions", err)
 		return nil
 	}
 	if commitFormOptions.NeedFork {
+		u.Outcome("refused_need_fork")
 		// It shouldn't happen, because we should have done the checks in the "GET" request. But just in case.
 		ctx.JSONError(ctx.Locale.TrString("error.not_found"))
 		return nil
@@ -135,17 +140,24 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 	// check commit behavior
 	fromBaseBranch := ctx.FormString("from_base_branch")
 	if fromBaseBranch != "" && ctx.Repo.Repository.BaseRepo == nil {
+		u.Outcome("refused_not_found")
 		ctx.NotFound(nil)
 		return nil
 	}
 	commitToNewBranch := commonForm.CommitChoice == editorCommitChoiceNewBranch || fromBaseBranch != ""
 	targetBranchName := util.Iif(commitToNewBranch, commonForm.NewBranchName, ctx.Repo.BranchName)
+	u.Set(attribute.String("file_commit_choice", commonForm.CommitChoice),
+		attribute.String("file_commit_target_branch", targetBranchName),
+		attribute.Bool("file_commit_target_is_current_branch", targetBranchName == ctx.Repo.BranchName),
+		attribute.Bool("doer_can_commit_to_branch", commitFormOptions.CanCommitToBranch))
 	if targetBranchName == ctx.Repo.BranchName && !commitFormOptions.CanCommitToBranch {
+		u.Outcome("refused_protected_branch")
 		ctx.JSONError(ctx.Tr("repo.editor.cannot_commit_to_protected_branch", targetBranchName))
 		return nil
 	}
 
 	if !issues.CanMaintainerWriteToBranch(ctx, ctx.Repo.Permission, targetBranchName, ctx.Doer) {
+		u.Outcome("refused_not_found")
 		ctx.NotFound(nil)
 		return nil
 	}
@@ -153,6 +165,7 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 	// Committer user info
 	gitCommitter, valid := WebGitOperationGetCommitChosenEmailIdentity(ctx, commonForm.CommitEmail)
 	if !valid {
+		u.Outcome("refused_invalid_commit_email")
 		ctx.JSONError(ctx.Tr("repo.editor.invalid_commit_email"))
 		return nil
 	}
@@ -161,9 +174,11 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 		// if target branch exists, we should stop
 		targetBranchExists, err := git_model.IsBranchExist(ctx, commitFormOptions.TargetRepo.ID, targetBranchName)
 		if err != nil {
+			u.Fail(err)
 			ctx.ServerError("IsBranchExist", err)
 			return nil
 		} else if targetBranchExists {
+			u.Outcome("refused_branch_exists")
 			if fromBaseBranch != "" {
 				ctx.JSONError(ctx.Tr("repo.editor.fork_branch_exists", targetBranchName))
 			} else {
@@ -177,6 +192,8 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 	if fromBaseBranch != "" {
 		err = editorPushBranchToForkedRepository(ctx, ctx.Doer, ctx.Repo.Repository.BaseRepo, fromBaseBranch, commitFormOptions.TargetRepo, targetBranchName)
 		if err != nil {
+			u.Outcome("fork_branch_push_failed")
+			u.Fail(err)
 			log.Error("Unable to editorPushBranchToForkedRepository: %v", err)
 			ctx.JSONError(ctx.Tr("repo.editor.fork_failed_to_push_branch", targetBranchName))
 			return nil
@@ -335,13 +352,16 @@ func EditFile(ctx *context.Context) {
 func EditFilePost(ctx *context.Context) {
 	editorAction := ctx.PathParam("editor_action")
 	isNewFile := editorAction == "_new"
-	parsed := prepareEditorCommitSubmittedForm[*forms.EditRepoFileForm](ctx)
+	u := BeginUnit(ctx, "repo_file_commit", attribute.Int64("repo_id", RepoID(ctx)), attribute.Int64("user_id", DoerID(ctx)))
+	defer u.End()
+	parsed := prepareEditorCommitSubmittedForm[*forms.EditRepoFileForm](ctx, u)
 	if ctx.Written() {
 		return
 	}
 
 	defaultCommitMessage := util.Iif(isNewFile, ctx.Locale.TrString("repo.editor.add", parsed.form.TreePath), ctx.Locale.TrString("repo.editor.update", parsed.form.TreePath))
 
+	u.Set(attribute.String("file_tree_path", parsed.form.TreePath))
 	var operation string
 	if isNewFile {
 		operation = "create"
@@ -353,10 +373,12 @@ func EditFilePost(ctx *context.Context) {
 		operation = "rename"
 	} else {
 		// It should never happen, just in case
+		u.Outcome("refused_nothing_to_change")
 		ctx.JSONError(ctx.Tr("error.occurred"))
 		return
 	}
 
+	u.Set(attribute.String("file_commit_operation", operation))
 	_, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, &files_service.ChangeRepoFilesOptions{
 		LastCommitID: parsed.form.LastCommit,
 		OldBranch:    parsed.OldBranchName,
@@ -375,10 +397,13 @@ func EditFilePost(ctx *context.Context) {
 		Committer: parsed.GitCommitter,
 	})
 	if err != nil {
-		editorHandleFileOperationError(ctx, parsed.NewBranchName, err)
+		editorHandleFileOperationError(ctx, u, parsed.NewBranchName, err)
 		return
 	}
 
+	u.Outcome("committed")
+	u.Set(attribute.Bool("file_commit_branch_exists_after", ctx.Repo.GitRepo.IsBranchExist(ctx, parsed.NewBranchName)))
+	u.Set(attribute.Bool("file_exists_after", fileExistsOnBranch(ctx, parsed.NewBranchName, parsed.form.TreePath)))
 	redirectForCommitChoice(ctx, parsed, parsed.form.TreePath)
 }
 
@@ -395,13 +420,17 @@ func DeleteFile(ctx *context.Context) {
 
 // DeleteFilePost response for deleting file or directory
 func DeleteFilePost(ctx *context.Context) {
-	parsed := prepareEditorCommitSubmittedForm[*forms.DeleteRepoFileForm](ctx)
+	u := BeginUnit(ctx, "repo_file_commit", attribute.Int64("repo_id", RepoID(ctx)), attribute.Int64("user_id", DoerID(ctx)))
+	defer u.End()
+	parsed := prepareEditorCommitSubmittedForm[*forms.DeleteRepoFileForm](ctx, u)
 	if ctx.Written() {
 		return
 	}
 
 	treePath := ctx.Repo.TreePath
+	u.Set(attribute.String("file_commit_operation", "delete"), attribute.String("file_tree_path", treePath))
 	if treePath == "" {
+		u.Outcome("refused_root_directory")
 		ctx.JSONError("cannot delete root directory") // it should not happen unless someone is trying to be malicious
 		return
 	}
@@ -409,6 +438,9 @@ func DeleteFilePost(ctx *context.Context) {
 	// Check if the path is a directory
 	entry, err := ctx.Repo.Commit.GetTreeEntryByPath(ctx, ctx.Repo.GitRepo, treePath)
 	if err != nil {
+		if !git.IsErrNotExist(err) {
+			u.Fail(err)
+		}
 		ctx.NotFoundOrServerError("GetTreeEntryByPath", git.IsErrNotExist, err)
 		return
 	}
@@ -437,10 +469,13 @@ func DeleteFilePost(ctx *context.Context) {
 		Committer: parsed.GitCommitter,
 	})
 	if err != nil {
-		editorHandleFileOperationError(ctx, parsed.NewBranchName, err)
+		editorHandleFileOperationError(ctx, u, parsed.NewBranchName, err)
 		return
 	}
 
+	u.Outcome("committed")
+	u.Set(attribute.Bool("file_commit_branch_exists_after", ctx.Repo.GitRepo.IsBranchExist(ctx, parsed.NewBranchName)))
+	u.Set(attribute.Bool("file_exists_after", fileExistsOnBranch(ctx, parsed.NewBranchName, treePath)))
 	if entry.IsDir() {
 		ctx.Flash.Success(ctx.Tr("repo.editor.directory_delete_success", treePath))
 	} else {
@@ -463,11 +498,14 @@ func UploadFile(ctx *context.Context) {
 }
 
 func UploadFilePost(ctx *context.Context) {
-	parsed := prepareEditorCommitSubmittedForm[*forms.UploadRepoFileForm](ctx)
+	u := BeginUnit(ctx, "repo_file_commit", attribute.Int64("repo_id", RepoID(ctx)), attribute.Int64("user_id", DoerID(ctx)))
+	defer u.End()
+	parsed := prepareEditorCommitSubmittedForm[*forms.UploadRepoFileForm](ctx, u)
 	if ctx.Written() {
 		return
 	}
 
+	u.Set(attribute.String("file_commit_operation", "upload"), attribute.String("file_tree_path", parsed.form.TreePath))
 	defaultCommitMessage := ctx.Locale.TrString("repo.editor.upload_files_to_dir", util.IfZero(parsed.form.TreePath, "/"))
 	err := files_service.UploadRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, &files_service.UploadRepoFileOptions{
 		LastCommitID: parsed.form.LastCommit,
@@ -481,8 +519,20 @@ func UploadFilePost(ctx *context.Context) {
 		Committer:    parsed.GitCommitter,
 	})
 	if err != nil {
-		editorHandleFileOperationError(ctx, parsed.NewBranchName, err)
+		editorHandleFileOperationError(ctx, u, parsed.NewBranchName, err)
 		return
 	}
+	u.Outcome("committed")
+	u.Set(attribute.Bool("file_commit_branch_exists_after", ctx.Repo.GitRepo.IsBranchExist(ctx, parsed.NewBranchName)))
 	redirectForCommitChoice(ctx, parsed, parsed.form.TreePath)
+}
+
+// fileExistsOnBranch reads whether the path is in the branch's tree now; a branch or tree that cannot be read counts as without it.
+func fileExistsOnBranch(ctx *context.Context, branch, treePath string) bool {
+	commit, err := ctx.Repo.GitRepo.GetBranchCommit(ctx, branch)
+	if err != nil {
+		return false
+	}
+	_, err = commit.GetTreeEntryByPath(ctx, ctx.Repo.GitRepo, treePath)
+	return err == nil
 }

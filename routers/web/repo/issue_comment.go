@@ -27,22 +27,37 @@ import (
 	"gitea.dev/services/forms"
 	issue_service "gitea.dev/services/issue"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // NewComment create a comment for issue
 func NewComment(ctx *context.Context) {
+	u := BeginUnit(ctx, "issue_comment_create",
+		attribute.Int64("repo_id", RepoID(ctx)),
+		attribute.Int64("user_id", DoerID(ctx)),
+	)
+	defer u.End()
 	issue := GetActionIssue(ctx)
 	if issue == nil {
 		return
 	}
 
-	if issue_service.IsLockedForDoer(issue, ctx.Repo.Permission) {
+	locked := issue_service.IsLockedForDoer(issue, ctx.Repo.Permission)
+	u.Set(attribute.Int64("issue_id", issue.ID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Bool("issue_locked_for_doer", locked),
+		attribute.Bool("issue_is_closed_before", issue.IsClosed))
+	if locked {
+		u.Outcome("refused_locked")
 		ctx.JSONError(ctx.Tr("repo.issues.comment_on_locked"))
 		return
 	}
 
 	form := web.GetForm[*forms.CreateCommentForm](ctx)
+	u.Set(attribute.String("comment_status_requested", form.Status), attribute.Int("comment_content_length", len(form.Content)))
 	if ctx.HasError() {
+		u.Outcome("refused_invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
@@ -50,23 +65,28 @@ func NewComment(ctx *context.Context) {
 	issueType := util.Iif(issue.IsPull, "pulls", "issues")
 	redirect := fmt.Sprintf("%s/%s/%d", ctx.Repo.RepoLink, issueType, issue.Index)
 	attachments := util.Iif(setting.Attachment.Enabled, form.Files, nil)
+	u.Set(attribute.Int("comment_attachments_requested", len(attachments)))
 
 	// allow empty content if there are attachments
 	if form.Content != "" || len(attachments) > 0 {
 		comment, err := issue_service.CreateIssueComment(ctx, ctx.Doer, ctx.Repo.Repository, issue, form.Content, attachments)
 		if err != nil {
 			if errors.Is(err, user_model.ErrBlockedUser) {
+				u.Outcome("refused_blocked_user")
 				ctx.JSONError(ctx.Tr("repo.issues.comment.blocked_user"))
 			} else {
+				u.Fail(err)
 				ctx.ServerError("CreateIssueComment", err)
 			}
 			return
 		}
 		// redirect to the comment's hashtag
 		redirect += "#" + comment.HashTag()
+		u.Set(attribute.Int64("comment_id", comment.ID))
 	} else if form.Status == "" {
 		// if no status change (close, reopen), it is a plain comment, and content is required
 		// "approve/reject" are handled differently in SubmitReview
+		u.Outcome("refused_empty")
 		ctx.JSONError(ctx.Tr("repo.issues.comment_no_content"))
 		return
 	}
@@ -75,6 +95,16 @@ func NewComment(ctx *context.Context) {
 	// Always use ctx.Flash.Xxx and then redirect, then the message will be displayed
 	// TODO: need further refactoring to the code below
 
+	u.Outcome("created")
+	canChangeStatus := (ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) || (ctx.IsSigned && issue.IsPoster(ctx.Doer.ID))) && !(issue.IsPull && issue.PullRequest.HasMerged)
+	u.Set(attribute.Bool("doer_can_change_status", canChangeStatus))
+	defer func() {
+		if form.Status == "close" || form.Status == "reopen" {
+			if after, err := issues_model.GetIssueByID(ctx, issue.ID); err == nil {
+				u.Set(attribute.Bool("issue_is_closed_after", after.IsClosed))
+			}
+		}
+	}()
 	// Check if doer can change the status of issue (close, reopen).
 	if (ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) || (ctx.IsSigned && issue.IsPoster(ctx.Doer.ID))) &&
 		(form.Status == "reopen" || form.Status == "close") &&
@@ -141,6 +171,8 @@ func NewComment(ctx *context.Context) {
 		if form.Status == "close" && !issue.IsClosed {
 			if err := issue_service.CloseIssue(ctx, issue, ctx.Doer, ""); err != nil {
 				log.Error("CloseIssue: %v", err)
+				u.Outcome("created_status_change_failed")
+				u.Fail(err)
 				if issues_model.IsErrDependenciesLeft(err) {
 					if issue.IsPull {
 						ctx.Flash.Error(ctx.Tr("repo.issues.dependency.pr_close_blocked"))
@@ -158,6 +190,8 @@ func NewComment(ctx *context.Context) {
 		} else if form.Status == "reopen" && issue.IsClosed && branchOtherUnmergedPR == nil {
 			if err := issue_service.ReopenIssue(ctx, issue, ctx.Doer, ""); err != nil {
 				log.Error("ReopenIssue: %v", err)
+				u.Outcome("created_status_change_failed")
+				u.Fail(err)
 				ctx.Flash.Error("Unable to reopen.")
 			}
 		}

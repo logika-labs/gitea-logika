@@ -13,9 +13,12 @@ import (
 	access_model "gitea.dev/models/perm/access"
 	project_model "gitea.dev/models/project"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -78,7 +81,26 @@ func RemoveIssueFromColumn(ctx context.Context, doer *user_model.User, issue *is
 }
 
 // MoveIssuesOnProjectColumn moves or keeps issues in a column and sorts them inside that column
-func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, column *project_model.Column, sortedIssueIDs map[int64]int64) error {
+func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, column *project_model.Column, sortedIssueIDs map[int64]int64) (err error) {
+	ctx, span := logika.Tracer.Start(ctx, "project_column_move", trace.WithAttributes(
+		attribute.Int64("project_id", column.ProjectID),
+		attribute.Int64("project_column_id", column.ID),
+		attribute.Int64("user_id", func() int64 {
+			if doer == nil {
+				return 0
+			}
+			return doer.ID
+		}()),
+		attribute.Int64("project_move_issues_requested", int64(len(sortedIssueIDs))),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		issueIDs := make([]int64, 0, len(sortedIssueIDs))
 		for _, issueID := range sortedIssueIDs {
@@ -91,7 +113,9 @@ func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, colum
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("project_move_issues_in_project", count))
 		if int(count) != len(sortedIssueIDs) {
+			outcome = "refused_issue_not_in_project"
 			return ErrIssueNotInProject
 		}
 
@@ -113,9 +137,11 @@ func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, colum
 			issuesMap[issue.ID] = issue
 		}
 
+		skipped, timelineComments := 0, 0
 		for sorting, issueID := range sortedIssueIDs {
 			curIssue := issuesMap[issueID]
 			if curIssue == nil {
+				skipped++
 				continue
 			}
 
@@ -140,6 +166,7 @@ func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, colum
 				}); err != nil {
 					return err
 				}
+				timelineComments++
 			}
 
 			// Update the column and sorting for this specific issue in this specific project.
@@ -152,6 +179,15 @@ func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, colum
 				return err
 			}
 		}
+		span.SetAttributes(
+			attribute.Int64("project_move_issues_skipped", int64(skipped)),
+			attribute.Int64("project_move_issues_moved", int64(len(sortedIssueIDs)-skipped)),
+			attribute.Int64("project_move_timeline_comments", int64(timelineComments)),
+		)
+		if n, countErr := db.GetEngine(ctx).Where("project_id = ? AND project_board_id = ?", column.ProjectID, column.ID).In("issue_id", issueIDs).Count(new(project_model.ProjectIssue)); countErr == nil {
+			span.SetAttributes(attribute.Int64("project_move_issues_in_column_after", n))
+		}
+		outcome = "moved"
 		return nil
 	})
 }

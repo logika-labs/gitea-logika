@@ -185,7 +185,7 @@ func initRepository(ctx context.Context, u *user_model.User, repo *repo_model.Re
 
 // CreateRepositoryDirectly creates a repository for the user/organization.
 // if needsUpdateToReady is true, it will update the repository status to ready when success
-func CreateRepositoryDirectly(ctx context.Context, doer, owner *user_model.User,
+func createRepositoryDirectly(ctx context.Context, doer, owner *user_model.User,
 	opts CreateRepoOptions, needsUpdateToReady bool,
 ) (*repo_model.Repository, error) {
 	if !doer.CanCreateRepoIn(owner) {

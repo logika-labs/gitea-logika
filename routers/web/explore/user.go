@@ -11,6 +11,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/sitemap"
@@ -18,6 +19,9 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -89,20 +93,41 @@ func RenderUserSearch(ctx *context.Context, opts user_model.SearchUserOptions, t
 
 	opts.Keyword = ctx.FormTrim("q")
 	opts.OrderBy = orderBy
-	if len(opts.Keyword) == 0 || isKeywordValid(opts.Keyword) {
+	_, span := logika.Tracer.Start(ctx, "explore_users", trace.WithAttributes(
+		attribute.Bool("doer_signed_in", ctx.Doer != nil),
+		attribute.Bool("explore_has_keyword", opts.Keyword != ""),
+		attribute.Int("explore_page", opts.Page),
+		attribute.Int("explore_page_size", opts.PageSize),
+	))
+	outcome := "error"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+	keywordRejected := len(opts.Keyword) != 0 && !isKeywordValid(opts.Keyword)
+	if !keywordRejected {
 		users, count, err = user_model.SearchUsers(ctx, opts)
 		if err != nil {
+			logika.Fail(span, err)
 			ctx.ServerError("SearchUsers", err)
 			return
 		}
 	}
+	span.SetAttributes(
+		attribute.Bool("explore_keyword_rejected", keywordRejected),
+		attribute.Int64("explore_total", count),
+		attribute.Int("explore_listed", len(users)),
+	)
 	if isSitemap {
 		m := sitemap.NewSitemap()
 		for _, item := range users {
 			m.Add(sitemap.URL{URL: item.HTMLURL(ctx), LastMod: item.UpdatedUnix.AsTimePtr()})
 		}
 		ctx.Resp.Header().Set("Content-Type", "text/xml")
+		outcome = "sitemap"
 		if _, err := m.WriteTo(ctx.Resp); err != nil {
+			outcome = "error"
+			logika.Fail(span, err)
 			log.Error("Failed writing sitemap: %v", err)
 		}
 		return
@@ -118,6 +143,7 @@ func RenderUserSearch(ctx *context.Context, opts user_model.SearchUserOptions, t
 	pager := context.NewPagerBuilder(ctx).TotalCount(count).PerPageLimit(opts.PageSize).CurPage(opts.Page).Build()
 	ctx.Data["Page"] = pager
 
+	outcome = "listed"
 	ctx.HTML(http.StatusOK, tplName)
 }
 

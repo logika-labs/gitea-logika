@@ -14,9 +14,13 @@ import (
 	"gitea.dev/models/organization"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm/schemas"
 )
@@ -341,14 +345,37 @@ func SetIssueReadBy(ctx context.Context, issueID, userID int64) (bool, error) {
 	return setIssueNotificationStatusReadIfUnread(ctx, userID, issueID)
 }
 
-func setIssueNotificationStatusReadIfUnread(ctx context.Context, userID, issueID int64) (bool, error) {
+func setIssueNotificationStatusReadIfUnread(ctx context.Context, userID, issueID int64) (changed bool, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "notification_issue_read", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.Int64("issue_id", issueID),
+	))
+	outcome := "error"
+	defer func() {
+		if changed {
+			outcome = "marked_read"
+			if n, countErr := db.GetEngine(ctx).Where("user_id = ? AND issue_id = ? AND status = ?", userID, issueID, NotificationStatusUnread).Count(new(Notification)); countErr == nil {
+				span.SetAttributes(attribute.Int64("notification_unread_remaining", n))
+			}
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	notification, err := GetIssueNotification(ctx, userID, issueID)
 	// ignore if not exists
 	if err != nil {
+		// a failed lookup is not "no notification": the error is ignored here, so the span records it
+		logika.Fail(span, err)
+		outcome = "lookup_failed_ignored"
 		return false, nil
 	}
+	span.SetAttributes(
+		attribute.Int64("notification_id", notification.ID),
+		attribute.Int64("notification_status_found", int64(notification.Status)),
+	)
 
 	if notification.Status != NotificationStatusUnread {
+		outcome = "skipped_not_unread"
 		return false, nil
 	}
 
@@ -372,19 +399,38 @@ func SetRepoReadBy(ctx context.Context, userID, repoID int64) error {
 }
 
 // SetNotificationStatus change the notification status
-func SetNotificationStatus(ctx context.Context, notificationID int64, user *user_model.User, status NotificationStatus) (*Notification, error) {
+func SetNotificationStatus(ctx context.Context, notificationID int64, user *user_model.User, status NotificationStatus) (_ *Notification, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "notification_status_change", trace.WithAttributes(
+		attribute.Int64("notification_id", notificationID),
+		attribute.Int64("user_id", user.ID),
+		attribute.Int64("notification_status_requested", int64(status)),
+	))
+	outcome := "error"
+	defer func() { endSpan(span, outcome, err) }()
+
 	notification, err := GetNotificationByID(ctx, notificationID)
 	if err != nil {
+		if db.IsErrNotExist(err) {
+			outcome = "refused_not_found"
+		}
 		return notification, err
 	}
+	span.SetAttributes(
+		attribute.Int64("notification_owner_id", notification.UserID),
+		attribute.Int64("notification_status_found", int64(notification.Status)),
+	)
 
 	if notification.UserID != user.ID {
+		outcome = "refused_not_owner"
 		return nil, fmt.Errorf("Can't change notification of another user: %d, %d", notification.UserID, user.ID)
 	}
 
 	notification.Status = status
 
 	_, err = db.GetEngine(ctx).ID(notificationID).Cols("status").Update(notification)
+	if err == nil {
+		outcome = "changed"
+	}
 	return notification, err
 }
 
@@ -415,7 +461,21 @@ func GetNotificationsByIDs(ctx context.Context, ids []int64, userID int64) (ret 
 // UpdateNotificationStatuses updates the statuses of all of a user's notifications
 // that are of the currentStatus type to the desiredStatus. Returns the number of
 // rows actually changed so callers can skip downstream work on a no-op.
-func UpdateNotificationStatuses(ctx context.Context, user *user_model.User, currentStatus, desiredStatus NotificationStatus) (int64, error) {
+func UpdateNotificationStatuses(ctx context.Context, user *user_model.User, currentStatus, desiredStatus NotificationStatus) (changed int64, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "notification_status_bulk", trace.WithAttributes(
+		attribute.Int64("user_id", user.ID),
+		attribute.Int64("notification_status_from", int64(currentStatus)),
+		attribute.Int64("notification_status_to", int64(desiredStatus)),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("notifications_changed", changed))
+			if n, countErr := db.GetEngine(ctx).Where("user_id = ? AND status = ?", user.ID, currentStatus).Count(new(Notification)); countErr == nil {
+				span.SetAttributes(attribute.Int64("notifications_remaining_in_status", n))
+			}
+		}
+		endSpan(span, util.Iif(err == nil, "changed", "error"), err)
+	}()
 	n := &Notification{Status: desiredStatus, UpdatedBy: user.ID}
 	return db.GetEngine(ctx).
 		Where("user_id = ? AND status = ?", user.ID, currentStatus).

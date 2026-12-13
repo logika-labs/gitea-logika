@@ -17,12 +17,15 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/cache"
 	"gitea.dev/modules/globallock"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/secret"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
 	"github.com/pquerna/otp/totp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/pbkdf2"
 	"xorm.io/builder"
 )
@@ -91,11 +94,21 @@ func HashToken(token, salt string) string {
 
 // VerifyScratchToken verifies if the specified scratch token is valid.
 func (t *TwoFactor) VerifyScratchToken(token string) bool {
-	if len(token) == 0 {
-		return false
+	_, span := logika.Tracer.Start(context.Background(), "two_factor_scratch_check", trace.WithAttributes(
+		attribute.Int64("user_id", t.UID),
+		attribute.Int("scratch_token_length", len(token)),
+		attribute.Bool("scratch_token_enrolled", t.ScratchHash != ""),
+	))
+	defer span.End()
+	ok := false
+	outcome := "refused_empty_token"
+	if len(token) != 0 {
+		tempHash := HashToken(token, t.ScratchSalt)
+		ok = subtle.ConstantTimeCompare([]byte(t.ScratchHash), []byte(tempHash)) == 1
+		outcome = util.Iif(ok, "accepted", "refused_wrong_token")
 	}
-	tempHash := HashToken(token, t.ScratchSalt)
-	return subtle.ConstantTimeCompare([]byte(t.ScratchHash), []byte(tempHash)) == 1
+	span.SetAttributes(attribute.String("outcome", outcome))
+	return ok
 }
 
 func (t *TwoFactor) getEncryptionKey() []byte {
@@ -141,8 +154,24 @@ const (
 // return TwoFactorResultInvalid; exhausted attempts return TwoFactorResultTooManyAttempts.
 // All TOTP login surfaces must go through this helper.
 func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string) (result TwoFactorResult, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "two_factor_totp", trace.WithAttributes(
+		attribute.Int64("user_id", t.UID),
+		attribute.Int("passcode_length", len(passcode)),
+		attribute.Int("totp_max_attempts", totpMaxAttempts),
+		attribute.Bool("passcode_equals_last_used", passcode != "" && passcode == t.LastUsedPasscode),
+	))
+	outcome := "refused_invalid_code"
+	defer func() {
+		if err != nil {
+			outcome = "failed"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		logika.Fail(span, err)
+		span.End()
+	}()
 	if passcode == "" {
 		// password-only Basic auth clients must not use up the attempts
+		outcome = "refused_empty_code"
 		return TwoFactorResultInvalid, nil
 	}
 	// the lock spans check, validation and counting so that concurrent requests cannot exceed the limit
@@ -150,7 +179,9 @@ func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string)
 	err = globallock.LockAndDo(ctx, attemptsKey, func(ctx context.Context) error {
 		value, _ := cache.GetCache().Get(attemptsKey)
 		attempts, _ := strconv.Atoi(value)
+		span.SetAttributes(attribute.Int("totp_attempts_before", attempts))
 		if attempts >= totpMaxAttempts {
+			outcome = "refused_too_many_attempts"
 			result = TwoFactorResultTooManyAttempts
 			return nil
 		}
@@ -159,6 +190,7 @@ func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("totp_code_matched", valid))
 		if valid {
 			// Conditional update: only a row whose stored passcode differs from this one is updated, so a
 			// replay (or a concurrent duplicate) matches zero rows and is rejected. The row lock taken by
@@ -170,13 +202,18 @@ func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string)
 			if err != nil {
 				return err
 			}
+			span.SetAttributes(attribute.Int64("totp_rows_consumed", n))
 			valid = n == 1
+			if !valid {
+				outcome = "refused_replay"
+			}
 		}
 		if !valid {
 			result = TwoFactorResultInvalid
 			return cache.GetCache().Put(attemptsKey, strconv.Itoa(attempts+1), totpAttemptsTTL)
 		}
 		cache.Remove(attemptsKey)
+		outcome = "accepted"
 		result = TwoFactorResultValid
 		return nil
 	})
@@ -241,6 +278,12 @@ func HasTwoFactorOrWebAuthn(ctx context.Context, id int64) (bool, error) {
 // returning the number of TOTP records and WebAuthn credentials removed.
 // It is a no-op for a user that has no 2FA enrolled.
 func DisableTwoFactor(ctx context.Context, uid int64) (totp, webAuthn int64, err error) {
+	ctx, span := logika.Tracer.Start(ctx, "two_factor_disable", trace.WithAttributes(attribute.Int64("user_id", uid)))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(err == nil, "disabled", "failed")))
+		logika.Fail(span, err)
+		span.End()
+	}()
 	err = db.WithTx(ctx, func(ctx context.Context) error {
 		var e error
 		if totp, e = db.GetEngine(ctx).Where("uid = ?", uid).Delete(&TwoFactor{}); e != nil {
@@ -249,5 +292,18 @@ func DisableTwoFactor(ctx context.Context, uid int64) (totp, webAuthn int64, err
 		webAuthn, e = db.GetEngine(ctx).Where("user_id = ?", uid).Delete(&WebAuthnCredential{})
 		return e
 	})
+	if err != nil {
+		return totp, webAuthn, err
+	}
+	totpLeft, err := db.GetEngine(ctx).Where("uid = ?", uid).Count(&TwoFactor{})
+	if err != nil {
+		return totp, webAuthn, err
+	}
+	webAuthnLeft, err := db.GetEngine(ctx).Where("user_id = ?", uid).Count(&WebAuthnCredential{})
+	span.SetAttributes(
+		attribute.Int64("totp_rows_deleted", totp),
+		attribute.Int64("webauthn_rows_deleted", webAuthn),
+		attribute.Int64("two_factor_methods_remaining", totpLeft+webAuthnLeft),
+	)
 	return totp, webAuthn, err
 }
