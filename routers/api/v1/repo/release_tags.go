@@ -6,8 +6,11 @@ package repo
 import (
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	repo_model "gitea.dev/models/repo"
 	unit_model "gitea.dev/models/unit"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	release_service "gitea.dev/services/release"
@@ -43,10 +46,13 @@ func GetReleaseByTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	tag := ctx.PathParam("tag")
+	span := startReleaseRead(ctx, "api_release_read", "by_tag")
+	defer utils.EndAction(ctx, span)
 
 	release, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, tag)
 	if err != nil {
 		if repo_model.IsErrReleaseNotExist(err) {
+			noteReleaseFound(span, nil, err)
 			ctx.APIErrorNotFound()
 			return
 		}
@@ -54,6 +60,7 @@ func GetReleaseByTag(ctx *context.APIContext) {
 		return
 	}
 
+	noteReleaseFound(span, release, nil)
 	if release.IsTag {
 		ctx.APIErrorNotFound()
 		return
@@ -103,6 +110,11 @@ func DeleteReleaseByTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	tag := ctx.PathParam("tag")
+	span := utils.StartAction(ctx, "api_release_change", append(actor(ctx),
+		attribute.String("release_change", "delete"),
+		attribute.String("release_tag_name", tag),
+		attribute.Bool("doer_can_write_releases", ctx.Repo.Permission.CanWrite(unit_model.TypeReleases)))...)
+	defer utils.EndAction(ctx, span)
 
 	release, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, tag)
 	if err != nil {
@@ -114,6 +126,7 @@ func DeleteReleaseByTag(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("release_id", release.ID))
 	if release.IsTag {
 		ctx.APIErrorNotFound()
 		return
@@ -128,5 +141,6 @@ func DeleteReleaseByTag(ctx *context.APIContext) {
 		return
 	}
 
+	noteReleaseGone(ctx, span, release.ID)
 	ctx.Status(http.StatusNoContent)
 }

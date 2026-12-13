@@ -606,31 +606,31 @@ func reqOrgVisible() func(ctx *context.APIContext) {
 	}
 }
 
-func teamAccessPrivileged(ctx *context.APIContext) (orgID int64, privileged, ok bool) {
+func teamAccessPrivileged(ctx *context.APIContext) (orgID int64, privileged, ok bool, inputs []attribute.KeyValue) {
 	if ctx.IsUserSiteAdmin() {
-		return 0, true, true
+		return 0, true, true, nil
 	}
 	if ctx.Org.Team == nil {
 		setting.PanicInDevOrTesting("teamAccess: unprepared context")
 		ctx.APIErrorInternal(errors.New("teamAccess: unprepared context"))
-		return 0, false, false
+		return 0, false, false, nil
 	}
 
 	orgID = ctx.Org.Team.OrgID
 	isOwner, err := organization.IsOrganizationOwner(ctx, orgID, ctx.Doer.ID)
 	if err != nil {
 		ctx.APIErrorInternal(err)
-		return 0, false, false
+		return 0, false, false, nil
 	} else if isOwner {
-		return orgID, true, true
+		return orgID, true, true, []attribute.KeyValue{attribute.Bool("doer_is_org_owner", true)}
 	}
 
 	isTeamMember, err := organization.IsTeamMember(ctx, orgID, ctx.Org.Team.ID, ctx.Doer.ID)
 	if err != nil {
 		ctx.APIErrorInternal(err)
-		return 0, false, false
+		return 0, false, false, nil
 	}
-	return orgID, isTeamMember, true
+	return orgID, isTeamMember, true, []attribute.KeyValue{attribute.Bool("doer_is_org_owner", false), attribute.Bool("doer_is_team_member", isTeamMember)}
 }
 
 func denyNonTeamMember(ctx *context.APIContext, orgID int64) {
@@ -649,12 +649,12 @@ func denyNonTeamMember(ctx *context.APIContext, orgID int64) {
 // Not sufficient for mutations — use reqOrgOwnership() or reqTeamMembership() for those.
 func reqTeamReadAccess() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		orgID, privileged, ok := teamAccessPrivileged(ctx)
+		orgID, privileged, ok, accessInputs := teamAccessPrivileged(ctx)
 		if !ok {
 			return
 		}
 		if privileged {
-			gate(ctx, "api_gate", "req_team_read_access", true, http.StatusForbidden, attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", true), attribute.Bool("team_readable_by_non_member", false))
+			gate(ctx, "api_gate", "req_team_read_access", true, http.StatusForbidden, append(accessInputs, attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", true), attribute.Bool("team_readable_by_non_member", false))...)
 			return
 		}
 		if ctx.Org.Organization == nil {
@@ -668,7 +668,7 @@ func reqTeamReadAccess() func(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
-		if !gate(ctx, "api_gate", "req_team_read_access", visible, http.StatusForbidden, attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", false), attribute.Bool("team_readable_by_non_member", visible)) {
+		if !gate(ctx, "api_gate", "req_team_read_access", visible, http.StatusForbidden, append(accessInputs, attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", false), attribute.Bool("team_readable_by_non_member", visible))...) {
 			// Not admitted by visibility: 403 for org members, 404 otherwise.
 			denyNonTeamMember(ctx, orgID)
 		}
@@ -678,11 +678,11 @@ func reqTeamReadAccess() func(ctx *context.APIContext) {
 // reqTeamMembership user should be a team member, or a site admin
 func reqTeamMembership() func(ctx *context.APIContext) {
 	return func(ctx *context.APIContext) {
-		orgID, privileged, ok := teamAccessPrivileged(ctx)
+		orgID, privileged, ok, accessInputs := teamAccessPrivileged(ctx)
 		if !ok {
 			return
 		}
-		if gate(ctx, "api_gate", "req_team_membership", privileged, http.StatusForbidden, attribute.Int64("org_id", orgID), attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", privileged)) {
+		if gate(ctx, "api_gate", "req_team_membership", privileged, http.StatusForbidden, append(accessInputs, attribute.Int64("org_id", orgID), attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("doer_has_team_access", privileged))...) {
 			return
 		}
 		denyNonTeamMember(ctx, orgID)

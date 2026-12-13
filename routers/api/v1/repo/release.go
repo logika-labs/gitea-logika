@@ -6,11 +6,15 @@ package repo
 import (
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	auth_model "gitea.dev/models/auth"
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -63,12 +67,15 @@ func GetRelease(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	span := startReleaseRead(ctx, "api_release_read", "get")
+	defer utils.EndAction(ctx, span)
 	id := ctx.PathParamInt64("id")
 	release, err := repo_model.GetReleaseForRepoByID(ctx, ctx.Repo.Repository.ID, id)
 	if err != nil && !repo_model.IsErrReleaseNotExist(err) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	noteReleaseFound(span, release, err)
 	if err != nil && repo_model.IsErrReleaseNotExist(err) || release.IsTag {
 		ctx.APIErrorNotFound()
 		return
@@ -109,11 +116,14 @@ func GetLatestRelease(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Release"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := startReleaseRead(ctx, "api_release_read", "latest")
+	defer utils.EndAction(ctx, span)
 	release, err := repo_model.GetLatestReleaseByRepoID(ctx, ctx.Repo.Repository.ID)
 	if err != nil && !repo_model.IsErrReleaseNotExist(err) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	noteReleaseFound(span, release, err)
 	if err != nil && repo_model.IsErrReleaseNotExist(err) ||
 		release.IsTag || release.RepoID != ctx.Repo.Repository.ID {
 		ctx.APIErrorNotFound()
@@ -206,6 +216,15 @@ func ListReleases(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(filteredCount, listOptions.PageSize)
 	ctx.SetTotalCountHeader(filteredCount)
+	draftsReturned := 0
+	for _, rel := range rels {
+		if rel.IsDraft {
+			draftsReturned++
+		}
+	}
+	listed(ctx, "api_repo_list", "releases", listOptions, filteredCount, len(rels),
+		attribute.Int("release_drafts_returned", draftsReturned),
+		attribute.Bool("doer_can_access_release_drafts", opts.IncludeDrafts))
 	ctx.JSON(http.StatusOK, rels)
 }
 
@@ -244,6 +263,15 @@ func CreateRelease(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.CreateReleaseOption](ctx)
+	span := utils.StartAction(ctx, "api_release_change", append(actor(ctx),
+		attribute.String("release_change", "create"),
+		attribute.Bool("doer_can_write_releases", ctx.Repo.Permission.CanWrite(unit.TypeReleases)),
+		attribute.String("release_tag_name", form.TagName),
+		attribute.String("release_target_requested", form.Target),
+		attribute.Bool("release_is_draft_requested", form.IsDraft),
+		attribute.Bool("repo_is_empty", ctx.Repo.Repository.IsEmpty),
+		attribute.Int("release_note_length_requested", len(form.Note)))...)
+	defer utils.EndAction(ctx, span)
 	if ctx.Repo.Repository.IsEmpty {
 		ctx.APIError(http.StatusUnprocessableEntity, "repo is empty")
 		return
@@ -286,6 +314,7 @@ func CreateRelease(ctx *context.APIContext) {
 			return
 		}
 	} else {
+		span.SetAttributes(attribute.Bool("release_tag_only_before", rel.IsTag))
 		if !rel.IsTag {
 			ctx.APIError(http.StatusConflict, "Release is has no Tag")
 			return
@@ -306,7 +335,16 @@ func CreateRelease(ctx *context.APIContext) {
 			return
 		}
 	}
-	ctx.JSON(http.StatusCreated, convert.ToAPIRelease(ctx, ctx.Repo.Repository, rel))
+	apiRelease := convert.ToAPIRelease(ctx, ctx.Repo.Repository, rel)
+	span.SetAttributes(attribute.Int64("release_id", rel.ID),
+		attribute.String("release_tag_name_returned", apiRelease.TagName),
+		attribute.String("release_target_returned", apiRelease.Target),
+		attribute.Bool("release_is_draft_returned", apiRelease.IsDraft),
+		attribute.Int("release_note_length_returned", len(apiRelease.Note)))
+	if apiRelease.Publisher != nil {
+		span.SetAttributes(attribute.Int64("release_publisher_returned", apiRelease.Publisher.ID))
+	}
+	ctx.JSON(http.StatusCreated, apiRelease)
 }
 
 // EditRelease edit a release
@@ -346,6 +384,16 @@ func EditRelease(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	form := web.GetForm[*api.EditReleaseOption](ctx)
+	span := utils.StartAction(ctx, "api_release_change", append(actor(ctx),
+		attribute.String("release_change", "edit"),
+		attribute.Bool("doer_can_write_releases", ctx.Repo.Permission.CanWrite(unit.TypeReleases)),
+		attribute.String("release_tag_name", form.TagName),
+		attribute.String("release_target_requested", form.Target),
+		attribute.Int("release_note_length_requested", len(form.Note)))...)
+	defer utils.EndAction(ctx, span)
+	if form.IsDraft != nil {
+		span.SetAttributes(attribute.Bool("release_is_draft_requested", *form.IsDraft))
+	}
 	id := ctx.PathParamInt64("id")
 	rel, err := repo_model.GetReleaseForRepoByID(ctx, ctx.Repo.Repository.ID, id)
 	if err != nil && !repo_model.IsErrReleaseNotExist(err) {
@@ -357,6 +405,10 @@ func EditRelease(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("release_id", rel.ID),
+		attribute.String("release_target_before", rel.Target),
+		attribute.Bool("release_is_draft_before", rel.IsDraft),
+		attribute.Int("release_note_length_before", len(rel.Note)))
 	if len(form.TagName) > 0 {
 		rel.TagName = form.TagName
 	}
@@ -390,7 +442,12 @@ func EditRelease(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
-	ctx.JSON(http.StatusOK, convert.ToAPIRelease(ctx, ctx.Repo.Repository, rel))
+	apiRelease := convert.ToAPIRelease(ctx, ctx.Repo.Repository, rel)
+	span.SetAttributes(attribute.String("release_tag_name_returned", apiRelease.TagName),
+		attribute.String("release_target_returned", apiRelease.Target),
+		attribute.Bool("release_is_draft_returned", apiRelease.IsDraft),
+		attribute.Int("release_note_length_returned", len(apiRelease.Note)))
+	ctx.JSON(http.StatusOK, apiRelease)
 }
 
 // DeleteRelease delete a release from a repository
@@ -423,7 +480,12 @@ func DeleteRelease(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 
+	span := utils.StartAction(ctx, "api_release_change", append(actor(ctx),
+		attribute.String("release_change", "delete"),
+		attribute.Bool("doer_can_write_releases", ctx.Repo.Permission.CanWrite(unit.TypeReleases)))...)
+	defer utils.EndAction(ctx, span)
 	id := ctx.PathParamInt64("id")
+	span.SetAttributes(attribute.Int64("release_id", id))
 	rel, err := repo_model.GetReleaseForRepoByID(ctx, ctx.Repo.Repository.ID, id)
 	if err != nil && !repo_model.IsErrReleaseNotExist(err) {
 		ctx.APIErrorInternal(err)
@@ -441,5 +503,39 @@ func DeleteRelease(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	noteReleaseGone(ctx, span, id)
 	ctx.Status(http.StatusNoContent)
+}
+
+// startReleaseRead opens api_release_read for a single release asked for through the API.
+func startReleaseRead(ctx *context.APIContext, event string, via string) trace.Span {
+	return utils.StartAction(ctx, event, append(actor(ctx),
+		attribute.String("release_read_via", via),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("doer_can_access_release_drafts", canAccessReleaseDraft(ctx)))...)
+}
+
+// noteReleaseFound records whether the release asked for was found, and what kind it is.
+func noteReleaseFound(span trace.Span, release *repo_model.Release, err error) {
+	if err != nil || release == nil {
+		span.SetAttributes(attribute.Bool("release_found", false))
+		return
+	}
+	span.SetAttributes(attribute.Bool("release_found", true),
+		attribute.Int64("release_id", release.ID),
+		attribute.Bool("release_is_tag_only", release.IsTag),
+		attribute.Bool("release_is_draft", release.IsDraft))
+}
+
+// noteReleaseGone records whether a deleted release is still there.
+func noteReleaseGone(ctx *context.APIContext, span trace.Span, id int64) {
+	_, err := repo_model.GetReleaseForRepoByID(ctx, ctx.Repo.Repository.ID, id)
+	switch {
+	case err == nil:
+		span.SetAttributes(attribute.Bool("release_exists_after", true))
+	case repo_model.IsErrReleaseNotExist(err):
+		span.SetAttributes(attribute.Bool("release_exists_after", false))
+	default:
+		logika.Fail(span, err)
+	}
 }

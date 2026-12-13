@@ -6,6 +6,7 @@ package repo
 import (
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strings"
 
@@ -13,7 +14,9 @@ import (
 	git_model "gitea.dev/models/git"
 	"gitea.dev/models/organization"
 	repo_model "gitea.dev/models/repo"
+	unit "gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -69,6 +72,7 @@ func ListTags(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(int64(total))
+	listed(ctx, "api_repo_list", "tags", listOpts, int64(total), len(apiTags))
 	ctx.JSON(http.StatusOK, &apiTags)
 }
 
@@ -198,6 +202,14 @@ func CreateTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 	form := web.GetForm[*api.CreateTagOption](ctx)
 
+	span := utils.StartAction(ctx, "api_tag_change", append(actor(ctx),
+		attribute.String("tag_change", "create"),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeCode})),
+		attribute.String("tag_name_requested", form.TagName),
+		attribute.String("tag_target_requested", form.Target),
+		attribute.Int("tag_message_length", len(form.Message)))...)
+	defer utils.EndAction(ctx, span)
+
 	// If target is not provided use default branch
 	if len(form.Target) == 0 {
 		form.Target = ctx.Repo.Repository.DefaultBranch
@@ -209,6 +221,7 @@ func CreateTag(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.String("tag_target_commit_sha", commit.ID.String()))
 	if err := release_service.CreateNewTag(ctx, ctx.Doer, ctx.Repo.Repository, commit.ID.String(), form.TagName, form.Message); err != nil {
 		if release_service.IsErrTagAlreadyExists(err) {
 			ctx.APIError(http.StatusConflict, err.Error())
@@ -228,6 +241,7 @@ func CreateTag(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.String("tag_name_returned", tag.Name), attribute.String("tag_object_sha_returned", tag.Object.String()))
 	ctx.JSON(http.StatusCreated, convert.ToTag(ctx.Repo.Repository, tag))
 }
 
@@ -269,6 +283,12 @@ func DeleteTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 	tagName := ctx.PathParam("*")
 
+	span := utils.StartAction(ctx, "api_tag_change", append(actor(ctx),
+		attribute.String("tag_change", "delete"),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeCode})),
+		attribute.String("tag_name_requested", tagName))...)
+	defer utils.EndAction(ctx, span)
+
 	tag, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, tagName)
 	if err != nil {
 		if repo_model.IsErrReleaseNotExist(err) {
@@ -279,6 +299,7 @@ func DeleteTag(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("tag_is_release_tag", !tag.IsTag))
 	if !tag.IsTag {
 		ctx.APIError(http.StatusConflict, "a tag attached to a release cannot be deleted directly")
 		return
@@ -291,6 +312,15 @@ func DeleteTag(ctx *context.APIContext) {
 		}
 		ctx.APIErrorInternal(err)
 		return
+	}
+	remaining, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, tagName)
+	switch {
+	case err == nil:
+		span.SetAttributes(attribute.Bool("tag_exists_after", remaining.IsTag))
+	case repo_model.IsErrReleaseNotExist(err):
+		span.SetAttributes(attribute.Bool("tag_exists_after", false))
+	default:
+		logika.Fail(span, err)
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -416,6 +446,13 @@ func CreateTagProtection(ctx *context.APIContext) {
 	form := web.GetForm[*api.CreateTagProtectionOption](ctx)
 	repo := ctx.Repo.Repository
 
+	span := utils.StartAction(ctx, "api_tag_protection_change", append(actor(ctx),
+		attribute.String("tag_protection_action", "create"),
+		attribute.Bool("repo_owner_is_org", repo.Owner.IsOrganization()),
+		attribute.Int("tag_protection_users_requested", len(form.WhitelistUsernames)),
+		attribute.Int("tag_protection_teams_requested", len(form.WhitelistTeams)))...)
+	defer utils.EndAction(ctx, span)
+
 	namePattern := strings.TrimSpace(form.NamePattern)
 	if namePattern == "" {
 		ctx.APIError(http.StatusBadRequest, "name_pattern are empty")
@@ -478,9 +515,13 @@ func CreateTagProtection(ctx *context.APIContext) {
 	}
 
 	if pt == nil || pt.RepoID != repo.ID {
+		span.SetAttributes(attribute.Bool("tag_protection_exists_after", false))
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("tag_protection_exists_after", true),
+		attribute.Int("tag_protection_users_stored", len(pt.AllowlistUserIDs)),
+		attribute.Int("tag_protection_teams_stored", len(pt.AllowlistTeamIDs)))
 
 	ctx.JSON(http.StatusCreated, convert.ToTagProtection(ctx, pt, repo))
 }
@@ -527,6 +568,17 @@ func EditTagProtection(ctx *context.APIContext) {
 	repo := ctx.Repo.Repository
 	form := web.GetForm[*api.EditTagProtectionOption](ctx)
 
+	span := utils.StartAction(ctx, "api_tag_protection_change", append(actor(ctx),
+		attribute.String("tag_protection_action", "edit"),
+		attribute.Bool("repo_owner_is_org", repo.Owner.IsOrganization()))...)
+	defer utils.EndAction(ctx, span)
+	if form.WhitelistUsernames != nil {
+		span.SetAttributes(attribute.Int("tag_protection_users_requested", len(form.WhitelistUsernames)))
+	}
+	if form.WhitelistTeams != nil {
+		span.SetAttributes(attribute.Int("tag_protection_teams_requested", len(form.WhitelistTeams)))
+	}
+
 	id := ctx.PathParamInt64("id")
 	pt, err := git_model.GetProtectedTagByID(ctx, id)
 	if err != nil {
@@ -538,6 +590,8 @@ func EditTagProtection(ctx *context.APIContext) {
 		ctx.APIErrorNotFound()
 		return
 	}
+	span.SetAttributes(attribute.Int("tag_protection_users_before", len(pt.AllowlistUserIDs)),
+		attribute.Int("tag_protection_teams_before", len(pt.AllowlistTeamIDs)))
 
 	if form.NamePattern != nil {
 		pt.NamePattern = *form.NamePattern
@@ -589,6 +643,8 @@ func EditTagProtection(ctx *context.APIContext) {
 		ctx.APIErrorInternal(errors.New("new tag protection not found"))
 		return
 	}
+	span.SetAttributes(attribute.Int("tag_protection_users_stored", len(pt.AllowlistUserIDs)),
+		attribute.Int("tag_protection_teams_stored", len(pt.AllowlistTeamIDs)))
 
 	ctx.JSON(http.StatusOK, convert.ToTagProtection(ctx, pt, repo))
 }
@@ -624,6 +680,11 @@ func DeleteTagProtection(ctx *context.APIContext) {
 
 	repo := ctx.Repo.Repository
 	id := ctx.PathParamInt64("id")
+
+	span := utils.StartAction(ctx, "api_tag_protection_change", append(actor(ctx),
+		attribute.String("tag_protection_action", "delete"))...)
+	defer utils.EndAction(ctx, span)
+
 	pt, err := git_model.GetProtectedTagByID(ctx, id)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -639,6 +700,11 @@ func DeleteTagProtection(ctx *context.APIContext) {
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if gone, err := git_model.GetProtectedTagByID(ctx, id); err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Bool("tag_protection_exists_after", gone != nil))
 	}
 	audit.Record(ctx, audit_model.RepositoryTagProtectionRemove, repo, "pattern", pt.NamePattern)
 

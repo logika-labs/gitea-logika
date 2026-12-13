@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	asymkey_model "gitea.dev/models/asymkey"
 	audit_model "gitea.dev/models/audit"
 	"gitea.dev/models/db"
@@ -16,6 +18,7 @@ import (
 	"gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
@@ -103,6 +106,16 @@ func ListDeployKeys(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(count)
+	privateShown := 0
+	for _, apiKey := range apiDeployKeys {
+		if apiKey.Repository != nil {
+			privateShown++
+		}
+	}
+	listed(ctx, "api_repo_list", "deploy_keys", opts.ListOptions, count, len(apiDeployKeys),
+		attribute.Int("deploy_keys_private_shown", privateShown),
+		attribute.Bool("doer_is_admin", ctx.Doer.IsAdmin),
+		attribute.Bool("doer_is_repo_owner", ctx.Doer.ID == ctx.Repo.Owner.ID))
 	ctx.JSON(http.StatusOK, &apiDeployKeys)
 }
 
@@ -209,6 +222,11 @@ func CreateDeployKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.CreateKeyOption](ctx)
+	span := utils.StartAction(ctx, "api_deploy_key_change", append(actor(ctx),
+		attribute.String("deploy_key_change", "create"),
+		attribute.Bool("deploy_key_read_only_requested", form.ReadOnly),
+		attribute.Int("deploy_key_title_length_requested", len(form.Title)))...)
+	defer utils.EndAction(ctx, span)
 	content, err := asymkey_model.CheckPublicKeyString(form.Key)
 	if err != nil {
 		HandleCheckKeyStringError(ctx, err)
@@ -222,7 +240,11 @@ func CreateDeployKey(ctx *context.APIContext) {
 		return
 	}
 	audit.Record(ctx, audit_model.RepositoryDeployKeyAdd, ctx.Repo.Repository, "deploy_key", key.Name)
-	ctx.JSON(http.StatusCreated, convert.ToDeployKey(ctx, ctx.Repo.Repository, key))
+	apiKey := convert.ToDeployKey(ctx, ctx.Repo.Repository, key)
+	span.SetAttributes(attribute.Int64("deploy_key_id", key.ID),
+		attribute.Bool("deploy_key_read_only_returned", apiKey.ReadOnly),
+		attribute.Int64("deploy_key_repo_id_stored", key.RepoID))
+	ctx.JSON(http.StatusCreated, apiKey)
 }
 
 // CreateDeployToken create a deploy token for a repository
@@ -258,6 +280,11 @@ func CreateDeployToken(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.CreateDeployKeyTokenOption](ctx)
+	span := utils.StartAction(ctx, "api_deploy_key_change", append(actor(ctx),
+		attribute.String("deploy_key_change", "create_token"),
+		attribute.Bool("deploy_key_read_only_requested", form.ReadOnly),
+		attribute.Int("deploy_key_title_length_requested", len(form.Title)))...)
+	defer utils.EndAction(ctx, span)
 	accessMode := util.Iif(form.ReadOnly, perm.AccessModeRead, perm.AccessModeWrite)
 	key, err := deploykey_model.AddDeployKeyToken(ctx, ctx.Repo.Repository.ID, form.Title, accessMode)
 	if err != nil {
@@ -266,7 +293,11 @@ func CreateDeployToken(ctx *context.APIContext) {
 	}
 	audit.Record(ctx, audit_model.RepositoryDeployKeyAdd, ctx.Repo.Repository, "deploy_key", key.Name)
 
-	ctx.JSON(http.StatusCreated, convert.ToDeployKey(ctx, ctx.Repo.Repository, key))
+	apiKey := convert.ToDeployKey(ctx, ctx.Repo.Repository, key)
+	span.SetAttributes(attribute.Int64("deploy_key_id", key.ID),
+		attribute.Bool("deploy_key_read_only_returned", apiKey.ReadOnly),
+		attribute.Int64("deploy_key_repo_id_stored", key.RepoID))
+	ctx.JSON(http.StatusCreated, apiKey)
 }
 
 // DeleteDeployKey delete deploy key for a repository
@@ -300,6 +331,13 @@ func DeleteDeployKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	// a key that is already gone still leaves the caller with the state it asked for
+	span := utils.StartAction(ctx, "api_deploy_key_change", append(actor(ctx),
+		attribute.String("deploy_key_change", "delete"),
+		attribute.Int64("deploy_key_id", ctx.PathParamInt64("id")))...)
+	defer utils.EndAction(ctx, span)
+
+	_, existed := deploykey_model.GetDeployKeyByID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
+	span.SetAttributes(attribute.Bool("deploy_key_existed_before", existed == nil))
 	if _, err := asymkey_service.DeleteDeployKey(ctx, ctx.Repo.Repository, ctx.PathParamInt64("id")); err != nil && !deploykey_model.IsErrDeployKeyNotExist(err) {
 		if asymkey_model.IsErrKeyAccessDenied(err) {
 			ctx.APIError(http.StatusForbidden, "You do not have access to this key")
@@ -309,5 +347,12 @@ func DeleteDeployKey(ctx *context.APIContext) {
 		return
 	}
 
+	if _, err := deploykey_model.GetDeployKeyByID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id")); err == nil {
+		span.SetAttributes(attribute.Bool("deploy_key_exists_after", true))
+	} else if deploykey_model.IsErrDeployKeyNotExist(err) {
+		span.SetAttributes(attribute.Bool("deploy_key_exists_after", false))
+	} else {
+		logika.Fail(span, err)
+	}
 	ctx.Status(http.StatusNoContent)
 }

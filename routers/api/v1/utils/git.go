@@ -10,8 +10,13 @@ import (
 	git_model "gitea.dev/models/git"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/reqctx"
+	"gitea.dev/modules/util"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type RefCommit struct {
@@ -26,6 +31,18 @@ type RefCommit struct {
 // git ref (e.g. refs/heads/main, refs/tags/v1.0) for GitHub client compatibility.
 func ResolveRefCommit(ctx reqctx.RequestContext, repo *repo_model.Repository, inputRef string, minCommitIDLen ...int) (_ *RefCommit, err error) {
 	refCommit := RefCommit{InputRef: inputRef}
+	_, span := logika.Tracer.Start(ctx, "api_ref_resolve", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID), attribute.Int("ref_input_length", len(inputRef))))
+	outcome := "resolved"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.String("resolved_ref_kind", refKind(refCommit.RefName)),
+			attribute.String("resolved_commit_id", refCommit.CommitID))
+		if err != nil && outcome == "error" {
+			logika.Fail(span, err)
+		}
+		span.End()
+	}()
+	var branchExists, tagExists bool
 
 	var testRefBranch, testRefTag git.RefName
 	if strings.HasPrefix(inputRef, "refs/") {
@@ -43,12 +60,14 @@ func ResolveRefCommit(ctx reqctx.RequestContext, repo *repo_model.Repository, in
 	if testRefBranch != "" {
 		if exist, _ := git_model.IsBranchExist(ctx, repo.ID, testRefBranch.ShortName()); exist {
 			refCommit.RefName = testRefBranch
+			branchExists = true
 		}
 	}
 	if testRefTag != "" {
 		// TODO: use git model instead of git command in the future? Model seems to be faster.
 		if git.IsTagExist(ctx, repo, testRefTag.ShortName()) {
 			refCommit.RefName = testRefTag
+			tagExists = true
 		}
 	}
 	if refCommit.RefName == "" {
@@ -57,15 +76,20 @@ func ResolveRefCommit(ctx reqctx.RequestContext, repo *repo_model.Repository, in
 		}
 	}
 
+	span.SetAttributes(attribute.Bool("ref_branch_exists", branchExists), attribute.Bool("ref_tag_exists", tagExists),
+		attribute.Bool("ref_input_is_object_id", git.IsStringValidObjectID(git.ObjectFormatFromName(repo.ObjectFormatName), inputRef, minCommitIDLen...)))
 	if refCommit.RefName == "" {
+		outcome = "refused_not_found"
 		return nil, git.ErrNotExist{ID: inputRef}
 	}
 
 	gitRepo, err := git.RepositoryFromRequestContextOrOpen(ctx, repo)
 	if err != nil {
+		outcome = "error"
 		return nil, err
 	}
 	if refCommit.Commit, err = gitRepo.GetCommit(ctx, refCommit.RefName.String()); err != nil {
+		outcome = util.Iif(git.IsErrNotExist(err), "refused_not_found", "error")
 		return nil, err
 	}
 	refCommit.CommitID = refCommit.Commit.ID.String()
@@ -86,4 +110,16 @@ func GetGitRefs(ctx *context.APIContext, filter string) ([]*git.Reference, strin
 	}
 	refs, err := ctx.Repo.GitRepo.GetRefsFiltered(ctx, filter)
 	return refs, "GetRefsFiltered", err
+}
+
+func refKind(name git.RefName) string {
+	switch {
+	case name == "":
+		return "none"
+	case name.IsBranch():
+		return "branch"
+	case name.IsTag():
+		return "tag"
+	}
+	return "commit"
 }

@@ -198,6 +198,24 @@ func EditUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.EditUserOption](ctx)
+	before := *ctx.ContextUser
+	span := utils.StartAction(ctx, "api_admin_user_edit",
+		attribute.Int64("user_id", before.ID),
+		attribute.Int64("admin_user_id", ctx.Doer.ID),
+		attribute.Bool("target_is_doer", before.ID == ctx.Doer.ID),
+		attribute.Bool("user_was_admin", before.IsAdmin),
+		attribute.Bool("user_was_active", before.IsActive),
+		attribute.Bool("requested_password_change", form.Password != ""))
+	defer utils.EndAction(ctx, span)
+	if form.Admin != nil {
+		span.SetAttributes(attribute.Bool("requested_is_admin", *form.Admin))
+	}
+	if form.Active != nil {
+		span.SetAttributes(attribute.Bool("requested_is_active", *form.Active))
+	}
+	if form.ProhibitLogin != nil {
+		span.SetAttributes(attribute.Bool("user_prohibit_login_requested", *form.ProhibitLogin))
+	}
 
 	var userType optional.Option[user_model.UserType]
 	if form.Type != "" && form.Type != convert.UserTypeToString(ctx.ContextUser.Type) {
@@ -264,6 +282,29 @@ func EditUser(ctx *context.APIContext) {
 			ctx.APIErrorAuto(err)
 		}
 		return
+	}
+
+	if stored, err := user_model.GetUserByID(ctx, before.ID); err == nil {
+		unasked := 0
+		if form.Admin == nil && stored.IsAdmin != before.IsAdmin {
+			unasked++
+		}
+		if form.Active == nil && stored.IsActive != before.IsActive {
+			unasked++
+		}
+		if form.Restricted == nil && stored.IsRestricted != before.IsRestricted {
+			unasked++
+		}
+		if form.ProhibitLogin == nil && stored.ProhibitLogin != before.ProhibitLogin {
+			unasked++
+		}
+		if form.AllowCreateOrganization == nil && stored.AllowCreateOrganization != before.AllowCreateOrganization {
+			unasked++
+		}
+		admins, _ := db.GetEngine(ctx).Where("is_admin = ?", true).Count(new(user_model.User))
+		span.SetAttributes(attribute.Bool("stored_is_admin", stored.IsAdmin), attribute.Bool("stored_is_active", stored.IsActive),
+			attribute.Bool("user_prohibit_login_after", stored.ProhibitLogin), attribute.Int64("admins_remaining", admins),
+			attribute.Int("user_fields_changed_unasked", unasked))
 	}
 
 	log.Trace("Account profile updated by admin (%s): %s", ctx.Doer.Name, ctx.ContextUser.Name)
@@ -367,6 +408,21 @@ func CreatePublicKey(ctx *context.APIContext) {
 
 // DeleteUserPublicKey api for deleting a user's public key
 func DeleteUserPublicKey(ctx *context.APIContext) {
+	keyID := ctx.PathParamInt64("id")
+	span := utils.StartAction(ctx, "api_key_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_kind", "ssh"),
+		attribute.String("key_action", "delete"),
+		attribute.Int64("key_id", keyID),
+		attribute.Int64("key_owner_requested", ctx.ContextUser.ID),
+		attribute.Bool("key_management_disabled", false))
+	defer utils.EndAction(ctx, span)
+	if before, err := asymkey_model.GetPublicKeyByID(ctx, keyID); err == nil {
+		span.SetAttributes(attribute.Bool("key_existed_before", true), attribute.Int64("key_owner_before", before.OwnerID))
+	} else {
+		span.SetAttributes(attribute.Bool("key_existed_before", false))
+	}
 	// swagger:operation DELETE /admin/users/{username}/keys/{id} admin adminDeleteUserPublicKey
 	// ---
 	// summary: Delete a user's public key
@@ -401,6 +457,9 @@ func DeleteUserPublicKey(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 		}
 		return
+	}
+	if rowsAfter, err := db.GetEngine(ctx).ID(keyID).Count(new(asymkey_model.PublicKey)); err == nil {
+		span.SetAttributes(attribute.Int64("key_rows_after", rowsAfter))
 	}
 	log.Trace("Key deleted by admin(%s): %s", ctx.Doer.Name, ctx.ContextUser.Name)
 
@@ -480,6 +539,15 @@ func SearchUsers(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 
+	span := utils.StartAction(ctx, "api_admin_user_search",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("filter_is_admin_requested", ctx.FormString("is_admin")),
+		attribute.String("filter_is_active_requested", ctx.FormString("is_active")),
+		attribute.String("filter_is_restricted_requested", ctx.FormString("is_restricted")),
+		attribute.String("filter_is_prohibit_login_requested", ctx.FormString("is_prohibit_login")),
+		attribute.String("filter_visibility_requested", ctx.FormString("visibility")),
+		attribute.Int64("filter_source_id_requested", ctx.FormInt64("source_id")))
+	defer utils.EndAction(ctx, span)
 	listOptions := utils.GetListOptions(ctx)
 
 	orderBy, ok := utils.ResolveSortOrder(ctx, user_model.AdminUserOrderByMap, db.SearchOrderByAlphabetically)
@@ -534,6 +602,19 @@ func SearchUsers(ctx *context.APIContext) {
 	for i := range users {
 		results[i] = convert.ToUser(ctx, users[i], ctx.Doer)
 	}
+	violating := 0
+	for _, u := range users {
+		if (ctx.FormString("is_admin") != "" && u.IsAdmin != ctx.FormBool("is_admin")) ||
+			(ctx.FormString("is_active") != "" && u.IsActive != ctx.FormBool("is_active")) ||
+			(ctx.FormString("is_restricted") != "" && u.IsRestricted != ctx.FormBool("is_restricted")) ||
+			(ctx.FormString("is_prohibit_login") != "" && u.ProhibitLogin != ctx.FormBool("is_prohibit_login")) ||
+			(ctx.FormInt64("source_id") != 0 && u.LoginSource != ctx.FormInt64("source_id")) ||
+			u.IsOrganization() {
+			violating++
+		}
+	}
+	span.SetAttributes(attribute.Int("users_listed", len(users)), attribute.Int64("users_total", maxResults),
+		attribute.Int("users_listed_violating_filter", violating))
 
 	ctx.SetLinkHeader(maxResults, listOptions.PageSize)
 	ctx.SetTotalCountHeader(maxResults)

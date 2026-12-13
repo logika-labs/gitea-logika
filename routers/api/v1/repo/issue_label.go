@@ -13,9 +13,12 @@ import (
 	"gitea.dev/modules/container"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListIssueLabels list all the labels of an issue
@@ -102,10 +105,16 @@ func AddIssueLabels(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	form := web.GetForm[*api.IssueLabelsOption](ctx)
+	span := utils.StartAction(ctx, "api_issue_label_change", issueBase(ctx,
+		attribute.String("api_label_action", "add"), attribute.Int("issue_labels_requested", len(form.Labels)))...)
+	defer utils.EndAction(ctx, span)
 	issue, labels, err := prepareForReplaceOrAdd(ctx, *form)
 	if err != nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(attribute.Int("issue_labels_found", len(labels)))
+	span.SetAttributes(labelFactsOf(ctx, issue, "issue_labels_before")...)
 
 	if err = issue_service.AddLabels(ctx, issue, ctx.Doer, labels); err != nil {
 		ctx.APIErrorInternal(err)
@@ -117,12 +126,15 @@ func AddIssueLabels(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(labelFactsAfter(ctx, labels)...)
 
 	ctx.JSON(http.StatusOK, convert.ToLabelList(labels, ctx.Repo.Repository, ctx.Repo.Owner))
 }
 
 // DeleteIssueLabel delete a label for an issue
 func DeleteIssueLabel(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_issue_label_change", issueBase(ctx, attribute.String("api_label_action", "delete"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /repos/{owner}/{repo}/issues/{index}/labels/{id} issue issueRemoveLabel
 	// ---
 	// summary: Remove a label from an issue
@@ -168,6 +180,8 @@ func DeleteIssueLabel(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(labelFactsOf(ctx, issue, "issue_labels_before")...)
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
 		ctx.Status(http.StatusForbidden)
 		return
@@ -185,6 +199,16 @@ func DeleteIssueLabel(ctx *context.APIContext) {
 	if err := issue_service.RemoveLabel(ctx, issue, ctx.Doer, label); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if after, err := issues_model.GetLabelsByIssueID(ctx, issue.ID); err == nil {
+		span.SetAttributes(labelFactsAfter(ctx, after)...)
+		rows := int64(0)
+		for _, l := range after {
+			if l.ID == label.ID {
+				rows++
+			}
+		}
+		span.SetAttributes(attribute.Int64("issue_label_rows_remaining", rows))
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -230,10 +254,16 @@ func ReplaceIssueLabels(ctx *context.APIContext) {
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
 	form := web.GetForm[*api.IssueLabelsOption](ctx)
+	span := utils.StartAction(ctx, "api_issue_label_change", issueBase(ctx,
+		attribute.String("api_label_action", "replace"), attribute.Int("issue_labels_requested", len(form.Labels)))...)
+	defer utils.EndAction(ctx, span)
 	issue, labels, err := prepareForReplaceOrAdd(ctx, *form)
 	if err != nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(attribute.Int("issue_labels_found", len(labels)))
+	span.SetAttributes(labelFactsOf(ctx, issue, "issue_labels_before")...)
 
 	if err := issue_service.ReplaceLabels(ctx, issue, ctx.Doer, labels); err != nil {
 		ctx.APIErrorInternal(err)
@@ -245,12 +275,15 @@ func ReplaceIssueLabels(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(labelFactsAfter(ctx, labels)...)
 
 	ctx.JSON(http.StatusOK, convert.ToLabelList(labels, ctx.Repo.Repository, ctx.Repo.Owner))
 }
 
 // ClearIssueLabels delete all the labels for an issue
 func ClearIssueLabels(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_issue_label_change", issueBase(ctx, attribute.String("api_label_action", "clear"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /repos/{owner}/{repo}/issues/{index}/labels issue issueClearLabels
 	// ---
 	// summary: Remove all labels from an issue
@@ -288,6 +321,8 @@ func ClearIssueLabels(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(labelFactsOf(ctx, issue, "issue_labels_before")...)
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
 		ctx.Status(http.StatusForbidden)
 		return
@@ -296,6 +331,9 @@ func ClearIssueLabels(ctx *context.APIContext) {
 	if err := issue_service.ClearLabels(ctx, issue, ctx.Doer); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if after, err := issues_model.GetLabelsByIssueID(ctx, issue.ID); err == nil {
+		span.SetAttributes(labelFactsAfter(ctx, after)...)
 	}
 
 	ctx.Status(http.StatusNoContent)

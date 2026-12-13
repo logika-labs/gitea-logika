@@ -16,10 +16,14 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetIssueCommentReactions list reactions of a comment from an issue
 func GetIssueCommentReactions(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "comment_reactions"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/comments/{id}/reactions issue issueGetCommentReactions
 	// ---
 	// summary: Get a list of reactions from a comment of an issue
@@ -63,6 +67,7 @@ func GetIssueCommentReactions(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("api_object_repo_id", comment.Issue.RepoID))
 	if comment.Issue.RepoID != ctx.Repo.Repository.ID {
 		ctx.APIErrorNotFound()
 		return
@@ -73,11 +78,12 @@ func GetIssueCommentReactions(ctx *context.APIContext) {
 		return
 	}
 
-	reactions, _, err := issues_model.FindCommentReactions(ctx, comment.IssueID, comment.ID)
+	reactions, reactionCount, err := issues_model.FindCommentReactions(ctx, comment.IssueID, comment.ID)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(listFacts(len(reactions), reactionCount, 0, 0)...)
 	_, err = reactions.LoadUsers(ctx, ctx.Repo.Repository)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -185,11 +191,18 @@ func DeleteIssueCommentReaction(ctx *context.APIContext) {
 }
 
 func changeIssueCommentReaction(ctx *context.APIContext, form api.EditReactionOption, isCreateType bool) {
+	span := utils.StartAction(ctx, "api_issue_reaction_change", issueBase(ctx, reactionRequest("comment", form.Reaction, isCreateType)...)...)
+	defer utils.EndAction(ctx, span)
 	comment, err := issues_model.GetCommentWithRepoID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.SetAttributes(commentFacts(ctx, comment)...)
+	span.SetAttributes(unitFacts(ctx)...)
+	defer func() {
+		span.SetAttributes(reactionRowsAfter(ctx, comment.IssueID, comment.ID, form.Reaction)...)
+	}()
 	if !issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, comment.Issue, comment.PosterID, perm.AccessModeRead) {
 		ctx.APIError(http.StatusForbidden, "no permission to change reaction")
 		return
@@ -231,6 +244,8 @@ func changeIssueCommentReaction(ctx *context.APIContext, form api.EditReactionOp
 
 // GetIssueReactions list reactions of an issue
 func GetIssueReactions(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_reactions"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/reactions issue issueGetIssueReactions
 	// ---
 	// summary: Get a list reactions of an issue
@@ -286,11 +301,13 @@ func GetIssueReactions(ctx *context.APIContext) {
 		return
 	}
 
-	reactions, count, err := issues_model.FindIssueReactions(ctx, issue.ID, utils.GetListOptions(ctx))
+	listOptions := utils.GetListOptions(ctx)
+	reactions, count, err := issues_model.FindIssueReactions(ctx, issue.ID, listOptions)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(listFacts(len(reactions), count, listOptions.PageSize, max(listOptions.Page, 1))...)
 	_, err = reactions.LoadUsers(ctx, ctx.Repo.Repository)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -395,6 +412,8 @@ func DeleteIssueReaction(ctx *context.APIContext) {
 }
 
 func changeIssueReaction(ctx *context.APIContext, form api.EditReactionOption, isCreateType bool) {
+	span := utils.StartAction(ctx, "api_issue_reaction_change", issueBase(ctx, reactionRequest("issue", form.Reaction, isCreateType)...)...)
+	defer utils.EndAction(ctx, span)
 	issue, err := issues_model.GetIssueWithAttrsByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
 		if issues_model.IsErrIssueNotExist(err) {
@@ -404,6 +423,12 @@ func changeIssueReaction(ctx *context.APIContext, form api.EditReactionOption, i
 		}
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(attribute.Bool("issue_is_locked", issue.IsLocked), attribute.Int64("api_object_repo_id", issue.RepoID))
+	span.SetAttributes(unitFacts(ctx)...)
+	defer func() {
+		span.SetAttributes(reactionRowsAfter(ctx, issue.ID, 0, form.Reaction)...)
+	}()
 
 	if !issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, issue, issue.PosterID, perm.AccessModeRead) {
 		ctx.APIError(http.StatusForbidden, "no permission to change reaction")

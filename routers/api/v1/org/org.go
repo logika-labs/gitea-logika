@@ -34,9 +34,14 @@ import (
 	"gitea.dev/services/org"
 	repo_service "gitea.dev/services/repository"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func listUserOrgs(ctx *context.APIContext, u *user_model.User) {
+	span := startOrgList(ctx, "api_org_list", "user", u.ID)
+	defer utils.EndAction(ctx, span)
 	listOptions := utils.GetListOptions(ctx)
 	opts := organization.FindOrgOptions{
 		ListOptions:       listOptions,
@@ -54,6 +59,7 @@ func listUserOrgs(ctx *context.APIContext, u *user_model.User) {
 	for i := range orgs {
 		apiOrgs[i] = convert.ToOrganization(ctx, orgs[i])
 	}
+	recordOrgList(ctx, span, orgs, maxResults)
 
 	ctx.SetLinkHeader(maxResults, listOptions.PageSize)
 	ctx.SetTotalCountHeader(maxResults)
@@ -145,6 +151,13 @@ func GetUserOrgsPermissions(ctx *context.APIContext) {
 	if o = user.GetUserByPathParam(ctx, "org"); o == nil {
 		return
 	}
+	span := utils.StartAction(ctx, "api_org_permissions_read",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("org_id", o.ID),
+		attribute.Int64("permissions_user_id", ctx.ContextUser.ID),
+		attribute.Bool("token_public_only", ctx.PublicOnly))
+	defer utils.EndAction(ctx, span)
 
 	op := api.OrganizationPermissions{}
 
@@ -174,6 +187,7 @@ func GetUserOrgsPermissions(ctx *context.APIContext) {
 			canViewRoles = isDoerMember
 		}
 	}
+	span.SetAttributes(attribute.Bool("permissions_shown", canViewRoles))
 	if !canViewRoles {
 		ctx.JSON(http.StatusOK, op)
 		return
@@ -203,12 +217,21 @@ func GetUserOrgsPermissions(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if isOwner, ownerErr := org.IsOwnedBy(ctx, ctx.ContextUser.ID); ownerErr == nil {
+		span.SetAttributes(attribute.Bool("permissions_user_is_org_owner", isOwner))
+	}
+	isDoerMember, _ := org.IsOrgMember(ctx, ctx.Doer.ID)
+	span.SetAttributes(attribute.Bool("doer_is_org_member", isDoerMember),
+		attribute.Bool("permissions_is_owner", op.IsOwner), attribute.Bool("permissions_is_admin", op.IsAdmin),
+		attribute.Bool("permissions_can_write", op.CanWrite), attribute.Bool("permissions_can_read", op.CanRead))
 
 	ctx.JSON(http.StatusOK, op)
 }
 
 // GetAll return list of all public organizations
 func GetAll(ctx *context.APIContext) {
+	span := startOrgList(ctx, "api_org_list", "all", 0)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation Get /orgs organization orgGetAll
 	// ---
 	// summary: Get list of organizations
@@ -252,9 +275,12 @@ func GetAll(ctx *context.APIContext) {
 		return
 	}
 	orgs := make([]*api.Organization, len(publicOrgs))
+	listed := make([]*organization.Organization, len(publicOrgs))
 	for i := range publicOrgs {
-		orgs[i] = convert.ToOrganization(ctx, organization.OrgFromUser(publicOrgs[i]))
+		listed[i] = organization.OrgFromUser(publicOrgs[i])
+		orgs[i] = convert.ToOrganization(ctx, listed[i])
 	}
+	recordOrgList(ctx, span, listed, maxResults)
 
 	ctx.SetLinkHeader(maxResults, listOptions.PageSize)
 	ctx.SetTotalCountHeader(maxResults)
@@ -283,6 +309,11 @@ func Create(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 	form := web.GetForm[*api.CreateOrgOption](ctx)
+	span := utils.StartAction(ctx, "api_org_create",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_can_create_org", ctx.Doer.CanCreateOrganization()),
+		attribute.String("org_visibility_requested", string(form.Visibility)))
+	defer utils.EndAction(ctx, span)
 	if !ctx.Doer.CanCreateOrganization() {
 		ctx.APIError(http.StatusForbidden, "not allowed to create org")
 		return
@@ -317,6 +348,10 @@ func Create(ctx *context.APIContext) {
 		return
 	}
 
+	if stored, err := user_model.GetUserByID(ctx, org.ID); err == nil {
+		span.SetAttributes(attribute.Int64("org_id", stored.ID), attribute.String("org_visibility_stored", stored.Visibility.String()))
+	}
+
 	audit.Record(ctx, audit_model.OrganizationCreate, org.AsUser())
 
 	ctx.JSON(http.StatusCreated, convert.ToOrganization(ctx, org))
@@ -324,6 +359,17 @@ func Create(ctx *context.APIContext) {
 
 // Get get an organization
 func Get(ctx *context.APIContext) {
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	span := utils.StartAction(ctx, "api_org_read",
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.String("org_visibility", ctx.Org.Organization.Visibility.String()))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /orgs/{org} organization orgGet
 	// ---
 	// summary: Get an organization
@@ -352,6 +398,7 @@ func Get(ctx *context.APIContext) {
 	if ctx.Doer == nil {
 		org.Email = ""
 	}
+	span.SetAttributes(attribute.Bool("org_email_in_response", org.Email != ""))
 
 	ctx.JSON(http.StatusOK, org)
 }
@@ -383,6 +430,12 @@ func Rename(ctx *context.APIContext) {
 
 	form := web.GetForm[*api.RenameOrgOption](ctx)
 	orgUser := ctx.Org.Organization.AsUser()
+	span := utils.StartAction(ctx, "api_org_rename",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("org_id", orgUser.ID),
+		attribute.String("user_name_before", orgUser.Name),
+		attribute.String("user_name_requested", form.NewName))
+	defer utils.EndAction(ctx, span)
 	if err := user_service.RenameUser(ctx, orgUser, form.NewName, ctx.Doer); err != nil {
 		if user_model.IsErrUserAlreadyExist(err) || db.IsErrNameReserved(err) || db.IsErrNamePatternNotAllowed(err) || db.IsErrNameCharsNotAllowed(err) {
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
@@ -390,6 +443,9 @@ func Rename(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 		}
 		return
+	}
+	if stored, err := user_model.GetUserByID(ctx, orgUser.ID); err == nil {
+		span.SetAttributes(attribute.String("user_name_after", stored.Name))
 	}
 	ctx.Status(http.StatusNoContent)
 }
@@ -421,6 +477,13 @@ func Edit(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	form := web.GetForm[*api.EditOrgOption](ctx)
+	before := *ctx.Org.Organization.AsUser()
+	span := utils.StartAction(ctx, "api_org_edit",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("org_id", before.ID),
+		attribute.String("org_visibility_before", before.Visibility.String()),
+		attribute.String("org_visibility_requested", optionalString(form.Visibility)))
+	defer utils.EndAction(ctx, span)
 
 	if err := org.UpdateOrgEmailAddress(ctx, ctx.Org.Organization, form.Email); err != nil {
 		if errors.Is(err, util.ErrInvalidArgument) {
@@ -444,6 +507,26 @@ func Edit(ctx *context.APIContext) {
 		return
 	}
 
+	if after, err := user_model.GetUserByID(ctx, before.ID); err == nil {
+		unasked := 0
+		if form.FullName == nil && after.FullName != before.FullName {
+			unasked++
+		}
+		if form.Description == nil && after.Description != before.Description {
+			unasked++
+		}
+		if form.Website == nil && after.Website != before.Website {
+			unasked++
+		}
+		if form.Location == nil && after.Location != before.Location {
+			unasked++
+		}
+		if form.Visibility == nil && after.Visibility != before.Visibility {
+			unasked++
+		}
+		span.SetAttributes(attribute.String("org_visibility_after", after.Visibility.String()),
+			attribute.Int("org_fields_changed_unasked", unasked))
+	}
 	ctx.JSON(http.StatusOK, convert.ToOrganization(ctx, ctx.Org.Organization))
 }
 
@@ -474,6 +557,16 @@ func Delete(ctx *context.APIContext) {
 }
 
 func ListOrgActivityFeeds(ctx *context.APIContext) {
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	span := utils.StartAction(ctx, "api_org_feed_list",
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("org_id", ctx.ContextUser.ID))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /orgs/{org}/activities/feeds organization orgListActivityFeeds
 	// ---
 	// summary: List an organization's activity feeds
@@ -516,8 +609,10 @@ func ListOrgActivityFeeds(ctx *context.APIContext) {
 				return
 			}
 			includePrivate = isMember
+			span.SetAttributes(attribute.Bool("doer_is_org_member", isMember))
 		}
 	}
+	span.SetAttributes(attribute.Bool("feed_includes_private", includePrivate))
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -536,6 +631,14 @@ func ListOrgActivityFeeds(ctx *context.APIContext) {
 		return
 	}
 	ctx.SetTotalCountHeader(count)
+	privateListed := 0
+	for _, f := range feeds {
+		if f.IsPrivate {
+			privateListed++
+		}
+	}
+	span.SetAttributes(attribute.Int("feeds_listed", len(feeds)), attribute.Int64("feeds_total", count),
+		attribute.Int("feeds_private_listed", privateListed))
 
 	ctx.JSON(http.StatusOK, convert.ToActivities(ctx, feeds, ctx.Doer))
 }
@@ -605,4 +708,45 @@ func DeleteOrgRepos(ctx *context.APIContext) {
 	go deleteOrgReposBackground(graceful.GetManager().ShutdownContext(), ctx.Org.Organization, repoIDs, ctx.Doer)
 
 	ctx.Status(http.StatusAccepted)
+}
+
+func optionalString(p *api.VisibilityString) string {
+	if p == nil {
+		return ""
+	}
+	return string(*p)
+}
+
+func startOrgList(ctx *context.APIContext, event, kind string, ownerID int64) trace.Span {
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	return utils.StartAction(ctx, event,
+		attribute.String("org_list_kind", kind),
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("org_list_user_id", ownerID),
+		attribute.Bool("token_public_only", ctx.PublicOnly))
+}
+
+// recordOrgList logs what an organization list shows beside the visibility the viewer is entitled to see.
+func recordOrgList(ctx *context.APIContext, span trace.Span, orgs []*organization.Organization, total int64) {
+	limitedToAnonymous, privateToNonAdmin, nonOrgs := 0, 0, 0
+	for _, o := range orgs {
+		if !o.AsUser().IsOrganization() {
+			nonOrgs++
+		}
+		if !ctx.IsSigned && !o.Visibility.IsPublic() {
+			limitedToAnonymous++
+		}
+		if o.Visibility.IsPrivate() && !ctx.IsUserSiteAdmin() {
+			privateToNonAdmin++
+		}
+	}
+	span.SetAttributes(attribute.Int("orgs_listed", len(orgs)), attribute.Int64("orgs_total", total),
+		attribute.Int("orgs_listed_not_organizations", nonOrgs),
+		attribute.Int("orgs_listed_nonpublic_to_anonymous", limitedToAnonymous),
+		attribute.Int("orgs_listed_private_to_non_admin", privateToNonAdmin))
 }

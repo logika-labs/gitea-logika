@@ -8,11 +8,15 @@ import (
 	"net/http"
 
 	auth_model "gitea.dev/models/auth"
+	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/auth/httpauth"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetCurrentToken returns metadata about the currently authenticated token.
@@ -53,6 +57,9 @@ func GetCurrentToken(ctx *context.APIContext) {
 
 // DeleteCurrentToken deletes the currently authenticated token.
 func DeleteCurrentToken(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_token_current_delete",
+		attribute.Int64("user_id", ctx.Doer.ID))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /token miscellaneous deleteCurrentToken
 	// ---
 	// summary: Delete the currently authenticated token
@@ -68,10 +75,14 @@ func DeleteCurrentToken(ctx *context.APIContext) {
 	}
 
 	// Delete the token
+	span.SetAttributes(attribute.Int64("token_id", accessToken.ID), attribute.Int64("token_owner_id", accessToken.UID))
 	err = auth_model.DeleteAccessTokenByID(ctx, accessToken.ID, accessToken.UID)
 	if err != nil && !errors.Is(err, util.ErrNotExist) {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if rows, countErr := db.GetEngine(ctx).ID(accessToken.ID).Count(new(auth_model.AccessToken)); countErr == nil {
+		span.SetAttributes(attribute.Int64("token_rows_after", rows))
 	}
 	ctx.Status(http.StatusNoContent)
 }

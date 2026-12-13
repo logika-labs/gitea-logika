@@ -6,7 +6,12 @@ package repo
 import (
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	actions_model "gitea.dev/models/actions"
+	"gitea.dev/models/unit"
+	"gitea.dev/modules/util"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/routers/common"
 	actions_service "gitea.dev/services/actions"
 	"gitea.dev/services/context"
@@ -133,7 +138,14 @@ func ForceCancelWorkflowRun(ctx *context.APIContext) {
 }
 
 func cancelWorkflowRun(ctx *context.APIContext, force bool) {
+	span := utils.StartAction(ctx, "api_workflow_run_change", append(actor(ctx),
+		attribute.String("workflow_run_change", util.Iif(force, "force_cancel", "cancel")),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeActions})))...)
+	defer utils.EndAction(ctx, span)
 	run, jobs := getCurrentRepoActionRunJobsByID(ctx)
+	if run != nil {
+		span.SetAttributes(attribute.Int64("workflow_run_id", run.ID), attribute.Bool("workflow_run_is_done_before", run.Status.IsDone()))
+	}
 	if ctx.Written() {
 		return
 	}
@@ -191,7 +203,17 @@ func ApproveWorkflowRun(ctx *context.APIContext) {
 	//   "409":
 	//     "$ref": "#/responses/conflict"
 
+	span := utils.StartAction(ctx, "api_workflow_run_change", append(actor(ctx),
+		attribute.String("workflow_run_change", "approve"),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeActions})))...)
+	defer utils.EndAction(ctx, span)
 	run := getCurrentRepoActionRunByID(ctx)
+	if run != nil {
+		span.SetAttributes(attribute.Int64("workflow_run_id", run.ID),
+			attribute.Bool("workflow_run_is_done_before", run.Status.IsDone()),
+			attribute.Bool("workflow_run_awaiting_approval_before", run.IsAwaitingApproval()),
+			attribute.Bool("workflow_run_approved_before", run.ApprovedBy != 0))
+	}
 	if ctx.Written() {
 		return
 	}

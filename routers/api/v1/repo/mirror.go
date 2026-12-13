@@ -7,14 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	audit_model "gitea.dev/models/audit"
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
@@ -53,6 +58,11 @@ func MirrorSync(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	span := utils.StartAction(ctx, "api_mirror_sync", append(actor(ctx),
+		attribute.Bool("doer_can_write_code", ctx.Repo.Permission.CanWrite(unit.TypeCode)),
+		attribute.Bool("mirror_feature_enabled", setting.Mirror.Enabled),
+		attribute.Bool("mirror_sync_queued", false))...)
+	defer utils.EndAction(ctx, span)
 	repo := ctx.Repo.Repository
 
 	if !ctx.Repo.Permission.CanWrite(unit.TypeCode) {
@@ -74,6 +84,7 @@ func MirrorSync(ctx *context.APIContext) {
 	}
 
 	mirror_service.AddPullMirrorToQueue(repo.ID)
+	span.SetAttributes(attribute.Bool("mirror_sync_queued", true))
 
 	ctx.Status(http.StatusOK)
 }
@@ -108,6 +119,10 @@ func PushMirrorSync(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 
+	span := utils.StartAction(ctx, "api_push_mirror_change", append(actor(ctx),
+		attribute.String("push_mirror_change", "sync"),
+		attribute.Bool("mirror_feature_enabled", setting.Mirror.Enabled))...)
+	defer utils.EndAction(ctx, span)
 	if !setting.Mirror.Enabled {
 		ctx.APIError(http.StatusBadRequest, "Mirror feature is disabled")
 		return
@@ -120,12 +135,14 @@ func PushMirrorSync(ctx *context.APIContext) {
 	}
 
 	failedPushMirrors := make([]string, 0)
+	span.SetAttributes(attribute.Int("push_mirrors_total", len(pushMirrors)))
 	for _, mirror := range pushMirrors {
 		ok := mirror_service.SyncPushMirror(ctx, mirror.ID)
 		if !ok {
 			failedPushMirrors = append(failedPushMirrors, mirror.RemoteName)
 		}
 	}
+	span.SetAttributes(attribute.Int("push_mirrors_failed", len(failedPushMirrors)))
 	if len(failedPushMirrors) != 0 {
 		ctx.APIError(http.StatusUnprocessableEntity, "error occurred when syncing push mirrors: "+strings.Join(failedPushMirrors, ", "))
 		return
@@ -191,6 +208,7 @@ func ListPushMirrors(ctx *context.APIContext) {
 	}
 	ctx.SetLinkHeader(int64(len(responsePushMirrors)), utils.GetListOptions(ctx).PageSize)
 	ctx.SetTotalCountHeader(count)
+	listed(ctx, "api_repo_list", "push_mirrors", utils.GetListOptions(ctx), count, len(responsePushMirrors))
 	ctx.JSON(http.StatusOK, responsePushMirrors)
 }
 
@@ -288,12 +306,16 @@ func AddPushMirror(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	if !setting.Mirror.Enabled {
-		ctx.APIError(http.StatusBadRequest, "Mirror feature is disabled")
-		return
-	}
-
-	if setting.Mirror.DisableNewPush {
+	if !setting.Mirror.Enabled || setting.Mirror.DisableNewPush {
+		span := utils.StartAction(ctx, "api_push_mirror_change", append(actor(ctx),
+			attribute.String("push_mirror_change", "add"),
+			attribute.Bool("mirror_feature_enabled", setting.Mirror.Enabled),
+			attribute.Bool("mirror_new_push_disabled", setting.Mirror.DisableNewPush))...)
+		defer utils.EndAction(ctx, span)
+		if !setting.Mirror.Enabled {
+			ctx.APIError(http.StatusBadRequest, "Mirror feature is disabled")
+			return
+		}
 		ctx.APIError(http.StatusForbidden, "the site administrator has disabled the creation of new push mirrors")
 		return
 	}
@@ -333,11 +355,16 @@ func DeletePushMirrorByRemoteName(ctx *context.APIContext) {
 	//   "400":
 	//     "$ref": "#/responses/error"
 
+	span := utils.StartAction(ctx, "api_push_mirror_change", append(actor(ctx),
+		attribute.String("push_mirror_change", "delete"),
+		attribute.Bool("mirror_feature_enabled", setting.Mirror.Enabled))...)
+	defer utils.EndAction(ctx, span)
 	if !setting.Mirror.Enabled {
 		ctx.APIError(http.StatusBadRequest, "Mirror feature is disabled")
 		return
 	}
 
+	notePushMirrors(ctx, span, "push_mirrors_before")
 	remoteName := ctx.PathParam("name")
 	// Delete push mirror on repo by name.
 	err := repo_model.DeletePushMirrors(ctx, repo_model.PushMirrorOptions{RepoID: ctx.Repo.Repository.ID, RemoteName: remoteName})
@@ -345,13 +372,23 @@ func DeletePushMirrorByRemoteName(ctx *context.APIContext) {
 		ctx.APIError(http.StatusNotFound, err.Error())
 		return
 	}
+	notePushMirrors(ctx, span, "push_mirrors_after")
 	ctx.Status(http.StatusNoContent)
 }
 
 func CreatePushMirror(ctx *context.APIContext, mirrorOption *api.CreatePushMirrorOption) {
+	span := utils.StartAction(ctx, "api_push_mirror_change", append(actor(ctx),
+		attribute.String("push_mirror_change", "add"),
+		attribute.Bool("mirror_feature_enabled", setting.Mirror.Enabled),
+		attribute.Bool("mirror_new_push_disabled", setting.Mirror.DisableNewPush),
+		attribute.Int64("push_mirror_min_interval_seconds", int64(setting.Mirror.MinInterval/time.Second)))...)
+	defer utils.EndAction(ctx, span)
 	repo := ctx.Repo.Repository
 
 	interval, err := time.ParseDuration(mirrorOption.Interval)
+	if err == nil {
+		span.SetAttributes(attribute.Int64("push_mirror_interval_seconds_requested", int64(interval/time.Second)))
+	}
 	if err != nil {
 		ctx.APIError(http.StatusBadRequest, fmt.Sprintf("invalid interval: %v", err))
 		return
@@ -370,6 +407,7 @@ func CreatePushMirror(ctx *context.APIContext, mirrorOption *api.CreatePushMirro
 		return
 	}
 
+	notePushMirrors(ctx, span, "push_mirrors_before")
 	remoteSuffix := util.CryptoRandomString(10)
 
 	remoteAddress, err := util.SanitizeURL(mirrorOption.RemoteAddress)
@@ -407,6 +445,9 @@ func CreatePushMirror(ctx *context.APIContext, mirrorOption *api.CreatePushMirro
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("push_mirror_interval_seconds_stored", int64(pushMirror.Interval/time.Second)),
+		attribute.Bool("push_mirror_remote_returned_has_credentials", urlHasCredentials(m.RemoteAddress)))
+	notePushMirrors(ctx, span, "push_mirrors_after")
 	ctx.JSON(http.StatusOK, m)
 }
 
@@ -424,4 +465,19 @@ func HandleRemoteAddressError(ctx *context.APIContext, err error) {
 		}
 		return
 	}
+}
+
+// notePushMirrors records how many push mirrors the repository has under the param named.
+func notePushMirrors(ctx *context.APIContext, span trace.Span, name string) {
+	if _, count, err := repo_model.GetPushMirrorsByRepoID(ctx, ctx.Repo.Repository.ID, db.ListOptions{}); err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Int64(name, count))
+	}
+}
+
+// urlHasCredentials reports whether address carries a user or password.
+func urlHasCredentials(address string) bool {
+	u, err := url.Parse(address)
+	return err == nil && u.User != nil
 }

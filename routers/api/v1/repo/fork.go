@@ -8,10 +8,13 @@ import (
 	"errors"
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"gitea.dev/models/organization"
 	"gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/optional"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
@@ -81,6 +84,7 @@ func ListForks(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
+	listed(ctx, "api_repo_list", "forks", listOptions, total, len(apiForks))
 	ctx.JSON(http.StatusOK, apiForks)
 }
 
@@ -148,6 +152,10 @@ func CreateFork(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.CreateForkOption](ctx)
+	span := utils.StartAction(ctx, "api_fork_create", append(actor(ctx),
+		attribute.Bool("doer_can_read_repo_unit", ctx.Repo.Permission.CanRead(unit.TypeCode)),
+		attribute.Bool("fork_organization_requested", form.Organization != nil))...)
+	defer utils.EndAction(ctx, span)
 	forkOwner := ctx.Doer // user/org that will own the fork
 	if form.Organization != nil {
 		org := prepareDoerCreateRepoInOrg(ctx, *form.Organization)
@@ -159,6 +167,7 @@ func CreateFork(ctx *context.APIContext) {
 
 	repo := ctx.Repo.Repository
 	name := optional.FromPtr(form.Name).ValueOrDefault(repo.Name)
+	span.SetAttributes(attribute.Int64("fork_owner_user_id", forkOwner.ID), attribute.String("repo_name_requested", name))
 	fork, err := repo_service.ForkRepository(ctx, ctx.Doer, forkOwner, repo_service.ForkRepoOptions{
 		BaseRepo:    repo,
 		Name:        name,
@@ -170,5 +179,12 @@ func CreateFork(ctx *context.APIContext) {
 	}
 
 	// TODO change back to 201
+	span.SetAttributes(attribute.Int64("fork_repo_id", fork.ID),
+		attribute.String("repo_name_stored", fork.Name),
+		attribute.Int64("fork_owner_user_id_stored", fork.OwnerID),
+		attribute.Int64("fork_parent_repo_id_stored", fork.ForkID),
+		attribute.Bool("repo_is_fork", fork.IsFork),
+		attribute.Bool("repo_is_private_after", fork.IsPrivate),
+		attribute.Bool("repo_is_private", repo.IsPrivate))
 	ctx.JSON(http.StatusAccepted, convert.ToRepo(ctx, fork, access_model.Permission{AccessMode: perm.AccessModeOwner}))
 }

@@ -4,10 +4,10 @@
 package org
 
 import (
-	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"net/url"
 
+	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/setting"
@@ -17,10 +17,22 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	org_service "gitea.dev/services/org"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // listMembers list an organization's members
 func listMembers(ctx *context.APIContext, isMember bool) {
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	span := utils.StartAction(ctx, "api_org_member_list",
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Bool("doer_is_org_member", isMember))
+	defer utils.EndAction(ctx, span)
 	listOptions := utils.GetListOptions(ctx)
 	opts := &organization.FindOrgMembersOpts{
 		Doer:         ctx.Doer,
@@ -42,9 +54,23 @@ func listMembers(ctx *context.APIContext, isMember bool) {
 	}
 
 	apiMembers := make([]*api.User, len(members))
+	memberIDs := make([]int64, len(members))
 	for i, member := range members {
 		apiMembers[i] = convert.ToUser(ctx, member, ctx.Doer)
+		memberIDs[i] = member.ID
 	}
+	var rows []*organization.OrgUser
+	if err := db.GetEngine(ctx).Where("org_id = ?", ctx.Org.Organization.ID).In("uid", memberIDs).Find(&rows); err == nil {
+		private := 0
+		for _, row := range rows {
+			if !row.IsPublic {
+				private++
+			}
+		}
+		span.SetAttributes(attribute.Int("members_listed_not_in_org", len(memberIDs)-len(rows)),
+			attribute.Int("members_listed_with_private_membership", private))
+	}
+	span.SetAttributes(attribute.Int("members_listed", len(members)), attribute.Int64("members_total", count))
 
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
@@ -125,6 +151,15 @@ func ListPublicMembers(ctx *context.APIContext) {
 
 // IsMember check if a user is a member of an organization
 func IsMember(ctx *context.APIContext) {
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	span := utils.StartAction(ctx, "api_org_membership_check",
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /orgs/{org}/members/{username} organization orgIsMember
 	// ---
 	// summary: Check if a user is a member of an organization
@@ -151,13 +186,16 @@ func IsMember(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	span.SetAttributes(attribute.Int64("member_user_id", userToCheck.ID))
 	if ctx.Doer != nil {
 		userIsMember, err := ctx.Org.Organization.IsOrgMember(ctx, ctx.Doer.ID)
+		span.SetAttributes(attribute.Bool("doer_is_org_member", userIsMember))
 		if err != nil {
 			ctx.APIErrorInternal(err)
 			return
 		} else if userIsMember || ctx.Doer.IsAdmin {
 			userToCheckIsMember, err := ctx.Org.Organization.IsOrgMember(ctx, userToCheck.ID)
+			span.SetAttributes(attribute.Bool("member_is_org_member", userToCheckIsMember))
 			if err != nil {
 				ctx.APIErrorInternal(err)
 			} else if userToCheckIsMember {
@@ -269,11 +307,21 @@ func PublicizeMember(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	span := utils.StartAction(ctx, "api_org_member_visibility_change",
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("member_user_id", userToPublicize.ID),
+		attribute.Bool("member_public_requested", true))
+	defer utils.EndAction(ctx, span)
+	wasMember, _ := organization.IsOrganizationMember(ctx, ctx.Org.Organization.ID, userToPublicize.ID)
+	span.SetAttributes(attribute.Bool("member_in_org_before", wasMember))
 	err := organization.ChangeOrgUserStatus(ctx, ctx.Org.Organization.ID, userToPublicize.ID, true)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	isPublic, _ := organization.IsPublicMembership(ctx, ctx.Org.Organization.ID, userToPublicize.ID)
+	span.SetAttributes(attribute.Bool("member_public_after", isPublic))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -311,11 +359,21 @@ func ConcealMember(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	span := utils.StartAction(ctx, "api_org_member_visibility_change",
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("member_user_id", userToConceal.ID),
+		attribute.Bool("member_public_requested", false))
+	defer utils.EndAction(ctx, span)
+	wasMember, _ := organization.IsOrganizationMember(ctx, ctx.Org.Organization.ID, userToConceal.ID)
+	span.SetAttributes(attribute.Bool("member_in_org_before", wasMember))
 	err := organization.ChangeOrgUserStatus(ctx, ctx.Org.Organization.ID, userToConceal.ID, false)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	isPublic, _ := organization.IsPublicMembership(ctx, ctx.Org.Organization.ID, userToConceal.ID)
+	span.SetAttributes(attribute.Bool("member_public_after", isPublic))
 	ctx.Status(http.StatusNoContent)
 }
 

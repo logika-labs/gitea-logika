@@ -14,6 +14,7 @@ import (
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -56,8 +57,9 @@ func ListCollaborators(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	listOptions := utils.GetListOptions(ctx)
 	collaborators, total, err := repo_model.GetCollaborators(ctx, &repo_model.FindCollaborationOptions{
-		ListOptions: utils.GetListOptions(ctx),
+		ListOptions: listOptions,
 		RepoID:      ctx.Repo.Repository.ID,
 	})
 	if err != nil {
@@ -71,6 +73,7 @@ func ListCollaborators(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(total)
+	listed(ctx, "api_repo_list", "collaborators", listOptions, total, len(users))
 	ctx.JSON(http.StatusOK, users)
 }
 
@@ -234,6 +237,8 @@ func DeleteCollaborator(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 
+	span := utils.StartAction(ctx, "api_collaborator_remove", actor(ctx)...)
+	defer utils.EndAction(ctx, span)
 	collaborator, err := user_model.GetUserByName(ctx, ctx.PathParam("collaborator"))
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
@@ -244,9 +249,23 @@ func DeleteCollaborator(ctx *context.APIContext) {
 		return
 	}
 
+	existed, err := repo_model.IsCollaborator(ctx, ctx.Repo.Repository.ID, collaborator.ID)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.SetAttributes(attribute.Int64("collaborator_user_id", collaborator.ID),
+		attribute.Bool("collaborator_existed_before", existed),
+		attribute.Bool("collaborator_is_repo_owner", collaborator.ID == ctx.Repo.Repository.OwnerID))
 	if err := repo_service.DeleteCollaboration(ctx, ctx.Repo.Repository, collaborator); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	remains, err := repo_model.IsCollaborator(ctx, ctx.Repo.Repository.ID, collaborator.ID)
+	if err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Bool("collaborator_exists_after", remains))
 	}
 	ctx.Status(http.StatusNoContent)
 }
@@ -282,7 +301,11 @@ func GetRepoPermissions(ctx *context.APIContext) {
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
 
+	span := utils.StartAction(ctx, "api_repo_permission_read", actor(ctx)...)
+	defer utils.EndAction(ctx, span)
 	collaboratorUsername := ctx.PathParam("collaborator")
+	span.SetAttributes(attribute.Bool("doer_is_asked_user", strings.EqualFold(ctx.Doer.LowerName, collaboratorUsername)),
+		attribute.Bool("doer_is_admin", ctx.Doer.IsAdmin))
 	if !ctx.Doer.IsAdmin && !strings.EqualFold(ctx.Doer.LowerName, collaboratorUsername) && !ctx.IsUserRepoAdmin() {
 		ctx.APIError(http.StatusForbidden, "Only admins can query all permissions, repo admins can query all repo permissions, collaborators can query only their own")
 		return
@@ -304,6 +327,15 @@ func GetRepoPermissions(ctx *context.APIContext) {
 		return
 	}
 
+	isCollaborator, err := repo_model.IsCollaborator(ctx, ctx.Repo.Repository.ID, collaborator.ID)
+	if err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Bool("collaborator_has_row", isCollaborator))
+	}
+	span.SetAttributes(attribute.Int64("collaborator_user_id", collaborator.ID),
+		attribute.Bool("collaborator_is_repo_owner", collaborator.ID == ctx.Repo.Repository.OwnerID),
+		attribute.String("collaborator_permission_returned", permission.AccessMode.ToString()))
 	ctx.JSON(http.StatusOK, convert.ToUserAndPermission(ctx, collaborator, ctx.ContextUser, permission.AccessMode))
 }
 

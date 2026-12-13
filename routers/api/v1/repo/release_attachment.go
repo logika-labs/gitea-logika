@@ -8,12 +8,17 @@ import (
 	"net/http"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	attachment_service "gitea.dev/services/attachment"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
@@ -204,6 +209,11 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 
 	// Check if attachments are enabled
+	span := utils.StartAction(ctx, "api_release_attachment_change", append(actor(ctx),
+		attribute.String("release_attachment_change", "create"),
+		attribute.Bool("doer_can_write_releases", ctx.Repo.Permission.CanWrite(unit.TypeReleases)),
+		attribute.Int64("release_id_requested", ctx.PathParamInt64("id")))...)
+	defer utils.EndAction(ctx, span)
 	if !setting.Attachment.Enabled {
 		ctx.APIErrorNotFound("attachment is not enabled")
 		return
@@ -263,6 +273,11 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int("attachment_name_length_requested", len(filename)),
+		attribute.Int("attachment_name_length_stored", len(attach.Name)),
+		attribute.Int64("attachment_release_id_stored", attach.ReleaseID),
+		attribute.Int64("attachment_repo_id_stored", attach.RepoID),
+		attribute.Int64("attachment_uploader_id_stored", attach.UploaderID))
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attach))
 }
 
@@ -313,6 +328,11 @@ func EditReleaseAttachment(ctx *context.APIContext) {
 	form := web.GetForm[*api.EditAttachmentOptions](ctx)
 
 	// Check if release exists an load release
+	span := utils.StartAction(ctx, "api_release_attachment_change", append(actor(ctx),
+		attribute.String("release_attachment_change", "edit"),
+		attribute.Bool("doer_can_write_releases", ctx.Repo.Permission.CanWrite(unit.TypeReleases)),
+		attribute.Int64("release_id_requested", ctx.PathParamInt64("id")))...)
+	defer utils.EndAction(ctx, span)
 	releaseID := ctx.PathParamInt64("id")
 	if !checkReleaseMatchRepo(ctx, releaseID) {
 		return
@@ -334,6 +354,9 @@ func EditReleaseAttachment(ctx *context.APIContext) {
 		return
 	}
 	// FIXME Should prove the existence of the given repo, but results in unnecessary database requests
+	span.SetAttributes(attribute.Int64("attachment_release_id_before", attach.ReleaseID),
+		attribute.Int("attachment_name_length_before", len(attach.Name)),
+		attribute.Int("attachment_name_length_requested", len(form.Name)))
 	if form.Name != "" {
 		attach.Name = form.Name
 	}
@@ -346,6 +369,7 @@ func EditReleaseAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Int("attachment_name_length_stored", len(attach.Name)))
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attach))
 }
 
@@ -386,6 +410,11 @@ func DeleteReleaseAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	// Check if release exists an load release
+	span := utils.StartAction(ctx, "api_release_attachment_change", append(actor(ctx),
+		attribute.String("release_attachment_change", "delete"),
+		attribute.Bool("doer_can_write_releases", ctx.Repo.Permission.CanWrite(unit.TypeReleases)),
+		attribute.Int64("release_id_requested", ctx.PathParamInt64("id")))...)
+	defer utils.EndAction(ctx, span)
 	releaseID := ctx.PathParamInt64("id")
 	if !checkReleaseMatchRepo(ctx, releaseID) {
 		return
@@ -401,6 +430,7 @@ func DeleteReleaseAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("attachment_release_id_before", attach.ReleaseID))
 	if attach.ReleaseID != releaseID {
 		log.Info("User requested attachment is not in release, release_id %v, attachment_id: %v", releaseID, attachID)
 		ctx.APIErrorNotFound()
@@ -410,6 +440,13 @@ func DeleteReleaseAttachment(ctx *context.APIContext) {
 	if err := repo_model.DeleteAttachment(ctx, attach, true); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if _, err := repo_model.GetAttachmentByID(ctx, attachID); err == nil {
+		span.SetAttributes(attribute.Bool("attachment_exists_after", true))
+	} else if repo_model.IsErrAttachmentNotExist(err) {
+		span.SetAttributes(attribute.Bool("attachment_exists_after", false))
+	} else {
+		logika.Fail(span, err)
 	}
 	ctx.Status(http.StatusNoContent)
 }

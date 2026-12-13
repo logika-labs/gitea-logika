@@ -17,10 +17,14 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListTrackedTimes list all the tracked times of an issue
 func ListTrackedTimes(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_tracked_times"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/times issue issueTrackedTimes
 	// ---
 	// summary: List an issue's tracked times
@@ -109,6 +113,7 @@ func ListTrackedTimes(ctx *context.APIContext) {
 		opts.UserID != ctx.Doer.ID &&
 		!ctx.IsUserRepoWriter([]unit.Type{unit.TypeIssues})
 
+	span.SetAttributes(trackedTimeScope(ctx, qUser, opts.UserID)...)
 	if cantSetUser {
 		if opts.UserID == 0 {
 			opts.UserID = ctx.Doer.ID
@@ -139,6 +144,8 @@ func ListTrackedTimes(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(listFacts(len(trackedTimes), count, opts.PageSize, max(opts.Page, 1))...)
+	span.SetAttributes(trackedTimeRows(ctx, trackedTimes, opts.UserID, true)...)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, convert.ToTrackedTimeList(ctx, ctx.Doer, trackedTimes))
 }
@@ -200,10 +207,16 @@ func AddTime(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 	form := web.GetForm[*api.AddTimeOption](ctx)
+	span := utils.StartAction(ctx, "api_tracked_time_change", issueBase(ctx,
+		attribute.String("api_time_action", "add"),
+		attribute.Int64("tracked_time_seconds_requested", form.Time),
+		attribute.Bool("api_tracked_time_user_requested", form.User != ""))...)
+	defer utils.EndAction(ctx, span)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(timeTrackerFacts(ctx, issue)...)
 
 	if !ctx.Repo.CanUseTimetracker(ctx, issue, ctx.Doer) {
 		if !ctx.Repo.Repository.IsTimetrackerEnabled(ctx) {
@@ -241,11 +254,17 @@ func AddTime(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(
+		attribute.Int64("tracked_time_seconds_stored", trackedTime.Time),
+		attribute.Int64("api_tracked_time_user_id", trackedTime.UserID),
+		attribute.Int64("api_tracked_time_issue_id", trackedTime.IssueID))
 	ctx.JSON(http.StatusOK, convert.ToTrackedTime(ctx, user, trackedTime))
 }
 
 // ResetIssueTime reset time manual to the given issue
 func ResetIssueTime(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_tracked_time_change", issueBase(ctx, attribute.String("api_time_action", "reset"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation Delete /repos/{owner}/{repo}/issues/{index}/times issue issueResetTime
 	// ---
 	// summary: Reset a tracked time of an issue
@@ -284,6 +303,7 @@ func ResetIssueTime(ctx *context.APIContext) {
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(timeTrackerFacts(ctx, issue)...)
 
 	if !ctx.Repo.CanUseTimetracker(ctx, issue, ctx.Doer) {
 		if !ctx.Repo.Repository.IsTimetrackerEnabled(ctx) {
@@ -303,11 +323,16 @@ func ResetIssueTime(ctx *context.APIContext) {
 		}
 		return
 	}
+	if remaining, err := issues_model.CountTrackedTimes(ctx, &issues_model.FindTrackedTimesOptions{IssueID: issue.ID, UserID: ctx.Doer.ID}); err == nil {
+		span.SetAttributes(attribute.Int64("api_tracked_time_rows_remaining", remaining))
+	}
 	ctx.Status(http.StatusNoContent)
 }
 
 // DeleteTime delete a specific time by id
 func DeleteTime(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_tracked_time_change", issueBase(ctx, attribute.String("api_time_action", "delete"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation Delete /repos/{owner}/{repo}/issues/{index}/times/{id} issue issueDeleteTime
 	// ---
 	// summary: Delete specific tracked time
@@ -352,6 +377,7 @@ func DeleteTime(ctx *context.APIContext) {
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(timeTrackerFacts(ctx, issue)...)
 
 	if !ctx.Repo.CanUseTimetracker(ctx, issue, ctx.Doer) {
 		if !ctx.Repo.Repository.IsTimetrackerEnabled(ctx) {
@@ -367,6 +393,9 @@ func DeleteTime(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.SetAttributes(
+		attribute.Int64("api_tracked_time_user_id", time.UserID),
+		attribute.Int64("api_tracked_time_issue_id", time.IssueID))
 	if time.Deleted {
 		ctx.APIErrorNotFound("tracked time was already deleted")
 		return
@@ -383,11 +412,16 @@ func DeleteTime(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if reread, err := issues_model.GetTrackedTimeByID(ctx, issue.ID, time.ID); err == nil {
+		span.SetAttributes(attribute.Bool("api_tracked_time_deleted", reread.Deleted))
+	}
 	ctx.Status(http.StatusNoContent)
 }
 
 // ListTrackedTimesByUser  lists all tracked times of the user
 func ListTrackedTimesByUser(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "user_tracked_times"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/times/{user} repository userTrackedTimes
 	// ---
 	// summary: List a user's tracked times in a repo
@@ -434,6 +468,8 @@ func ListTrackedTimesByUser(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(trackedTimeScope(ctx, user.Name, user.ID)...)
+	span.SetAttributes(attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin()))
 	if !ctx.IsUserRepoAdmin() && !ctx.Doer.IsAdmin && ctx.Doer.ID != user.ID {
 		ctx.APIError(http.StatusForbidden, "query by user not allowed; not enough rights")
 		return
@@ -453,11 +489,15 @@ func ListTrackedTimesByUser(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(listFacts(len(trackedTimes), -1, 0, 0)...)
+	span.SetAttributes(trackedTimeRows(ctx, trackedTimes, user.ID, true)...)
 	ctx.JSON(http.StatusOK, convert.ToTrackedTimeList(ctx, ctx.Doer, trackedTimes))
 }
 
 // ListTrackedTimesByRepository lists all tracked times of the repository
 func ListTrackedTimesByRepository(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "repo_tracked_times"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/times repository repoTrackedTimes
 	// ---
 	// summary: List a repo's tracked times
@@ -540,6 +580,7 @@ func ListTrackedTimesByRepository(ctx *context.APIContext) {
 		opts.UserID != ctx.Doer.ID &&
 		!ctx.IsUserRepoWriter([]unit.Type{unit.TypeIssues})
 
+	span.SetAttributes(trackedTimeScope(ctx, qUser, opts.UserID)...)
 	if cantSetUser {
 		if opts.UserID == 0 {
 			opts.UserID = ctx.Doer.ID
@@ -570,12 +611,16 @@ func ListTrackedTimesByRepository(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(listFacts(len(trackedTimes), count, opts.PageSize, max(opts.Page, 1))...)
+	span.SetAttributes(trackedTimeRows(ctx, trackedTimes, opts.UserID, true)...)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, convert.ToTrackedTimeList(ctx, ctx.Doer, trackedTimes))
 }
 
 // ListMyTrackedTimes lists all tracked times of the current user
 func ListMyTrackedTimes(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "my_tracked_times"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /user/times user userCurrentTrackedTimes
 	// ---
 	// summary: List the current user's tracked times
@@ -637,6 +682,8 @@ func ListMyTrackedTimes(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(listFacts(len(trackedTimes), count, opts.PageSize, max(opts.Page, 1))...)
+	span.SetAttributes(trackedTimeRows(ctx, trackedTimes, opts.UserID, false)...)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, convert.ToTrackedTimeList(ctx, ctx.Doer, trackedTimes))
 }

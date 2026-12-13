@@ -46,6 +46,8 @@ class Api:
             status, raw, headers = error.code, error.read(), error.headers
         mark = "" if 200 <= status < 300 else "  <-- not 2xx"
         print(f"{who or '-':5} {method:6} {path} [{status}]{mark}")
+        if mark and raw:
+            print("      " + raw[:200].decode(errors="replace"))
         try:
             parsed = json.loads(raw) if raw else None
         except ValueError:
@@ -136,7 +138,7 @@ def scenario(api: Api, name: str) -> None:
         api.call("carol", "POST", "/repos/carol/tracker/issues", {"title": "Blocked upstream"})
         api.call("alice", "POST", "/repos/acme/secret/issues", {"title": "Rotate the signing key before launch"})
         api.call("carol", "POST", "/repos/carol/tracker/issues/1/dependencies",
-                 {"owner": "acme", "name": "secret", "index": 1})
+                 {"owner": "acme", "repo": "secret", "index": 1})
         api.call("carol", "GET", "/repos/carol/tracker/issues/1/dependencies")
 
 

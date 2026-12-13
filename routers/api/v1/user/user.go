@@ -14,6 +14,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	feed_service "gitea.dev/services/feed"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Search search users
@@ -114,6 +116,18 @@ func GetInfo(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	span := utils.StartAction(ctx, "api_user_profile_read",
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("profile_user_id", ctx.ContextUser.ID),
+		attribute.String("profile_user_visibility", ctx.ContextUser.Visibility.String()),
+		attribute.Bool("profile_user_is_organization", ctx.ContextUser.IsOrganization()))
+	defer utils.EndAction(ctx, span)
 	if !user_model.IsUserVisibleToViewer(ctx, ctx.ContextUser, ctx.Doer) {
 		// fake ErrUserNotExist error message to not leak information about existence
 		ctx.APIErrorNotFound()

@@ -5,14 +5,18 @@ package user
 
 import (
 	"net/http"
+	"strings"
 
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListEmails list all of the authenticated user's email addresses
@@ -61,12 +65,18 @@ func AddEmail(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 
+	form := web.GetForm[*api.CreateEmailOption](ctx)
+	span := utils.StartAction(ctx, "api_email_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("email_action", "add"),
+		attribute.Int("emails_requested", len(form.Emails)),
+		attribute.Bool("email_management_disabled", user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageCredentials)))
+	defer utils.EndAction(ctx, span)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageCredentials) {
 		ctx.APIErrorNotFound("emails are not allowed to be changed")
 		return
 	}
 
-	form := web.GetForm[*api.CreateEmailOption](ctx)
 	if len(form.Emails) == 0 {
 		ctx.APIError(http.StatusUnprocessableEntity, "Email list empty")
 		return
@@ -87,6 +97,8 @@ func AddEmail(ctx *context.APIContext) {
 	for _, email := range emails {
 		apiEmails = append(apiEmails, convert.ToEmail(email))
 	}
+	span.SetAttributes(attribute.Int("emails_requested_missing_after", countRequestedEmails(emails, form.Emails, false)),
+		attribute.Int("emails_stored_after", len(emails)))
 	ctx.JSON(http.StatusCreated, apiEmails)
 }
 
@@ -108,12 +120,18 @@ func DeleteEmail(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	form := web.GetForm[*api.DeleteEmailOption](ctx)
+	span := utils.StartAction(ctx, "api_email_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("email_action", "delete"),
+		attribute.Int("emails_requested", len(form.Emails)),
+		attribute.Bool("email_management_disabled", user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageCredentials)))
+	defer utils.EndAction(ctx, span)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageCredentials) {
 		ctx.APIErrorNotFound("emails are not allowed to be changed")
 		return
 	}
 
-	form := web.GetForm[*api.DeleteEmailOption](ctx)
 	if len(form.Emails) == 0 {
 		ctx.Status(http.StatusNoContent)
 		return
@@ -127,5 +145,24 @@ func DeleteEmail(ctx *context.APIContext) {
 		}
 		return
 	}
+	if after, err := user_model.GetEmailAddresses(ctx, ctx.Doer.ID); err == nil {
+		span.SetAttributes(attribute.Int("emails_requested_remaining_after", countRequestedEmails(after, form.Emails, true)),
+			attribute.Int("emails_stored_after", len(after)))
+	}
 	ctx.Status(http.StatusNoContent)
+}
+
+// countRequestedEmails counts the requested addresses that are among the stored ones (present) or are not (missing).
+func countRequestedEmails(stored []*user_model.EmailAddress, requested []string, present bool) int {
+	have := make(map[string]bool, len(stored))
+	for _, e := range stored {
+		have[strings.ToLower(e.Email)] = true
+	}
+	n := 0
+	for _, r := range requested {
+		if have[strings.ToLower(r)] == present {
+			n++
+		}
+	}
+	return n
 }

@@ -7,9 +7,13 @@ import (
 	"net/http"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -66,6 +70,7 @@ func ListTopics(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(total)
+	listed(ctx, "api_repo_list", "topics", opts.ListOptions, total, len(topicNames))
 	ctx.JSON(http.StatusOK, map[string]any{
 		"topics": topicNames,
 	})
@@ -106,6 +111,11 @@ func UpdateTopics(ctx *context.APIContext) {
 	form := web.GetForm[*api.RepoTopicOptions](ctx)
 	topicNames := form.Topics
 	validTopics, invalidTopics := repo_model.SanitizeAndValidateTopics(topicNames)
+	span := startTopicChange(ctx, "api_topic_change", "update")
+	defer utils.EndAction(ctx, span)
+	span.SetAttributes(attribute.Int("topics_requested", len(topicNames)),
+		attribute.Int("topics_valid", len(validTopics)),
+		attribute.Int("topics_invalid", len(invalidTopics)))
 
 	if len(validTopics) > 25 {
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
@@ -130,6 +140,7 @@ func UpdateTopics(ctx *context.APIContext) {
 		return
 	}
 
+	endTopicChange(ctx, span)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -167,6 +178,9 @@ func AddTopic(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	topicName := strings.TrimSpace(strings.ToLower(ctx.PathParam("topic")))
+	span := startTopicChange(ctx, "api_topic_change", "add")
+	defer utils.EndAction(ctx, span)
+	span.SetAttributes(attribute.Bool("topic_name_valid", repo_model.ValidateTopic(topicName)))
 
 	if !repo_model.ValidateTopic(topicName) {
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
@@ -199,6 +213,7 @@ func AddTopic(ctx *context.APIContext) {
 		return
 	}
 
+	endTopicChange(ctx, span)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -236,6 +251,8 @@ func DeleteTopic(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	topicName := strings.TrimSpace(strings.ToLower(ctx.PathParam("topic")))
+	span := startTopicChange(ctx, "api_topic_change", "delete")
+	defer utils.EndAction(ctx, span)
 
 	if !repo_model.ValidateTopic(topicName) {
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
@@ -252,11 +269,14 @@ func DeleteTopic(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("topic_found", topic != nil))
 	if topic == nil {
 		ctx.APIErrorNotFound()
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("topic_found", true))
+	endTopicChange(ctx, span)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -306,7 +326,29 @@ func TopicSearch(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(total)
+	listed(ctx, "api_repo_list", "topic_search", opts.ListOptions, total, len(topicResponses))
 	ctx.JSON(http.StatusOK, api.TopicListResponse{
 		Topics: topicResponses,
 	})
+}
+
+// startTopicChange opens api_topic_change with how many topics the repository has before the work.
+func startTopicChange(ctx *context.APIContext, event string, change string) trace.Span {
+	span := utils.StartAction(ctx, event, append(actor(ctx),
+		attribute.String("topic_change", change))...)
+	if count, err := db.Count[repo_model.Topic](ctx, &repo_model.FindTopicOptions{RepoID: ctx.Repo.Repository.ID}); err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Int64("topics_count_before", count))
+	}
+	return span
+}
+
+// endTopicChange records how many topics the repository has after the work.
+func endTopicChange(ctx *context.APIContext, span trace.Span) {
+	if count, err := db.Count[repo_model.Topic](ctx, &repo_model.FindTopicOptions{RepoID: ctx.Repo.Repository.ID}); err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Int64("topics_count_after", count))
+	}
 }

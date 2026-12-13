@@ -5,6 +5,7 @@
 package repo
 
 import (
+	"go.opentelemetry.io/otel/attribute"
 	"math"
 	"net/http"
 	"strconv"
@@ -310,6 +311,16 @@ func GetAllCommits(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(commitsCountTotal, listOptions.PageSize)
 	ctx.SetTotalCountHeader(commitsCountTotal)
+	outsideWindow := 0
+	sinceTime, sinceErr := time.Parse(time.RFC3339, since)
+	untilTime, untilErr := time.Parse(time.RFC3339, until)
+	for _, commit := range commits {
+		when := commit.Committer.When
+		if (since != "" && sinceErr == nil && when.Before(sinceTime)) || (until != "" && untilErr == nil && when.After(untilTime)) {
+			outsideWindow++
+		}
+	}
+	listed(ctx, "api_repo_list", "commits", listOptions, commitsCountTotal, len(apiCommits), attribute.Int("commits_outside_window", outsideWindow))
 
 	// kept for backwards compatibility
 	ctx.RespHeader().Set("X-Page", strconv.Itoa(listOptions.Page))

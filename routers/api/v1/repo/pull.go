@@ -24,6 +24,7 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/gitcmd"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
@@ -156,6 +157,7 @@ func ListPullRequests(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(maxResults, listOptions.PageSize)
 	ctx.SetTotalCountHeader(maxResults)
+	listed(ctx, "api_repo_list", "pull_requests", listOptions, maxResults, len(apiPrs))
 	ctx.JSON(http.StatusOK, &apiPrs)
 }
 
@@ -405,6 +407,15 @@ func CreatePullRequest(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	form := *web.GetForm[*api.CreatePullRequestOption](ctx)
+
+	span := utils.StartAction(ctx, "api_pull_create", append(actor(ctx),
+		attribute.Bool("pull_head_equals_base", form.Head == form.Base),
+		attribute.String("pull_base_branch_requested", form.Base),
+		attribute.Int("pull_labels_requested", len(form.Labels)),
+		attribute.Int("pull_assignees_requested", len(form.Assignees)+util.Iif(form.Assignee != "", 1, 0)),
+		attribute.Int64("pull_milestone_requested", form.Milestone))...)
+	defer utils.EndAction(ctx, span)
+
 	if form.Head == form.Base {
 		ctx.APIError(http.StatusUnprocessableEntity, "Invalid PullRequest: There are no changes between the head and the base")
 		return
@@ -438,7 +449,9 @@ func CreatePullRequest(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		span.SetAttributes(attribute.Bool("pull_existing_open_found", false))
 	} else {
+		span.SetAttributes(attribute.Bool("pull_existing_open_found", true))
 		err = issues_model.ErrPullRequestAlreadyExists{
 			ID:         existingPr.ID,
 			IssueID:    existingPr.Index,
@@ -581,7 +594,22 @@ func CreatePullRequest(ctx *context.APIContext) {
 	}
 
 	log.Trace("Pull request created: %d/%d", repo.ID, prIssue.ID)
-	ctx.JSON(http.StatusCreated, convert.ToAPIPullRequest(ctx, pr, ctx.Doer))
+	apiPR := convert.ToAPIPullRequest(ctx, pr, ctx.Doer)
+	span.SetAttributes(attribute.Int64("pull_request_id", pr.ID),
+		attribute.Int64("pull_request_index", pr.Index),
+		attribute.String("pull_state_returned", string(apiPR.State)),
+		attribute.String("pull_base_branch_returned", apiPR.Base.Ref),
+		attribute.Int("pull_labels_returned", len(apiPR.Labels)),
+		attribute.Int("pull_assignees_returned", len(apiPR.Assignees)))
+	if apiPR.Poster != nil {
+		span.SetAttributes(attribute.Int64("pull_poster_returned", apiPR.Poster.ID))
+	}
+	if apiPR.Milestone != nil {
+		span.SetAttributes(attribute.Int64("pull_milestone_returned", apiPR.Milestone.ID))
+	} else {
+		span.SetAttributes(attribute.Int64("pull_milestone_returned", 0))
+	}
+	ctx.JSON(http.StatusCreated, apiPR)
 }
 
 // EditPullRequest does what it says
@@ -629,6 +657,18 @@ func EditPullRequest(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.EditPullRequestOption](ctx)
+
+	span := utils.StartAction(ctx, "api_pull_edit", append(actor(ctx),
+		attribute.Int64("pull_request_index", ctx.PathParamInt64("index")),
+		attribute.Int("pull_title_length_requested", len(form.Title)),
+		attribute.String("pull_base_branch_requested", form.Base))...)
+	defer utils.EndAction(ctx, span)
+	if form.State != nil {
+		span.SetAttributes(attribute.String("pull_state_requested", *form.State))
+	}
+	if form.Labels != nil {
+		span.SetAttributes(attribute.Int("pull_labels_requested", len(form.Labels)))
+	}
 	pr, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
 		if issues_model.IsErrPullRequestNotExist(err) {
@@ -652,6 +692,13 @@ func EditPullRequest(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("pull_request_id", pr.ID),
+		attribute.Bool("doer_is_issue_poster", issue.IsPoster(ctx.Doer.ID)),
+		attribute.Bool("doer_can_write_pulls", ctx.Repo.Permission.CanWrite(unit.TypePullRequests)),
+		attribute.Bool("pull_merged_before", pr.HasMerged),
+		attribute.String("pull_state_before", util.Iif(issue.IsClosed, "closed", "open")),
+		attribute.String("pull_base_branch_before", pr.BaseBranch),
+		attribute.Int("pull_title_length_before", len(issue.Title)))
 	if !issue.IsPoster(ctx.Doer.ID) && !ctx.Repo.Permission.CanWrite(unit.TypePullRequests) {
 		ctx.Status(http.StatusForbidden)
 		return
@@ -831,7 +878,12 @@ func EditPullRequest(ctx *context.APIContext) {
 	}
 
 	// TODO this should be 200, not 201
-	ctx.JSON(http.StatusCreated, convert.ToAPIPullRequest(ctx, pr, ctx.Doer))
+	apiPR := convert.ToAPIPullRequest(ctx, pr, ctx.Doer)
+	span.SetAttributes(attribute.String("pull_state_returned", string(apiPR.State)),
+		attribute.String("pull_base_branch_returned", apiPR.Base.Ref),
+		attribute.Int("pull_labels_returned", len(apiPR.Labels)),
+		attribute.Int("pull_title_length_returned", len(apiPR.Title)))
+	ctx.JSON(http.StatusCreated, apiPR)
 }
 
 // IsPullRequestMerged checks if a PR exists given an index
@@ -1218,6 +1270,9 @@ func UpdatePullRequest(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 
+	span := utils.StartAction(ctx, "api_pull_update", append(actor(ctx),
+		attribute.Int64("pull_request_index", ctx.PathParamInt64("index")))...)
+	defer utils.EndAction(ctx, span)
 	pr, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
 		if issues_model.IsErrPullRequestNotExist(err) {
@@ -1228,6 +1283,7 @@ func UpdatePullRequest(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("pull_request_id", pr.ID), attribute.Bool("pull_merged_before", pr.HasMerged))
 	if pr.HasMerged {
 		ctx.APIError(http.StatusUnprocessableEntity, "pull request is already merged")
 		return
@@ -1238,6 +1294,7 @@ func UpdatePullRequest(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("pull_closed_before", pr.Issue.IsClosed))
 	if pr.Issue.IsClosed {
 		ctx.APIError(http.StatusUnprocessableEntity, "pull request is already closed")
 		return
@@ -1269,6 +1326,9 @@ func UpdatePullRequest(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.String("pull_update_style", util.Iif(rebase, "rebase", "merge")),
+		attribute.Bool("pull_update_merge_allowed", userUpdateStyles.MergeAllowed),
+		attribute.Bool("pull_update_rebase_allowed", userUpdateStyles.RebaseAllowed))
 	if (rebase && !userUpdateStyles.RebaseAllowed) || (!rebase && !userUpdateStyles.MergeAllowed) {
 		ctx.Status(http.StatusForbidden)
 		return
@@ -1326,6 +1386,9 @@ func CancelScheduledAutoMerge(ctx *context.APIContext) {
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
 
+	span := utils.StartAction(ctx, "api_pull_automerge_cancel", append(actor(ctx),
+		attribute.Int64("pull_request_index", ctx.PathParamInt64("index")))...)
+	defer utils.EndAction(ctx, span)
 	pullIndex := ctx.PathParamInt64("index")
 	pull, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, pullIndex)
 	if err != nil {
@@ -1337,6 +1400,7 @@ func CancelScheduledAutoMerge(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("pull_request_id", pull.ID))
 	exist, autoMerge, err := pull_model.GetScheduledMergeByPullID(ctx, pull.ID)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -1347,12 +1411,15 @@ func CancelScheduledAutoMerge(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("pull_auto_merge_scheduler_id", autoMerge.DoerID),
+		attribute.Bool("doer_is_auto_merge_scheduler", ctx.Doer.ID == autoMerge.DoerID))
 	if ctx.Doer.ID != autoMerge.DoerID {
 		allowed, err := pull_service.IsUserAllowedToMerge(ctx, pull, ctx.Repo.Permission, ctx.Doer)
 		if err != nil {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		span.SetAttributes(attribute.Bool("doer_can_merge_pull", allowed))
 		if !allowed {
 			ctx.APIError(http.StatusForbidden, "user has no permission to cancel the scheduled auto merge")
 			return
@@ -1362,6 +1429,11 @@ func CancelScheduledAutoMerge(ctx *context.APIContext) {
 	if err := automerge.RemoveScheduledAutoMerge(ctx, ctx.Doer, pull); err != nil {
 		ctx.APIErrorInternal(err)
 	} else {
+		if remaining, _, err := pull_model.GetScheduledMergeByPullID(ctx, pull.ID); err != nil {
+			logika.Fail(span, err)
+		} else {
+			span.SetAttributes(attribute.Bool("pull_auto_merge_exists_after", remaining))
+		}
 		ctx.Status(http.StatusNoContent)
 	}
 }
@@ -1481,6 +1553,7 @@ func GetPullRequestCommits(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(int64(totalNumberOfCommits), listOptions.PageSize)
 	ctx.SetTotalCountHeader(int64(totalNumberOfCommits))
+	listed(ctx, "api_repo_list", "pull_commits", listOptions, int64(totalNumberOfCommits), len(apiCommits))
 
 	ctx.RespHeader().Set("X-Page", strconv.Itoa(listOptions.Page))
 	ctx.RespHeader().Set("X-PerPage", strconv.Itoa(listOptions.PageSize))
@@ -1624,6 +1697,7 @@ func GetPullRequestFiles(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(int64(totalNumberOfFiles), listOptions.PageSize)
 	ctx.SetTotalCountHeader(int64(totalNumberOfFiles))
+	listed(ctx, "api_repo_list", "pull_files", listOptions, int64(totalNumberOfFiles), len(apiFiles))
 
 	ctx.RespHeader().Set("X-Page", strconv.Itoa(listOptions.Page))
 	ctx.RespHeader().Set("X-PerPage", strconv.Itoa(listOptions.PageSize))

@@ -7,6 +7,7 @@ package repo
 import (
 	"errors"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"net/http"
 
 	audit_model "gitea.dev/models/audit"
@@ -14,8 +15,10 @@ import (
 	git_model "gitea.dev/models/git"
 	"gitea.dev/models/organization"
 	repo_model "gitea.dev/models/repo"
+	unit "gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	repo_module "gitea.dev/modules/repository"
 	api "gitea.dev/modules/structs"
@@ -224,16 +227,21 @@ func CreateBranch(ctx *context.APIContext) {
 
 	opt := web.GetForm[*api.CreateBranchRepoOption](ctx)
 
+	span := startBranchChange(ctx, "api_branch_change", "create", attribute.String("branch_name_requested", opt.BranchName))
+	defer utils.EndAction(ctx, span)
+
 	var oldCommit *git.Commit
 	var err error
 
 	if len(opt.OldRefName) > 0 {
+		span.SetAttributes(attribute.String("branch_create_source_kind", "ref"))
 		oldCommit, err = ctx.Repo.GitRepo.GetCommit(ctx, opt.OldRefName)
 		if err != nil {
 			ctx.APIErrorInternal(err)
 			return
 		}
 	} else if len(opt.OldBranchName) > 0 { //nolint:staticcheck // deprecated field
+		span.SetAttributes(attribute.String("branch_create_source_kind", "branch"))
 		if exist, _ := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, opt.OldBranchName); exist { //nolint:staticcheck // deprecated field
 			oldCommit, err = ctx.Repo.GitRepo.GetBranchCommit(ctx, opt.OldBranchName) //nolint:staticcheck // deprecated field
 			if err != nil {
@@ -245,6 +253,7 @@ func CreateBranch(ctx *context.APIContext) {
 			return
 		}
 	} else {
+		span.SetAttributes(attribute.String("branch_create_source_kind", "default"))
 		oldCommit, err = ctx.Repo.GitRepo.GetBranchCommit(ctx, ctx.Repo.Repository.DefaultBranch)
 		if err != nil {
 			ctx.APIErrorInternal(err)
@@ -286,6 +295,7 @@ func CreateBranch(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.String("branch_name_returned", br.Name), attribute.Bool("branch_exists_after", true))
 	ctx.JSON(http.StatusCreated, br)
 }
 
@@ -392,6 +402,7 @@ func ListBranches(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(totalNumOfBranches, listOptions.PageSize)
 	ctx.SetTotalCountHeader(totalNumOfBranches)
+	listed(ctx, "api_repo_list", "branches", listOptions, totalNumOfBranches, len(apiBranches))
 	ctx.JSON(http.StatusOK, apiBranches)
 }
 
@@ -440,6 +451,12 @@ func UpdateBranch(ctx *context.APIContext) {
 
 	branchName := ctx.PathParam("*")
 	repo := ctx.Repo.Repository
+
+	span := startBranchChange(ctx, "api_branch_change", "update",
+		attribute.String("branch_name_requested", branchName),
+		attribute.Bool("branch_force_requested", opt.Force),
+		attribute.Bool("branch_update_old_commit_given", opt.OldCommitID != ""))
+	defer utils.EndAction(ctx, span)
 
 	if repo.IsEmpty {
 		ctx.APIError(http.StatusNotFound, "Git Repository is empty.")
@@ -513,6 +530,12 @@ func RenameBranch(ctx *context.APIContext) {
 
 	oldName := ctx.PathParam("*")
 	repo := ctx.Repo.Repository
+
+	span := startBranchChange(ctx, "api_branch_change", "rename",
+		attribute.String("branch_name_from", oldName),
+		attribute.String("branch_name_to", opt.Name),
+		attribute.Bool("branch_is_default", oldName == repo.DefaultBranch))
+	defer utils.EndAction(ctx, span)
 
 	if repo.IsEmpty {
 		ctx.APIError(http.StatusNotFound, "Git Repository is empty.")
@@ -667,6 +690,13 @@ func CreateBranchProtection(ctx *context.APIContext) {
 	form := web.GetForm[*api.CreateBranchProtectionOption](ctx)
 	repo := ctx.Repo.Repository
 
+	span := utils.StartAction(ctx, "api_branch_protection_change", append(actor(ctx),
+		attribute.String("branch_protection_action", "create"),
+		attribute.Bool("branch_protection_push_requested", form.EnablePush),
+		attribute.Bool("branch_protection_force_push_requested", form.EnableForcePush),
+		attribute.Int64("branch_protection_approvals_requested", form.RequiredApprovals))...)
+	defer utils.EndAction(ctx, span)
+
 	ruleName := form.RuleName
 	if ruleName == "" {
 		ruleName = form.BranchName //nolint:staticcheck // deprecated field
@@ -680,7 +710,9 @@ func CreateBranchProtection(ctx *context.APIContext) {
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
-	} else if protectBranch != nil {
+	}
+	span.SetAttributes(attribute.String("branch_protection_rule_name", ruleName), attribute.Bool("branch_protection_rule_exists_before", protectBranch != nil))
+	if protectBranch != nil {
 		ctx.APIError(http.StatusForbidden, "Branch protection already exist")
 		return
 	}
@@ -841,9 +873,14 @@ func CreateBranchProtection(ctx *context.APIContext) {
 		return
 	}
 	if bp == nil || bp.RepoID != ctx.Repo.Repository.ID {
+		span.SetAttributes(attribute.Bool("branch_protection_rule_exists_after", false))
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("branch_protection_rule_exists_after", true),
+		attribute.Bool("branch_protection_push_stored", bp.CanPush),
+		attribute.Bool("branch_protection_force_push_stored", bp.CanForcePush),
+		attribute.Int64("branch_protection_approvals_stored", bp.RequiredApprovals))
 
 	ctx.JSON(http.StatusCreated, convert.ToBranchProtection(ctx, bp, repo))
 }
@@ -889,15 +926,34 @@ func EditBranchProtection(ctx *context.APIContext) {
 	form := web.GetForm[*api.EditBranchProtectionOption](ctx)
 	repo := ctx.Repo.Repository
 	bpName := ctx.PathParam("*")
+
+	span := utils.StartAction(ctx, "api_branch_protection_change", append(actor(ctx),
+		attribute.String("branch_protection_action", "edit"),
+		attribute.String("branch_protection_rule_name", bpName))...)
+	defer utils.EndAction(ctx, span)
+	if form.EnablePush != nil {
+		span.SetAttributes(attribute.Bool("branch_protection_push_requested", *form.EnablePush))
+	}
+	if form.EnableForcePush != nil {
+		span.SetAttributes(attribute.Bool("branch_protection_force_push_requested", *form.EnableForcePush))
+	}
+	if form.RequiredApprovals != nil {
+		span.SetAttributes(attribute.Int64("branch_protection_approvals_requested", *form.RequiredApprovals))
+	}
+
 	protectBranch, err := git_model.GetProtectedBranchRuleByName(ctx, repo.ID, bpName)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("branch_protection_rule_exists_before", protectBranch != nil && protectBranch.RepoID == repo.ID))
 	if protectBranch == nil || protectBranch.RepoID != repo.ID {
 		ctx.APIErrorNotFound()
 		return
 	}
+	span.SetAttributes(attribute.Bool("branch_protection_push_before", protectBranch.CanPush),
+		attribute.Bool("branch_protection_force_push_before", protectBranch.CanForcePush),
+		attribute.Int64("branch_protection_approvals_before", protectBranch.RequiredApprovals))
 
 	if form.EnablePush != nil {
 		if !*form.EnablePush {
@@ -1215,9 +1271,14 @@ func EditBranchProtection(ctx *context.APIContext) {
 		return
 	}
 	if bp == nil || bp.RepoID != ctx.Repo.Repository.ID {
+		span.SetAttributes(attribute.Bool("branch_protection_rule_exists_after", false))
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("branch_protection_rule_exists_after", true),
+		attribute.Bool("branch_protection_push_stored", bp.CanPush),
+		attribute.Bool("branch_protection_force_push_stored", bp.CanForcePush),
+		attribute.Int64("branch_protection_approvals_stored", bp.RequiredApprovals))
 
 	ctx.JSON(http.StatusOK, convert.ToBranchProtection(ctx, bp, repo))
 }
@@ -1253,11 +1314,18 @@ func DeleteBranchProtection(ctx *context.APIContext) {
 
 	repo := ctx.Repo.Repository
 	bpName := ctx.PathParam("*")
+
+	span := utils.StartAction(ctx, "api_branch_protection_change", append(actor(ctx),
+		attribute.String("branch_protection_action", "delete"),
+		attribute.String("branch_protection_rule_name", bpName))...)
+	defer utils.EndAction(ctx, span)
+
 	bp, err := git_model.GetProtectedBranchRuleByName(ctx, repo.ID, bpName)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("branch_protection_rule_exists_before", bp != nil && bp.RepoID == repo.ID))
 	if bp == nil || bp.RepoID != repo.ID {
 		ctx.APIErrorNotFound()
 		return
@@ -1266,6 +1334,12 @@ func DeleteBranchProtection(ctx *context.APIContext) {
 	if err := git_model.DeleteProtectedBranch(ctx, ctx.Repo.Repository, bp.ID); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	remaining, err := git_model.GetProtectedBranchRuleByName(ctx, repo.ID, bpName)
+	if err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Bool("branch_protection_rule_exists_after", remaining != nil))
 	}
 	audit.Record(ctx, audit_model.RepositoryBranchProtectionRemove, ctx.Repo.Repository, "rule", bp.RuleName)
 
@@ -1366,4 +1440,16 @@ func MergeUpstream(ctx *context.APIContext) {
 		return
 	}
 	ctx.JSON(http.StatusOK, &api.MergeUpstreamResponse{MergeStyle: mergeStyle})
+}
+
+// startBranchChange opens api_branch_change for a create, update or rename of a branch through the API.
+func startBranchChange(ctx *context.APIContext, event string, change string, attrs ...attribute.KeyValue) trace.Span {
+	repo := ctx.Repo.Repository
+	attrs = append(attrs, actor(ctx)...)
+	attrs = append(attrs,
+		attribute.String("branch_change", change),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeCode})),
+		attribute.Bool("repo_is_empty", repo.IsEmpty),
+		attribute.Bool("repo_is_mirror", repo.IsMirror))
+	return utils.StartAction(ctx, event, attrs...)
 }

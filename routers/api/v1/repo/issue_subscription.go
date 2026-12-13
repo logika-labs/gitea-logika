@@ -13,6 +13,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // AddIssueSubscription Subscribe user to issue
@@ -104,10 +106,19 @@ func DelIssueSubscription(ctx *context.APIContext) {
 }
 
 func setIssueSubscription(ctx *context.APIContext, watch bool) {
+	action := "unwatch"
+	if watch {
+		action = "watch"
+	}
+	span := utils.StartAction(ctx, "api_issue_subscription_change", issueBase(ctx,
+		attribute.String("api_subscription_action", action),
+		attribute.Bool("doer_is_site_admin", ctx.Doer != nil && ctx.Doer.IsAdmin))...)
+	defer utils.EndAction(ctx, span)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(attribute.Int64("issue_id", issue.ID))
 
 	user, err := user_model.GetUserByName(ctx, ctx.PathParam("user"))
 	if err != nil {
@@ -120,6 +131,7 @@ func setIssueSubscription(ctx *context.APIContext, watch bool) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("api_subscription_user_id", user.ID))
 	// only admin and user for itself can change subscription
 	if user.ID != ctx.Doer.ID && !ctx.Doer.IsAdmin {
 		ctx.APIError(http.StatusForbidden, fmt.Sprintf("%s is not permitted to change subscriptions for %s", ctx.Doer.Name, user.Name))
@@ -132,6 +144,12 @@ func setIssueSubscription(ctx *context.APIContext, watch bool) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("api_subscription_watching_before", current))
+	defer func() {
+		if now, err := issues_model.CheckIssueWatch(ctx, user, issue); err == nil {
+			span.SetAttributes(attribute.Bool("api_subscription_watching_after", now))
+		}
+	}()
 	// If watch state won't change
 	if current == watch {
 		ctx.Status(http.StatusOK)
@@ -201,6 +219,8 @@ func CheckIssueSubscription(ctx *context.APIContext) {
 
 // GetIssueSubscribers return subscribers of an issue
 func GetIssueSubscribers(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_subscribers"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/subscriptions issue issueSubscriptions
 	// ---
 	// summary: Get users who subscribed on an issue.
@@ -244,7 +264,8 @@ func GetIssueSubscribers(ctx *context.APIContext) {
 		return
 	}
 
-	iwl, err := issues_model.GetIssueWatchers(ctx, issue.ID, utils.GetListOptions(ctx))
+	listOptions := utils.GetListOptions(ctx)
+	iwl, err := issues_model.GetIssueWatchers(ctx, issue.ID, listOptions)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -271,6 +292,7 @@ func GetIssueSubscribers(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(listFacts(len(apiUsers), count, listOptions.PageSize, max(listOptions.Page, 1))...)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, apiUsers)
 }

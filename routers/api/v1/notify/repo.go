@@ -11,9 +11,12 @@ import (
 	activities_model "gitea.dev/models/activities"
 	"gitea.dev/models/db"
 	"gitea.dev/modules/structs"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/notifications"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func statusStringToNotificationStatus(status string) activities_model.NotificationStatus {
@@ -45,6 +48,11 @@ func statusStringsToNotificationStatuses(statuses, defaultStatuses []string) []a
 
 // ListRepoNotifications list users's notification threads on a specific repo
 func ListRepoNotifications(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_notification_list",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("notification_scope", "repo"),
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/notifications notification notifyGetRepoList
 	// ---
 	// summary: List users's notification threads on a specific repo
@@ -108,6 +116,7 @@ func ListRepoNotifications(ctx *context.APIContext) {
 		return
 	}
 	opts.RepoID = ctx.Repo.Repository.ID
+	span.SetAttributes(filterAttributes(ctx, opts)...)
 
 	totalCount, err := db.Count[activities_model.Notification](ctx, opts)
 	if err != nil {
@@ -126,6 +135,7 @@ func ListRepoNotifications(ctx *context.APIContext) {
 		return
 	}
 
+	recordListed(span, ctx, nl, totalCount, ctx.Repo.Repository.ID)
 	ctx.SetLinkHeader(totalCount, opts.PageSize)
 	ctx.SetTotalCountHeader(totalCount)
 	ctx.JSON(http.StatusOK, convert.ToNotifications(ctx, nl))
@@ -133,6 +143,13 @@ func ListRepoNotifications(ctx *context.APIContext) {
 
 // ReadRepoNotifications mark notification threads as read on a specific repo
 func ReadRepoNotifications(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_notification_read",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("notification_scope", "repo"),
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Bool("last_read_at_requested", ctx.FormTrim("last_read_at") != ""))
+	defer utils.EndAction(ctx, span)
+	span.SetAttributes(toStatusAttributes(ctx)...)
 	// swagger:operation PUT /repos/{owner}/{repo}/notifications notification notifyReadRepoList
 	// ---
 	// summary: Mark notification threads as read, pinned or unread on a specific repo
@@ -202,6 +219,7 @@ func ReadRepoNotifications(ctx *context.APIContext) {
 		statuses := ctx.FormStrings("status-types")
 		opts.Status = statusStringsToNotificationStatuses(statuses, []string{"unread"})
 	}
+	span.SetAttributes(filterAttributes(ctx, opts)...)
 	nl, err := db.Find[activities_model.Notification](ctx, opts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -218,6 +236,7 @@ func ReadRepoNotifications(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	recordMatched(span, ctx, nl, len(updated), ctx.Repo.Repository.ID)
 	changed := make([]*structs.NotificationThread, 0, len(updated))
 	for _, notif := range updated {
 		_ = notif.LoadAttributes(ctx)

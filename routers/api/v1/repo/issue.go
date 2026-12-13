@@ -36,6 +36,8 @@ import (
 
 // SearchIssues searches for issues across the repositories that the user has access to
 func SearchIssues(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_issue_list", issueBase(ctx, attribute.String("api_list_scope", "global"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/issues/search issue issueSearchIssues
 	// ---
 	// summary: Search for issues across the repositories that the user has access to
@@ -138,6 +140,7 @@ func SearchIssues(ctx *context.APIContext) {
 	}
 
 	isClosed := common.ParseIssueFilterStateIsClosed(ctx.FormString("state"))
+	span.SetAttributes(attribute.String("api_issue_list_state", issueListState(isClosed)))
 
 	repoIDs, allPublic, err := common.SearchIssuesRepoIDs(ctx, common.SearchIssuesRepoIDsOptions{
 		Doer:       ctx.Doer,
@@ -169,6 +172,8 @@ func SearchIssues(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		span.SetAttributes(attribute.Int("api_filter_labels_requested", distinctNames(includedLabelNames...)),
+			attribute.Int("api_filter_labels_applied", len(includedAnyLabels)))
 	}
 
 	var includedMilestones []int64
@@ -183,6 +188,8 @@ func SearchIssues(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		span.SetAttributes(attribute.Int("api_filter_milestones_requested", distinctNames(includedMilestoneNames...)),
+			attribute.Int("api_filter_milestones_applied", len(includedMilestones)))
 	}
 
 	limit := util.IfZero(ctx.FormInt("limit"), setting.API.DefaultPagingNum)
@@ -247,6 +254,7 @@ func SearchIssues(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(listFacts(len(issues), total, limit, max(searchOpt.Paginator.Page, 1))...)
 	ctx.SetLinkHeader(total, limit)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, convert.ToAPIIssueList(ctx, ctx.Doer, issues))
@@ -254,6 +262,8 @@ func SearchIssues(ctx *context.APIContext) {
 
 // ListIssues list the issues of a repository
 func ListIssues(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_issue_list", issueBase(ctx, attribute.String("api_list_scope", "repo"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues issue issueListIssues
 	// ---
 	// summary: List a repository's issues
@@ -337,6 +347,7 @@ func ListIssues(ctx *context.APIContext) {
 
 	isClosed := common.ParseIssueFilterStateIsClosed(ctx.FormString("state"))
 	keyword := ctx.FormTrim("q")
+	span.SetAttributes(attribute.String("api_issue_list_state", issueListState(isClosed)))
 
 	var labelIDs []int64
 	if labelsParam := ctx.FormTrim("labels"); labelsParam != "" {
@@ -345,6 +356,8 @@ func ListIssues(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		span.SetAttributes(attribute.Int("api_filter_labels_requested", distinctNames(strings.Split(labelsParam, ",")...)),
+			attribute.Int("api_filter_labels_applied", len(labelIDs)))
 	}
 
 	var mileIDs []int64
@@ -377,6 +390,8 @@ func ListIssues(ctx *context.APIContext) {
 		}
 	}
 
+	span.SetAttributes(attribute.Int("api_filter_milestones_requested", distinctNames(strings.Split(ctx.FormString("milestones"), ",")...)),
+		attribute.Int("api_filter_milestones_applied", len(mileIDs)))
 	listOptions := utils.GetListOptions(ctx)
 
 	isPull, ok := common.ParseIssueFilterTypeIsPullWithPermission(ctx.Repo.Permission, ctx.FormString("type"))
@@ -452,6 +467,14 @@ func ListIssues(ctx *context.APIContext) {
 		return
 	}
 
+	counterOpen, counterClosed := repoIssueCounters(ctx.Repo.Repository, isPull)
+	span.SetAttributes(listFacts(len(issues), total, listOptions.PageSize, max(listOptions.Page, 1))...)
+	span.SetAttributes(
+		attribute.Bool("issue_list_has_filter", keyword != "" || ctx.FormTrim("labels") != "" || strings.Trim(ctx.FormString("milestones"), ", ") != "" ||
+			since != 0 || before != 0 || createdByID > 0 || assignedByID > 0 || mentionedByID > 0),
+		attribute.Bool("issue_list_is_pull", isPull.Has() && isPull.Value()),
+		attribute.Int("issue_list_repo_counter_open", counterOpen),
+		attribute.Int("issue_list_repo_counter_closed", counterClosed))
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, convert.ToAPIIssueList(ctx, ctx.Doer, issues))
@@ -551,6 +574,15 @@ func CreateIssue(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	form := web.GetForm[*api.CreateIssueOption](ctx)
+	span := utils.StartAction(ctx, "api_issue_create", issueBase(ctx,
+		attribute.Int("issue_title_length", runeLen(form.Title)),
+		attribute.Bool("doer_is_repo_writer", ctx.Repo.Permission.CanWrite(unit.TypeIssues)),
+		attribute.Int("issue_labels_requested", distinctIDs(form.Labels)),
+		attribute.Int("issue_assignees_requested", distinctNames(append([]string{form.Assignee}, form.Assignees...)...)),
+		attribute.Int64("issue_milestone_id_requested", form.Milestone),
+		attribute.Bool("api_issue_deadline_requested", form.Deadline != nil),
+		attribute.Bool("api_issue_closed_requested", form.Closed))...)
+	defer utils.EndAction(ctx, span)
 	var deadlineUnix timeutil.TimeStamp
 	if form.Deadline != nil && ctx.Repo.Permission.CanWrite(unit.TypeIssues) {
 		deadlineUnix = timeutil.TimeStamp(form.Deadline.Unix())
@@ -582,6 +614,7 @@ func CreateIssue(ctx *context.APIContext) {
 		}
 
 		// Check if the passed assignees is assignable
+		span.SetAttributes(attribute.Int("api_issue_assignees_resolved", len(assigneeIDs)))
 		for _, aID := range assigneeIDs {
 			assignee, err := user_model.GetUserByID(ctx, aID)
 			if err != nil {
@@ -632,7 +665,19 @@ func CreateIssue(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
-	ctx.JSON(http.StatusCreated, convert.ToAPIIssue(ctx, ctx.Doer, issue))
+	created := convert.ToAPIIssue(ctx, ctx.Doer, issue)
+	var milestoneID int64
+	if created.Milestone != nil {
+		milestoneID = created.Milestone.ID
+	}
+	span.SetAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int("issue_labels_stored", len(created.Labels)),
+		attribute.Int("issue_assignees_stored", len(created.Assignees)),
+		attribute.Int64("issue_milestone_id_stored", milestoneID),
+		attribute.Bool("api_issue_deadline_stored", created.Deadline != nil),
+		attribute.String("api_issue_state_stored", string(created.State)))
+	ctx.JSON(http.StatusCreated, created)
 }
 
 // EditIssue modify an issue of a repository
@@ -681,6 +726,25 @@ func EditIssue(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	form := web.GetForm[*api.EditIssueOption](ctx)
+	requestedState, requestedMilestone, requestedVersion := "", int64(-1), int64(-1)
+	if form.State != nil {
+		requestedState = *form.State
+	}
+	if form.Milestone != nil {
+		requestedMilestone = *form.Milestone
+	}
+	if form.ContentVersion != nil {
+		requestedVersion = int64(*form.ContentVersion)
+	}
+	span := utils.StartAction(ctx, "api_issue_edit", issueBase(ctx,
+		attribute.Int("api_issue_edit_title_length", runeLen(form.Title)),
+		attribute.Bool("api_issue_edit_body_set", form.Body != nil),
+		attribute.String("api_issue_edit_state", requestedState),
+		attribute.Int64("api_issue_edit_milestone", requestedMilestone),
+		attribute.Bool("api_issue_edit_assignees_set", form.Assignees != nil || form.Assignee != nil),
+		attribute.Bool("api_issue_edit_deadline_set", form.Deadline != nil || form.RemoveDeadline != nil),
+		attribute.Int64("api_issue_edit_content_version", requestedVersion))...)
+	defer utils.EndAction(ctx, span)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
@@ -692,8 +756,17 @@ func EditIssue(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(
+		attribute.Int("issue_labels_before", len(issue.Labels)),
+		attribute.Int("api_issue_assignees_before", len(issue.Assignees)),
+		attribute.Int64("issue_milestone_id_before", issue.MilestoneID),
+		attribute.Bool("issue_was_closed", issue.IsClosed),
+		attribute.Bool("api_issue_deadline_before", issue.DeadlineUnix > 0),
+		attribute.Int64("issue_content_version_loaded", int64(issue.ContentVersion)))
 
 	if !issue.IsPoster(ctx.Doer.ID) && !canWrite {
+		span.SetAttributes(attribute.Bool("api_issue_edit_access_refused", true))
 		ctx.Status(http.StatusForbidden)
 		return
 	}
@@ -845,7 +918,19 @@ func EditIssue(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
-	ctx.JSON(http.StatusCreated, convert.ToAPIIssue(ctx, ctx.Doer, issue))
+	edited := convert.ToAPIIssue(ctx, ctx.Doer, issue)
+	var editedMilestoneID int64
+	if edited.Milestone != nil {
+		editedMilestoneID = edited.Milestone.ID
+	}
+	span.SetAttributes(
+		attribute.Int("issue_labels_stored", len(edited.Labels)),
+		attribute.Int("issue_assignees_stored", len(edited.Assignees)),
+		attribute.Int64("issue_milestone_id_stored", editedMilestoneID),
+		attribute.Bool("api_issue_deadline_stored", edited.Deadline != nil),
+		attribute.String("api_issue_state_stored", string(edited.State)),
+		attribute.Int("api_issue_title_length_stored", runeLen(edited.Title)))
+	ctx.JSON(http.StatusCreated, edited)
 }
 
 func DeleteIssue(ctx *context.APIContext) {
@@ -878,15 +963,25 @@ func DeleteIssue(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAction(ctx, "api_issue_delete", issueBase(ctx,
+		attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin()),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()))...)
+	defer utils.EndAction(ctx, span)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
 
 	if err := issue_service.DeleteIssue(ctx, ctx.Doer, issue); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	remaining := int64(0)
+	if _, err := issues_model.GetIssueByID(ctx, issue.ID); err == nil {
+		remaining = 1
+	}
+	span.SetAttributes(attribute.Int64("issue_rows_remaining", remaining))
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -929,10 +1024,14 @@ func UpdateIssueDeadline(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 	form := web.GetForm[*api.EditDeadlineOption](ctx)
+	span := utils.StartAction(ctx, "api_issue_deadline_set", issueBase(ctx,
+		attribute.Bool("api_issue_deadline_requested", form.Deadline != nil && !form.Deadline.IsZero()))...)
+	defer utils.EndAction(ctx, span)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
 
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
 		ctx.APIError(http.StatusForbidden, "Not repo writer")
@@ -943,6 +1042,9 @@ func UpdateIssueDeadline(ctx *context.APIContext) {
 	if err := issues_model.UpdateIssueDeadline(ctx, issue, deadlineUnix, ctx.Doer); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if reloaded, err := issues_model.GetIssueByID(ctx, issue.ID); err == nil {
+		span.SetAttributes(attribute.Bool("api_issue_deadline_stored", reloaded.DeadlineUnix > 0))
 	}
 
 	ctx.JSON(http.StatusCreated, api.IssueDeadline{Deadline: deadlineUnix.AsTimePtr()})
@@ -991,12 +1093,29 @@ func closeOrReopenIssue(ctx *context.APIContext, issue *issues_model.Issue, stat
 }
 
 func getRepoIssueByIndexForDoer(ctx *context.APIContext, index int64) *issues_model.Issue {
+	outcome := "found"
+	span := utils.StartAction(ctx, "api_issue_lookup", issueBase(ctx,
+		attribute.Int64("issue_index", index),
+		attribute.Bool("api_doer_can_read_issues_unit", ctx.Repo.Permission.CanRead(unit.TypeIssues)),
+		attribute.Bool("api_doer_can_read_pulls_unit", ctx.Repo.Permission.CanRead(unit.TypePullRequests)))...)
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	issue, err := issues_model.GetIssueByIndex(ctx, ctx.Repo.Repository.ID, index)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			outcome = "refused_not_found"
+		} else {
+			outcome = "error"
+			logika.Fail(span, err)
+		}
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	span.SetAttributes(attribute.Int64("issue_id", issue.ID), attribute.Bool("issue_is_pull", issue.IsPull))
 	if !ctx.Repo.Permission.CanReadIssuesOrPulls(issue.IsPull) {
+		outcome = "refused_cannot_read"
 		ctx.APIErrorNotFound()
 		return nil
 	}

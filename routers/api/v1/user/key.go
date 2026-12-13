@@ -20,6 +20,8 @@ import (
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // appendPrivateInformation appends the owner and key type information to api.PublicKey
@@ -51,6 +53,12 @@ func composePublicKeysAPILink() string {
 }
 
 func listPublicKeys(ctx *context.APIContext, user *user_model.User) {
+	span := utils.StartAction(ctx, "api_key_read",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_read_action", "list"),
+		attribute.Int64("key_list_owner_id", user.ID))
+	defer utils.EndAction(ctx, span)
 	var keys []*asymkey_model.PublicKey
 	var err error
 	var count int64
@@ -86,12 +94,23 @@ func listPublicKeys(ctx *context.APIContext, user *user_model.User) {
 
 	apiLink := composePublicKeysAPILink()
 	apiKeys := make([]*api.PublicKey, len(keys))
+	ownerDetailsToOthers, ofOtherOwners := 0, 0
 	for i := range keys {
 		apiKeys[i] = convert.ToPublicKey(apiLink, keys[i])
 		if ctx.Doer.IsAdmin || ctx.Doer.ID == keys[i].OwnerID {
 			apiKeys[i], _ = appendPrivateInformation(ctx, apiKeys[i], keys[i], user)
 		}
+		if apiKeys[i].Owner != nil && !ctx.Doer.IsAdmin && ctx.Doer.ID != keys[i].OwnerID {
+			ownerDetailsToOthers++
+		}
+		if keys[i].OwnerID != user.ID {
+			ofOtherOwners++
+		}
 	}
+	span.SetAttributes(attribute.Int("keys_listed", len(keys)), attribute.Int64("keys_total", count),
+		attribute.Bool("key_list_is_owner_scoped", fingerprint == "" || username != ""),
+		attribute.Int("keys_listed_of_other_owners", ofOtherOwners),
+		attribute.Int("keys_with_owner_details_shown_to_others", ownerDetailsToOthers))
 
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
@@ -165,6 +184,11 @@ func ListPublicKeys(ctx *context.APIContext) {
 
 // GetPublicKey get a public key
 func GetPublicKey(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_key_read",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_read_action", "get"))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /user/keys/{id} user userCurrentGetKey
 	// ---
 	// summary: Get a public key
@@ -202,11 +226,21 @@ func GetPublicKey(ctx *context.APIContext) {
 	if ctx.Doer.IsAdmin || ctx.Doer.ID == key.OwnerID {
 		apiKey, _ = appendPrivateInformation(ctx, apiKey, key, ctx.Doer)
 	}
+	span.SetAttributes(attribute.Int64("key_id", key.ID), attribute.Int64("key_owner_before", key.OwnerID),
+		attribute.Int("keys_with_owner_details_shown_to_others", boolToInt(apiKey.Owner != nil && !ctx.Doer.IsAdmin && ctx.Doer.ID != key.OwnerID)))
 	ctx.JSON(http.StatusOK, apiKey)
 }
 
 // CreateUserPublicKey creates new public key to given user by ID.
 func CreateUserPublicKey(ctx *context.APIContext, form api.CreateKeyOption, uid int64) {
+	span := utils.StartAction(ctx, "api_key_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_kind", "ssh"),
+		attribute.String("key_action", "create"),
+		attribute.Int64("key_owner_requested", uid),
+		attribute.Bool("key_management_disabled", user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageSSHKeys)))
+	defer utils.EndAction(ctx, span)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageSSHKeys) {
 		ctx.APIErrorNotFound("ssh keys setting is not allowed to be changed")
 		return
@@ -222,6 +256,10 @@ func CreateUserPublicKey(ctx *context.APIContext, form api.CreateKeyOption, uid 
 	if err != nil {
 		repo.HandleAddKeyError(ctx, err)
 		return
+	}
+	span.SetAttributes(attribute.Int64("key_id", key.ID))
+	if stored, getErr := asymkey_model.GetPublicKeyByID(ctx, key.ID); getErr == nil {
+		span.SetAttributes(attribute.Int64("key_owner_stored", stored.OwnerID))
 	}
 	apiLink := composePublicKeysAPILink()
 	apiKey := convert.ToPublicKey(apiLink, key)
@@ -261,6 +299,15 @@ func CreatePublicKey(ctx *context.APIContext) {
 
 // DeletePublicKey delete one public key
 func DeletePublicKey(ctx *context.APIContext) {
+	keyID := ctx.PathParamInt64("id")
+	span := utils.StartAction(ctx, "api_key_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_kind", "ssh"),
+		attribute.String("key_action", "delete"),
+		attribute.Int64("key_id", keyID),
+		attribute.Bool("key_management_disabled", user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageSSHKeys)))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /user/keys/{id} user userCurrentDeleteKey
 	// ---
 	// summary: Delete a public key
@@ -288,7 +335,12 @@ func DeletePublicKey(ctx *context.APIContext) {
 		return
 	}
 
-	id := ctx.PathParamInt64("id")
+	id := keyID
+	if before, getErr := asymkey_model.GetPublicKeyByID(ctx, id); getErr == nil {
+		span.SetAttributes(attribute.Bool("key_existed_before", true), attribute.Int64("key_owner_before", before.OwnerID))
+	} else {
+		span.SetAttributes(attribute.Bool("key_existed_before", false))
+	}
 	externallyManaged, err := asymkey_model.PublicKeyIsExternallyManaged(ctx, id)
 	if err != nil {
 		if asymkey_model.IsErrKeyNotExist(err) {
@@ -299,6 +351,7 @@ func DeletePublicKey(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("key_externally_managed", externallyManaged))
 	if externallyManaged {
 		ctx.APIError(http.StatusForbidden, "SSH Key is externally managed for this user")
 		return
@@ -313,5 +366,15 @@ func DeletePublicKey(ctx *context.APIContext) {
 		return
 	}
 
+	if rowsAfter, countErr := db.GetEngine(ctx).ID(id).Count(new(asymkey_model.PublicKey)); countErr == nil {
+		span.SetAttributes(attribute.Int64("key_rows_after", rowsAfter))
+	}
 	ctx.Status(http.StatusNoContent)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

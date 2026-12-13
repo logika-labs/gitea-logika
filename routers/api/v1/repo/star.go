@@ -47,7 +47,8 @@ func ListStargazers(ctx *context.APIContext) {
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
 
-	stargazers, err := repo_model.GetStargazers(ctx, ctx.Repo.Repository, utils.GetListOptions(ctx))
+	listOptions := utils.GetListOptions(ctx)
+	stargazers, err := repo_model.GetStargazers(ctx, ctx.Repo.Repository, listOptions)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -58,5 +59,6 @@ func ListStargazers(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(int64(ctx.Repo.Repository.NumStars))
+	listed(ctx, "api_repo_list", "stargazers", listOptions, int64(ctx.Repo.Repository.NumStars), len(users))
 	ctx.JSON(http.StatusOK, users)
 }

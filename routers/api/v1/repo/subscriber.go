@@ -45,7 +45,8 @@ func ListSubscribers(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	subscribers, err := repo_model.GetRepoWatchers(ctx, ctx.Repo.Repository.ID, utils.GetListOptions(ctx))
+	listOptions := utils.GetListOptions(ctx)
+	subscribers, err := repo_model.GetRepoWatchers(ctx, ctx.Repo.Repository.ID, listOptions)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -56,5 +57,6 @@ func ListSubscribers(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(int64(ctx.Repo.Repository.NumWatches))
+	listed(ctx, "api_repo_list", "subscribers", listOptions, int64(ctx.Repo.Repository.NumWatches), len(users))
 	ctx.JSON(http.StatusOK, users)
 }

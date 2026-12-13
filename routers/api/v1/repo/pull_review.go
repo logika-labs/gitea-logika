@@ -14,6 +14,7 @@ import (
 	access_model "gitea.dev/models/perm/access"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -21,6 +22,8 @@ import (
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
 	pull_service "gitea.dev/services/pull"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ListPullReviews lists all reviews of a pull request
@@ -101,6 +104,7 @@ func ListPullReviews(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(count)
+	listed(ctx, "api_repo_list", "pull_reviews", opts.ListOptions, count, len(apiReviews))
 	ctx.JSON(http.StatusOK, &apiReviews)
 }
 
@@ -443,7 +447,12 @@ func DeletePullReview(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	review, _, statusSet := prepareSingleReview(ctx)
+	span := startReviewChange(ctx, "api_pull_review_change", "delete", "", "")
+	defer utils.EndAction(ctx, span)
+	review, pr, statusSet := prepareSingleReview(ctx)
+	if !statusSet {
+		noteReview(span, ctx, review, pr)
+	}
 	if statusSet {
 		return
 	}
@@ -462,6 +471,13 @@ func DeletePullReview(ctx *context.APIContext) {
 		return
 	}
 
+	if _, err := issues_model.GetReviewByID(ctx, review.ID); err == nil {
+		span.SetAttributes(attribute.Bool("review_exists_after", true))
+	} else if issues_model.IsErrReviewNotExist(err) {
+		span.SetAttributes(attribute.Bool("review_exists_after", false))
+	} else {
+		logika.Fail(span, err)
+	}
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -503,6 +519,8 @@ func CreatePullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	opts := web.GetForm[*api.CreatePullReviewOptions](ctx)
+	span := startReviewChange(ctx, "api_pull_review_change", "create", string(opts.Event), opts.Body)
+	defer utils.EndAction(ctx, span)
 	for _, comment := range opts.Comments {
 		if comment.Path == "" || (comment.NewLineNum <= 0 && comment.OldLineNum <= 0) {
 			ctx.APIError(http.StatusUnprocessableEntity, "review comments require a path and a positive new_position or old_position")
@@ -511,6 +529,9 @@ func CreatePullReview(ctx *context.APIContext) {
 	}
 
 	pr, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
+	if err == nil {
+		span.SetAttributes(attribute.Int64("pull_request_id", pr.ID), attribute.Bool("doer_is_issue_poster", pr.Issue.IsPoster(ctx.Doer.ID)))
+	}
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
@@ -590,6 +611,7 @@ func CreatePullReview(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	noteReviewReturned(span, review, apiReview)
 	ctx.JSON(http.StatusOK, apiReview)
 }
 
@@ -637,7 +659,12 @@ func SubmitPullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	opts := web.GetForm[*api.SubmitPullReviewOptions](ctx)
+	span := startReviewChange(ctx, "api_pull_review_change", "submit", string(opts.Event), opts.Body)
+	defer utils.EndAction(ctx, span)
 	review, pr, isWrong := prepareSingleReview(ctx)
+	if !isWrong {
+		noteReview(span, ctx, review, pr)
+	}
 	if isWrong {
 		return
 	}
@@ -686,6 +713,7 @@ func SubmitPullReview(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	noteReviewReturned(span, review, apiReview)
 	ctx.JSON(http.StatusOK, apiReview)
 }
 
@@ -890,6 +918,13 @@ func parseReviewersByNames(ctx *context.APIContext, reviewerNames, teamReviewerN
 }
 
 func apiReviewRequest(ctx *context.APIContext, opts api.PullReviewRequestOptions, isAdd bool) {
+	span := utils.StartAction(ctx, "api_pull_review_request", append(actor(ctx),
+		attribute.Bool("review_request_is_add", isAdd),
+		attribute.Int64("pull_request_index", ctx.PathParamInt64("index")),
+		attribute.Bool("repo_owner_is_org", ctx.Repo.Repository.Owner.IsOrganization()),
+		attribute.Int("review_reviewers_requested", len(opts.Reviewers)),
+		attribute.Int("review_team_reviewers_requested", len(opts.TeamReviewers)))...)
+	defer utils.EndAction(ctx, span)
 	pr, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
@@ -973,6 +1008,7 @@ func apiReviewRequest(ctx *context.APIContext, opts api.PullReviewRequestOptions
 			ctx.APIErrorInternal(err)
 			return
 		}
+		span.SetAttributes(attribute.Int("review_requests_returned", len(apiReviews)))
 		ctx.JSON(http.StatusCreated, apiReviews)
 	} else {
 		ctx.Status(http.StatusNoContent)
@@ -1071,11 +1107,20 @@ func UnDismissPullReview(ctx *context.APIContext) {
 }
 
 func dismissReview(ctx *context.APIContext, msg string, isDismiss, dismissPriors bool) {
+	action := "undismiss"
+	if isDismiss {
+		action = "dismiss"
+	}
+	span := startReviewChange(ctx, "api_pull_review_change", action, "", msg)
+	defer utils.EndAction(ctx, span)
 	if !ctx.Repo.Permission.IsAdmin() {
 		ctx.APIError(http.StatusForbidden, "Must be repo admin")
 		return
 	}
-	review, _, isWrong := prepareSingleReview(ctx)
+	review, pr, isWrong := prepareSingleReview(ctx)
+	if !isWrong {
+		noteReview(span, ctx, review, pr)
+	}
 	if isWrong {
 		return
 	}
@@ -1106,5 +1151,32 @@ func dismissReview(ctx *context.APIContext, msg string, isDismiss, dismissPriors
 		ctx.APIErrorInternal(err)
 		return
 	}
+	noteReviewReturned(span, review, apiReview)
 	ctx.JSON(http.StatusOK, apiReview)
+}
+
+// startReviewChange opens api_pull_review_change for what the API does to a pull request review.
+func startReviewChange(ctx *context.APIContext, eventName string, action, event, body string) trace.Span {
+	return utils.StartAction(ctx, eventName, append(actor(ctx),
+		attribute.String("review_action", action),
+		attribute.Int64("pull_request_index", ctx.PathParamInt64("index")),
+		attribute.String("review_event_requested", event),
+		attribute.Int("review_body_length", len(strings.TrimSpace(body))))...)
+}
+
+// noteReview records the review found and the pull request it belongs to, as they were before the work.
+func noteReview(span trace.Span, ctx *context.APIContext, review *issues_model.Review, pr *issues_model.PullRequest) {
+	span.SetAttributes(attribute.Int64("review_id", review.ID),
+		attribute.Int64("pull_request_id", pr.ID),
+		attribute.Int64("review_reviewer_id", review.ReviewerID),
+		attribute.Int("review_type_before", int(review.Type)),
+		attribute.Bool("doer_is_issue_poster", pr.Issue.IsPoster(ctx.Doer.ID)))
+}
+
+// noteReviewReturned records what the review looks like in the response.
+func noteReviewReturned(span trace.Span, review *issues_model.Review, apiReview *api.PullReview) {
+	span.SetAttributes(attribute.Int64("review_id", review.ID),
+		attribute.Int("review_type", int(review.Type)),
+		attribute.String("review_api_state_returned", string(apiReview.State)),
+		attribute.Bool("review_dismissed_returned", apiReview.Dismissed))
 }

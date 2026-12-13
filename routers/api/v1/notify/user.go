@@ -10,13 +10,20 @@ import (
 	activities_model "gitea.dev/models/activities"
 	"gitea.dev/models/db"
 	"gitea.dev/modules/structs"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/notifications"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListNotifications list users's notification threads
 func ListNotifications(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_notification_list",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("notification_scope", "user"))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /notifications notification notifyGetList
 	// ---
 	// summary: List users's notification threads
@@ -69,6 +76,7 @@ func ListNotifications(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	span.SetAttributes(filterAttributes(ctx, opts)...)
 
 	totalCount, err := db.Count[activities_model.Notification](ctx, opts)
 	if err != nil {
@@ -87,6 +95,7 @@ func ListNotifications(ctx *context.APIContext) {
 		return
 	}
 
+	recordListed(span, ctx, nl, totalCount, 0)
 	ctx.SetLinkHeader(totalCount, opts.PageSize)
 	ctx.SetTotalCountHeader(totalCount)
 	ctx.JSON(http.StatusOK, convert.ToNotifications(ctx, nl))
@@ -94,6 +103,12 @@ func ListNotifications(ctx *context.APIContext) {
 
 // ReadNotifications mark notification threads as read, unread, or pinned
 func ReadNotifications(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_notification_read",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("notification_scope", "user"),
+		attribute.Bool("last_read_at_requested", ctx.FormTrim("last_read_at") != ""))
+	defer utils.EndAction(ctx, span)
+	span.SetAttributes(toStatusAttributes(ctx)...)
 	// swagger:operation PUT /notifications notification notifyReadList
 	// ---
 	// summary: Mark notification threads as read, pinned or unread
@@ -150,6 +165,7 @@ func ReadNotifications(ctx *context.APIContext) {
 		statuses := ctx.FormStrings("status-types")
 		opts.Status = statusStringsToNotificationStatuses(statuses, []string{"unread"})
 	}
+	span.SetAttributes(filterAttributes(ctx, opts)...)
 	nl, err := db.Find[activities_model.Notification](ctx, opts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -166,6 +182,7 @@ func ReadNotifications(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	recordMatched(span, ctx, nl, len(updated), 0)
 	changed := make([]*structs.NotificationThread, 0, len(updated))
 	for _, notif := range updated {
 		_ = notif.LoadAttributes(ctx)

@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"gitea.dev/models/db"
 	git_model "gitea.dev/models/git"
+	"gitea.dev/models/unit"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -53,6 +56,12 @@ func NewCommitStatus(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	form := web.GetForm[*api.CreateStatusOption](ctx)
+	span := utils.StartAction(ctx, "api_commit_status_create", append(actor(ctx),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeCode})),
+		attribute.String("commit_status_state_requested", string(form.State)),
+		attribute.String("commit_status_context_requested", form.Context),
+		attribute.Int("commit_status_sha_length", len(ctx.PathParam("sha"))))...)
+	defer utils.EndAction(ctx, span)
 	sha := ctx.PathParam("sha")
 	if len(sha) == 0 {
 		ctx.APIError(http.StatusBadRequest, "sha not provided")
@@ -69,7 +78,12 @@ func NewCommitStatus(ctx *context.APIContext) {
 		return
 	}
 
-	ctx.JSON(http.StatusCreated, convert.ToCommitStatus(ctx, status))
+	apiStatus := convert.ToCommitStatus(ctx, status)
+	span.SetAttributes(attribute.String("commit_status_state_returned", string(apiStatus.State)),
+		attribute.String("commit_status_context_returned", apiStatus.Context),
+		attribute.Int64("commit_status_repo_id_stored", status.RepoID),
+		attribute.Int64("commit_status_creator_id_stored", status.CreatorID))
+	ctx.JSON(http.StatusCreated, apiStatus)
 }
 
 // GetCommitStatuses returns all statuses for any given commit hash
@@ -208,6 +222,7 @@ func getCommitStatuses(ctx *context.APIContext, commitID string) {
 
 	ctx.SetLinkHeader(maxResults, listOptions.PageSize)
 	ctx.SetTotalCountHeader(maxResults)
+	listed(ctx, "api_repo_list", "commit_statuses", listOptions, maxResults, len(apiStatuses))
 
 	ctx.JSON(http.StatusOK, apiStatuses)
 }
@@ -271,6 +286,7 @@ func GetCombinedCommitStatusByRef(ctx *context.APIContext) {
 	}
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
+	listed(ctx, "api_repo_list", "combined_status", listOptions, count, len(statuses))
 
 	combiStatus := convert.ToCombinedStatus(ctx, refCommit.Commit.ID.String(), statuses,
 		convert.ToRepo(ctx, repo, ctx.Repo.Permission))

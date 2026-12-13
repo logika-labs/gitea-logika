@@ -15,10 +15,14 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListLabels list all the labels of a repository
 func ListLabels(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "repo_labels"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/labels issue issueListLabels
 	// ---
 	// summary: Get all of a repository's labels
@@ -61,12 +65,16 @@ func ListLabels(ctx *context.APIContext) {
 		return
 	}
 
+	listOptions := utils.GetListOptions(ctx)
+	span.SetAttributes(listFacts(len(labels), count, listOptions.PageSize, max(listOptions.Page, 1))...)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, convert.ToLabelList(labels, ctx.Repo.Repository, nil))
 }
 
 // GetLabel get label by repository and label id
 func GetLabel(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_object_read", issueBase(ctx, attribute.String("api_object_kind", "label"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/labels/{id} issue issueGetLabel
 	// ---
 	// summary: Get a single label
@@ -110,11 +118,14 @@ func GetLabel(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("api_object_id", l.ID), attribute.Int64("api_object_repo_id", l.RepoID))
 	ctx.JSON(http.StatusOK, convert.ToLabel(l, ctx.Repo.Repository, nil))
 }
 
 // CreateLabel create a label for a repository
 func CreateLabel(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_label_change", issueBase(ctx, attribute.String("api_label_action", "create"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation POST /repos/{owner}/{repo}/labels issue issueCreateLabel
 	// ---
 	// summary: Create a label
@@ -147,6 +158,11 @@ func CreateLabel(ctx *context.APIContext) {
 
 	form := web.GetForm[*api.CreateLabelOption](ctx)
 
+	span.SetAttributes(
+		attribute.Int("api_label_name_length_requested", runeLen(form.Name)),
+		attribute.String("api_label_color_requested", form.Color),
+		attribute.Int("api_label_exclusive_requested", triState(&form.Exclusive)),
+		attribute.Int("api_label_archived_requested", triState(&form.IsArchived)))
 	color, err := label.NormalizeColor(form.Color)
 	if err != nil {
 		ctx.APIError(http.StatusUnprocessableEntity, err.Error())
@@ -166,11 +182,14 @@ func CreateLabel(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(labelRowFacts(ctx, l.ID)...)
 	ctx.JSON(http.StatusCreated, convert.ToLabel(l, ctx.Repo.Repository, nil))
 }
 
 // EditLabel modify a label for a repository
 func EditLabel(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_label_change", issueBase(ctx, attribute.String("api_label_action", "edit"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation PATCH /repos/{owner}/{repo}/labels/{id} issue issueEditLabel
 	// ---
 	// summary: Update a label
@@ -214,6 +233,23 @@ func EditLabel(ctx *context.APIContext) {
 		return
 	}
 
+	nameRequested, colorRequested := -1, ""
+	if form.Name != nil {
+		nameRequested = runeLen(*form.Name)
+	}
+	if form.Color != nil {
+		colorRequested = *form.Color
+	}
+	span.SetAttributes(
+		attribute.Int64("label_id", l.ID),
+		attribute.Int("api_label_name_length_requested", nameRequested),
+		attribute.String("api_label_color_requested", colorRequested),
+		attribute.Int("api_label_name_length_before", runeLen(l.Name)),
+		attribute.String("api_label_color_before", l.Color),
+		attribute.Bool("api_label_exclusive_before", l.Exclusive),
+		attribute.Bool("api_label_archived_before", l.IsArchived()),
+		attribute.Int("api_label_exclusive_requested", triState(form.Exclusive)),
+		attribute.Int("api_label_archived_requested", triState(form.IsArchived)))
 	if form.Name != nil {
 		l.Name = *form.Name
 	}
@@ -237,11 +273,14 @@ func EditLabel(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(labelRowFacts(ctx, l.ID)...)
 	ctx.JSON(http.StatusOK, convert.ToLabel(l, ctx.Repo.Repository, nil))
 }
 
 // DeleteLabel delete a label for a repository
 func DeleteLabel(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_label_change", issueBase(ctx, attribute.String("api_label_action", "delete"), attribute.Int64("label_id", ctx.PathParamInt64("id")))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /repos/{owner}/{repo}/labels/{id} issue issueDeleteLabel
 	// ---
 	// summary: Delete a label
@@ -273,5 +312,10 @@ func DeleteLabel(ctx *context.APIContext) {
 		return
 	}
 
+	remaining := int64(0)
+	if _, err := issues_model.GetLabelInRepoByID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id")); err == nil {
+		remaining = 1
+	}
+	span.SetAttributes(attribute.Int64("api_label_rows_remaining", remaining))
 	ctx.Status(http.StatusNoContent)
 }

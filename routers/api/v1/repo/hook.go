@@ -7,11 +7,15 @@ package repo
 import (
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"gitea.dev/models/db"
 	"gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
 	"gitea.dev/models/webhook"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
@@ -76,6 +80,7 @@ func ListHooks(ctx *context.APIContext) {
 	}
 
 	ctx.SetTotalCountHeader(count)
+	listed(ctx, "api_repo_list", "hooks", opts.ListOptions, count, len(apiHooks))
 	ctx.JSON(http.StatusOK, &apiHooks)
 }
 
@@ -158,6 +163,10 @@ func TestHook(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	span := utils.StartAction(ctx, "api_hook_test", append(actor(ctx),
+		attribute.Bool("repo_has_commit", ctx.Repo.Commit != nil),
+		attribute.Bool("hook_test_sent", false))...)
+	defer utils.EndAction(ctx, span)
 	if ctx.Repo.Commit == nil {
 		// if repo does not have any commits, then don't send a webhook
 		ctx.Status(http.StatusNoContent)
@@ -178,6 +187,7 @@ func TestHook(ctx *context.APIContext) {
 	commit := convert.ToPayloadCommit(ctx, ctx.Repo.Repository, ctx.Repo.Commit)
 
 	commitID := ctx.Repo.Commit.ID.String()
+	span.SetAttributes(attribute.String("hook_test_ref", ref))
 	if err := webhook_service.PrepareTestWebhook(ctx, hook, webhook_module.HookEventPush, &api.PushPayload{
 		Ref:          ref,
 		Before:       commitID,
@@ -194,6 +204,7 @@ func TestHook(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("hook_test_sent", true))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -227,7 +238,11 @@ func CreateHook(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	utils.AddRepoHook(ctx, web.GetForm[*api.CreateHookOption](ctx))
+	form := web.GetForm[*api.CreateHookOption](ctx)
+	span := startHookChange(ctx, "api_repo_hook_change", "create")
+	defer utils.EndAction(ctx, span)
+	utils.AddRepoHook(ctx, form)
+	endHookChange(ctx, span)
 }
 
 // EditHook modify a hook of a repository
@@ -265,7 +280,10 @@ func EditHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	form := web.GetForm[*api.EditHookOption](ctx)
 	hookID := ctx.PathParamInt64("id")
+	span := startHookChange(ctx, "api_repo_hook_change", "edit")
+	defer utils.EndAction(ctx, span)
 	utils.EditRepoHook(ctx, form, hookID)
+	endHookChange(ctx, span)
 }
 
 // DeleteHook delete a hook of a repository
@@ -297,6 +315,8 @@ func DeleteHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := startHookChange(ctx, "api_repo_hook_change", "delete")
+	defer utils.EndAction(ctx, span)
 	hook, err := utils.GetRepoHook(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
 	if err != nil {
 		return
@@ -306,5 +326,27 @@ func DeleteHook(ctx *context.APIContext) {
 		return
 	}
 	audit.RecordScoped(ctx, nil, ctx.Repo.Repository, audit.WebhookRemove, "webhook", hook.URL)
+	endHookChange(ctx, span)
 	ctx.Status(http.StatusNoContent)
+}
+
+// startHookChange opens api_repo_hook_change with how many webhooks the repository has before the work.
+func startHookChange(ctx *context.APIContext, event string, change string) trace.Span {
+	span := utils.StartAction(ctx, event, append(actor(ctx),
+		attribute.String("hook_change", change))...)
+	if count, err := db.Count[webhook.Webhook](ctx, &webhook.ListWebhookOptions{RepoID: ctx.Repo.Repository.ID}); err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Int64("repo_hooks_before", count))
+	}
+	return span
+}
+
+// endHookChange records how many webhooks the repository has after the work.
+func endHookChange(ctx *context.APIContext, span trace.Span) {
+	if count, err := db.Count[webhook.Webhook](ctx, &webhook.ListWebhookOptions{RepoID: ctx.Repo.Repository.ID}); err != nil {
+		logika.Fail(span, err)
+	} else {
+		span.SetAttributes(attribute.Int64("repo_hooks_after", count))
+	}
 }

@@ -11,10 +11,15 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // StartIssueStopwatch creates a stopwatch for the given issue.
 func StartIssueStopwatch(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_stopwatch_change", issueBase(ctx, attribute.String("api_stopwatch_action", "start"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation POST /repos/{owner}/{repo}/issues/{index}/stopwatch/start issue issueStartStopWatch
 	// ---
 	// summary: Start stopwatch on an issue.
@@ -49,7 +54,7 @@ func StartIssueStopwatch(ctx *context.APIContext) {
 	//   "409":
 	//     description: Cannot start a stopwatch again if it already exists
 
-	issue := prepareIssueForStopwatch(ctx)
+	issue := prepareIssueForStopwatch(ctx, span)
 	if ctx.Written() {
 		return
 	}
@@ -61,6 +66,7 @@ func StartIssueStopwatch(ctx *context.APIContext) {
 		ctx.APIError(http.StatusConflict, "cannot start a stopwatch again if it already exists")
 		return
 	}
+	span.SetAttributes(attribute.Bool("api_stopwatch_exists_after", issues_model.StopwatchExists(ctx, ctx.Doer.ID, issue.ID)))
 	notify_service.StopwatchChanged(ctx, ctx.Doer)
 
 	ctx.Status(http.StatusCreated)
@@ -68,6 +74,8 @@ func StartIssueStopwatch(ctx *context.APIContext) {
 
 // StopIssueStopwatch stops a stopwatch for the given issue.
 func StopIssueStopwatch(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_stopwatch_change", issueBase(ctx, attribute.String("api_stopwatch_action", "stop"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation POST /repos/{owner}/{repo}/issues/{index}/stopwatch/stop issue issueStopStopWatch
 	// ---
 	// summary: Stop an issue's existing stopwatch.
@@ -102,7 +110,7 @@ func StopIssueStopwatch(ctx *context.APIContext) {
 	//   "409":
 	//     description:  Cannot stop a non-existent stopwatch
 
-	issue := prepareIssueForStopwatch(ctx)
+	issue := prepareIssueForStopwatch(ctx, span)
 	if ctx.Written() {
 		return
 	}
@@ -114,12 +122,15 @@ func StopIssueStopwatch(ctx *context.APIContext) {
 		ctx.APIError(http.StatusConflict, "cannot stop a non-existent stopwatch")
 		return
 	}
+	span.SetAttributes(attribute.Bool("api_stopwatch_exists_after", issues_model.StopwatchExists(ctx, ctx.Doer.ID, issue.ID)))
 	notify_service.StopwatchChanged(ctx, ctx.Doer)
 	ctx.Status(http.StatusCreated)
 }
 
 // DeleteIssueStopwatch delete a specific stopwatch
 func DeleteIssueStopwatch(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_stopwatch_change", issueBase(ctx, attribute.String("api_stopwatch_action", "cancel"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /repos/{owner}/{repo}/issues/{index}/stopwatch/delete issue issueDeleteStopWatch
 	// ---
 	// summary: Delete an issue's existing stopwatch.
@@ -154,7 +165,7 @@ func DeleteIssueStopwatch(ctx *context.APIContext) {
 	//   "409":
 	//     description:  Cannot cancel a non-existent stopwatch
 
-	issue := prepareIssueForStopwatch(ctx)
+	issue := prepareIssueForStopwatch(ctx, span)
 	if ctx.Written() {
 		return
 	}
@@ -166,16 +177,22 @@ func DeleteIssueStopwatch(ctx *context.APIContext) {
 		ctx.APIError(http.StatusConflict, "cannot cancel a non-existent stopwatch")
 		return
 	}
+	span.SetAttributes(attribute.Bool("api_stopwatch_exists_after", issues_model.StopwatchExists(ctx, ctx.Doer.ID, issue.ID)))
 	notify_service.StopwatchChanged(ctx, ctx.Doer)
 
 	ctx.Status(http.StatusNoContent)
 }
 
-func prepareIssueForStopwatch(ctx *context.APIContext) *issues_model.Issue {
+func prepareIssueForStopwatch(ctx *context.APIContext, span trace.Span) *issues_model.Issue {
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return nil
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(
+		attribute.Bool("api_timetracker_enabled", ctx.Repo.Repository.IsTimetrackerEnabled(ctx)),
+		attribute.Bool("api_doer_can_use_timetracker", ctx.Repo.CanUseTimetracker(ctx, issue, ctx.Doer)),
+		attribute.Bool("api_stopwatch_existed_before", issues_model.StopwatchExists(ctx, ctx.Doer.ID, issue.ID)))
 
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
 		ctx.Status(http.StatusForbidden)
@@ -191,6 +208,8 @@ func prepareIssueForStopwatch(ctx *context.APIContext) *issues_model.Issue {
 
 // GetStopwatches get all stopwatches
 func GetStopwatches(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "stopwatches"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /user/stopwatches user userGetStopWatches
 	// ---
 	// summary: Get list of all existing stopwatches
@@ -211,7 +230,8 @@ func GetStopwatches(ctx *context.APIContext) {
 	//   "200":
 	//     "$ref": "#/responses/StopWatchList"
 
-	sws, err := issues_model.GetUserStopwatches(ctx, ctx.Doer.ID, utils.GetListOptions(ctx))
+	listOptions := utils.GetListOptions(ctx)
+	sws, err := issues_model.GetUserStopwatches(ctx, ctx.Doer.ID, listOptions)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -229,6 +249,7 @@ func GetStopwatches(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(listFacts(len(apiSWs), count, listOptions.PageSize, max(listOptions.Page, 1))...)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, apiSWs)
 }

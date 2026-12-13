@@ -7,14 +7,19 @@ import (
 	"net/http"
 
 	issues_model "gitea.dev/models/issues"
+	perm_model "gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // AddIssueAssignees add assignees to an issue
@@ -160,10 +165,22 @@ func CheckIssueAssignee(ctx *context.APIContext) {
 // Returns true only when the user resolves AND is assignable; the caller is responsible for writing the 204.
 // On any failure it writes the appropriate API response and returns false.
 func checkAssignableUser(ctx *context.APIContext, assigneeName string, repo *repo_model.Repository) bool {
+	span := utils.StartAction(ctx, "api_assignee_check", issueBase(ctx)...)
+	defer utils.EndAction(ctx, span)
 	assignee, err := user_model.GetUserByName(ctx, assigneeName)
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return false
+	}
+	span.SetAttributes(
+		attribute.Int64("issue_assignee_user_id", assignee.ID),
+		attribute.Bool("issue_assignee_is_organization", assignee.IsOrganization()))
+	if !assignee.IsOrganization() {
+		if perm, err := access_model.GetIndividualUserRepoPermission(ctx, repo, assignee); err == nil {
+			span.SetAttributes(
+				attribute.Bool("issue_assignee_can_write_any_unit", perm.CanAccessAny(perm_model.AccessModeWrite, unit.AllRepoUnitTypes...)),
+				attribute.Bool("issue_assignee_can_read_pulls", perm.CanAccessAny(perm_model.AccessModeRead, unit.TypePullRequests)))
+		}
 	}
 
 	canAssign, err := access_model.CanBeAssigned(ctx, assignee, repo)
@@ -181,10 +198,19 @@ func checkAssignableUser(ctx *context.APIContext, assigneeName string, repo *rep
 }
 
 func updateIssueAssignees(ctx *context.APIContext, opts api.IssueAssigneesOption, isAdd bool) {
+	action := "remove"
+	if isAdd {
+		action = "add"
+	}
+	span := utils.StartAction(ctx, "api_issue_assignee_change", issueBase(ctx,
+		attribute.String("api_assignee_action", action),
+		attribute.Int("api_assignees_requested", distinctNames(opts.Assignees...)))...)
+	defer utils.EndAction(ctx, span)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
 
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
 		ctx.Status(http.StatusForbidden)
@@ -195,6 +221,7 @@ func updateIssueAssignees(ctx *context.APIContext, opts api.IssueAssigneesOption
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Int("api_issue_assignees_before", len(issue.Assignees)))
 
 	assigneeIDs, err := user_model.GetUserIDsByNames(ctx, opts.Assignees, false)
 	if err != nil {
@@ -227,5 +254,21 @@ func updateIssueAssignees(ctx *context.APIContext, opts api.IssueAssigneesOption
 	if isAdd {
 		status = http.StatusCreated
 	}
-	ctx.JSON(status, convert.ToAPIIssue(ctx, ctx.Doer, issue))
+	updated := convert.ToAPIIssue(ctx, ctx.Doer, issue)
+	assigned := make(map[int64]bool, len(updated.Assignees))
+	for _, a := range updated.Assignees {
+		assigned[a.ID] = true
+	}
+	unapplied := 0
+	for _, id := range assigneeIDs {
+		if assigned[id] == isAdd {
+			continue
+		}
+		unapplied++
+	}
+	span.SetAttributes(
+		attribute.Int("api_assignees_resolved", len(assigneeIDs)),
+		attribute.Int("issue_assignees_stored", len(updated.Assignees)),
+		attribute.Int("api_assignees_unapplied", unapplied))
+	ctx.JSON(status, updated)
 }

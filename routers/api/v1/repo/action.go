@@ -16,13 +16,18 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"gitea.dev/actionslib/pkg/model"
 	actions_model "gitea.dev/models/actions"
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	secret_model "gitea.dev/models/secret"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/actions"
 	"gitea.dev/modules/httplib"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/optional"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
@@ -134,9 +139,12 @@ func (Action) CreateOrUpdateSecret(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	span := startActionsConfigChange(ctx, "api_actions_config_change", "secret_set")
+	defer utils.EndAction(ctx, span)
 	repo := ctx.Repo.Repository
 
 	opt := web.GetForm[*api.CreateOrUpdateSecretOption](ctx)
+	span.SetAttributes(attribute.Int("actions_config_name_length", len(ctx.PathParam("secretname"))), attribute.Int("actions_config_value_length", len(opt.Data)))
 
 	s, created, err := secret_service.CreateOrUpdateSecret(ctx, 0, repo.ID, ctx.PathParam("secretname"), opt.Data, opt.Description)
 	if err != nil {
@@ -144,12 +152,14 @@ func (Action) CreateOrUpdateSecret(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("actions_config_created", created))
 	actions := audit.SecretUpdate
 	if created {
 		actions = audit.SecretAdd
 	}
 	audit.RecordScoped(ctx, nil, repo, actions, "secret", s.Name)
 
+	endActionsConfigChange(ctx, span, "secret_set")
 	if created {
 		ctx.Status(http.StatusCreated)
 	} else {
@@ -190,6 +200,8 @@ func (Action) DeleteSecret(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	span := startActionsConfigChange(ctx, "api_actions_config_change", "secret_delete")
+	defer utils.EndAction(ctx, span)
 	repo := ctx.Repo.Repository
 
 	s, err := secret_service.DeleteSecretByName(ctx, 0, repo.ID, ctx.PathParam("secretname"))
@@ -200,6 +212,7 @@ func (Action) DeleteSecret(ctx *context.APIContext) {
 
 	audit.RecordScoped(ctx, nil, repo, audit.SecretRemove, "secret", s.Name)
 
+	endActionsConfigChange(ctx, span, "secret_delete")
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -292,11 +305,14 @@ func (Action) DeleteVariable(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	span := startActionsConfigChange(ctx, "api_actions_config_change", "variable_delete")
+	defer utils.EndAction(ctx, span)
 	if err := actions_service.DeleteVariableByName(ctx, 0, ctx.Repo.Repository.ID, ctx.PathParam("variablename")); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
 
+	endActionsConfigChange(ctx, span, "variable_delete")
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -338,6 +354,9 @@ func (Action) CreateVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 
 	opt := web.GetForm[*api.CreateVariableOption](ctx)
+	span := startActionsConfigChange(ctx, "api_actions_config_change", "variable_create")
+	defer utils.EndAction(ctx, span)
+	span.SetAttributes(attribute.Int("actions_config_name_length", len(ctx.PathParam("variablename"))), attribute.Int("actions_config_value_length", len(opt.Value)))
 
 	repoID := ctx.Repo.Repository.ID
 	variableName := ctx.PathParam("variablename")
@@ -360,6 +379,7 @@ func (Action) CreateVariable(ctx *context.APIContext) {
 		return
 	}
 
+	endActionsConfigChange(ctx, span, "variable_create")
 	ctx.Status(http.StatusCreated)
 }
 
@@ -401,6 +421,9 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	opt := web.GetForm[*api.UpdateVariableOption](ctx)
+	span := startActionsConfigChange(ctx, "api_actions_config_change", "variable_update")
+	defer utils.EndAction(ctx, span)
+	span.SetAttributes(attribute.Int("actions_config_name_length", len(ctx.PathParam("variablename"))), attribute.Int("actions_config_value_length", len(opt.Value)))
 
 	v, err := actions_service.GetVariable(ctx, actions_model.FindVariablesOpts{
 		RepoID: ctx.Repo.Repository.ID,
@@ -424,6 +447,7 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 		return
 	}
 
+	endActionsConfigChange(ctx, span, "variable_update")
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -1150,6 +1174,11 @@ func ActionsDispatchWorkflow(ctx *context.APIContext) {
 
 	workflowID := ctx.PathParam("workflow_id")
 	opt := web.GetForm[*api.CreateActionWorkflowDispatch](ctx)
+	span := utils.StartAction(ctx, "api_workflow_dispatch", append(actor(ctx),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeActions})),
+		attribute.Int("workflow_ref_length_requested", len(opt.Ref)),
+		attribute.Int("workflow_inputs_requested", len(opt.Inputs)))...)
+	defer utils.EndAction(ctx, span)
 	if opt.Ref == "" {
 		ctx.APIError(http.StatusUnprocessableEntity, "ref is required parameter")
 		return
@@ -1190,6 +1219,7 @@ func ActionsDispatchWorkflow(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("workflow_run_id", runID))
 	if !ctx.FormBool("return_run_details") {
 		ctx.Status(http.StatusNoContent)
 		return
@@ -1877,7 +1907,14 @@ func DeleteActionRun(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	span := utils.StartAction(ctx, "api_workflow_run_change", append(actor(ctx),
+		attribute.String("workflow_run_change", "delete"),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeActions})))...)
+	defer utils.EndAction(ctx, span)
 	run := getCurrentRepoActionRunByID(ctx)
+	if run != nil {
+		span.SetAttributes(attribute.Int64("workflow_run_id", run.ID), attribute.Bool("workflow_run_is_done_before", run.Status.IsDone()))
+	}
 	if ctx.Written() {
 		return
 	}
@@ -1890,6 +1927,13 @@ func DeleteActionRun(ctx *context.APIContext) {
 	if err := actions_service.DeleteRun(ctx, run); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if _, err := actions_model.GetRunByRepoAndID(ctx, ctx.Repo.Repository.ID, run.ID); err == nil {
+		span.SetAttributes(attribute.Bool("workflow_run_exists_after", true))
+	} else if errors.Is(err, util.ErrNotExist) {
+		span.SetAttributes(attribute.Bool("workflow_run_exists_after", false))
+	} else {
+		logika.Fail(span, err)
 	}
 	ctx.Status(http.StatusNoContent)
 }
@@ -2193,4 +2237,32 @@ func getArtifactByPathParam(ctx *context.APIContext, repo *repo_model.Repository
 		return nil
 	}
 	return art
+}
+
+// startActionsConfigChange opens api_actions_config_change with how many of its kind the repository has before.
+func startActionsConfigChange(ctx *context.APIContext, event string, change string) trace.Span {
+	span := utils.StartAction(ctx, event, append(actor(ctx),
+		attribute.String("actions_config_change", change))...)
+	noteActionsConfigCount(ctx, span, change, "actions_config_count_before")
+	return span
+}
+
+// endActionsConfigChange records how many of its kind the repository has after the work.
+func endActionsConfigChange(ctx *context.APIContext, span trace.Span, change string) {
+	noteActionsConfigCount(ctx, span, change, "actions_config_count_after")
+}
+
+func noteActionsConfigCount(ctx *context.APIContext, span trace.Span, change, name string) {
+	var count int64
+	var err error
+	if strings.HasPrefix(change, "secret") {
+		count, err = db.Count[secret_model.Secret](ctx, &secret_model.FindSecretsOptions{RepoID: ctx.Repo.Repository.ID})
+	} else {
+		count, err = db.Count[actions_model.ActionVariable](ctx, &actions_model.FindVariablesOpts{RepoID: ctx.Repo.Repository.ID})
+	}
+	if err != nil {
+		logika.Fail(span, err)
+		return
+	}
+	span.SetAttributes(attribute.Int64(name, count))
 }

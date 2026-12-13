@@ -15,6 +15,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListLabels list all the labels of an organization
@@ -87,6 +89,13 @@ func CreateLabel(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 	form := web.GetForm[*api.CreateLabelOption](ctx)
+	span := utils.StartAction(ctx, "api_org_label_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.String("label_action", "create"),
+		attribute.String("label_name_requested", form.Name),
+		attribute.Bool("label_exclusive_requested", form.Exclusive))
+	defer utils.EndAction(ctx, span)
 	form.Color = strings.Trim(form.Color, " ")
 	color, err := label.NormalizeColor(form.Color)
 	if err != nil {
@@ -105,6 +114,11 @@ func CreateLabel(ctx *context.APIContext) {
 	if err := issues_model.NewLabel(ctx, label); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, err := issues_model.GetLabelInOrgByID(ctx, ctx.Org.Organization.ID, label.ID); err == nil {
+		span.SetAttributes(attribute.Int64("label_id", stored.ID), attribute.Int64("label_org_id", stored.OrgID),
+			attribute.String("label_name_stored", stored.Name), attribute.String("label_color_stored", stored.Color),
+			attribute.Bool("label_exclusive_stored", stored.Exclusive))
 	}
 
 	ctx.JSON(http.StatusCreated, convert.ToLabel(label, nil, ctx.Org.Organization.AsUser()))
@@ -190,6 +204,13 @@ func EditLabel(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 	form := web.GetForm[*api.EditLabelOption](ctx)
+	span := utils.StartAction(ctx, "api_org_label_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.String("label_action", "edit"),
+		attribute.Int64("label_id", ctx.PathParamInt64("id")),
+		attribute.Bool("label_archived_requested_set", form.IsArchived != nil))
+	defer utils.EndAction(ctx, span)
 	l, err := issues_model.GetLabelInOrgByID(ctx, ctx.Org.Organization.ID, ctx.PathParamInt64("id"))
 	if err != nil {
 		if issues_model.IsErrOrgLabelNotExist(err) {
@@ -200,6 +221,7 @@ func EditLabel(ctx *context.APIContext) {
 		return
 	}
 
+	was := *l
 	if form.Name != nil {
 		l.Name = *form.Name
 	}
@@ -223,6 +245,28 @@ func EditLabel(ctx *context.APIContext) {
 		return
 	}
 
+	if stored, err := issues_model.GetLabelInOrgByID(ctx, ctx.Org.Organization.ID, l.ID); err == nil {
+		unasked := 0
+		if form.Name == nil && stored.Name != was.Name {
+			unasked++
+		}
+		if form.Exclusive == nil && stored.Exclusive != was.Exclusive {
+			unasked++
+		}
+		if form.Color == nil && stored.Color != was.Color {
+			unasked++
+		}
+		if form.Description == nil && stored.Description != was.Description {
+			unasked++
+		}
+		if form.IsArchived == nil && stored.IsArchived() != was.IsArchived() {
+			unasked++
+		}
+		span.SetAttributes(attribute.Int64("label_org_id", stored.OrgID),
+			attribute.String("label_name_stored", stored.Name), attribute.String("label_color_stored", stored.Color),
+			attribute.Bool("label_archived_before", was.IsArchived()), attribute.Bool("label_archived_after", stored.IsArchived()),
+			attribute.Int("label_fields_changed_unasked", unasked))
+	}
 	ctx.JSON(http.StatusOK, convert.ToLabel(l, nil, ctx.Org.Organization.AsUser()))
 }
 

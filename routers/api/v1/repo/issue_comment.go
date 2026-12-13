@@ -7,6 +7,7 @@ package repo
 import (
 	"errors"
 	"net/http"
+	"unicode/utf8"
 
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/models/perm"
@@ -19,10 +20,14 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListIssueComments list all the comments of an issue
 func ListIssueComments(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_comments"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/comments issue issueGetComments
 	// ---
 	// summary: List all comments on an issue
@@ -106,12 +111,18 @@ func ListIssueComments(ctx *context.APIContext) {
 		apiComments[i] = convert.ToAPIComment(ctx, ctx.Repo.Repository, comments[i])
 	}
 
+	span.SetAttributes(listFacts(len(apiComments), totalCount, 0, 0)...)
+	if since == 0 && before == 0 {
+		span.SetAttributes(attribute.Int64("api_list_counter_total", int64(issue.NumComments)))
+	}
 	ctx.SetTotalCountHeader(totalCount)
 	ctx.JSON(http.StatusOK, &apiComments)
 }
 
 // ListIssueCommentsAndTimeline list all the comments and events of an issue
 func ListIssueCommentsAndTimeline(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_timeline"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/timeline issue issueGetCommentsAndTimeline
 	// ---
 	// summary: List all comments and events on an issue
@@ -199,12 +210,15 @@ func ListIssueCommentsAndTimeline(ctx *context.APIContext) {
 		}
 	}
 
+	span.SetAttributes(listFacts(len(apiComments), int64(len(apiComments)), opts.PageSize, max(opts.Page, 1))...)
 	ctx.SetTotalCountHeader(int64(len(apiComments)))
 	ctx.JSON(http.StatusOK, &apiComments)
 }
 
 // ListRepoIssueComments returns all issue-comments for a repo
 func ListRepoIssueComments(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "repo_issue_comments"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/comments issue issueGetRepoComments
 	// ---
 	// summary: List all comments in a repository
@@ -308,6 +322,7 @@ func ListRepoIssueComments(ctx *context.APIContext) {
 		apiComments[i] = convert.ToAPIComment(ctx, ctx.Repo.Repository, comments[i])
 	}
 
+	span.SetAttributes(listFacts(len(apiComments), totalCount, opts.PageSize, max(opts.Page, 1))...)
 	ctx.SetTotalCountHeader(totalCount)
 	ctx.JSON(http.StatusOK, &apiComments)
 }
@@ -353,10 +368,16 @@ func CreateIssueComment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	form := web.GetForm[*api.CreateIssueCommentOption](ctx)
+	span := utils.StartAction(ctx, "api_comment_change", issueBase(ctx,
+		attribute.String("api_comment_action", "create"),
+		attribute.Int("api_comment_body_length_requested", utf8.RuneCountInString(form.Body)))...)
+	defer utils.EndAction(ctx, span)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	span.SetAttributes(attribute.Bool("issue_is_locked", issue.IsLocked), attribute.Int64("api_object_repo_id", issue.RepoID))
 
 	if isIssueLockedForDoer(ctx, issue) {
 		return
@@ -372,11 +393,17 @@ func CreateIssueComment(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(
+		attribute.Int64("comment_id", comment.ID),
+		attribute.Int64("comment_poster_id", comment.PosterID),
+		attribute.Int("api_comment_body_length_stored", utf8.RuneCountInString(comment.Content)))
 	ctx.JSON(http.StatusCreated, convert.ToAPIComment(ctx, ctx.Repo.Repository, comment))
 }
 
 // GetIssueComment Get a comment by ID
 func GetIssueComment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_object_read", issueBase(ctx, attribute.String("api_object_kind", "issue_comment"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/comments/{id} issue issueGetComment
 	// ---
 	// summary: Get a comment
@@ -417,6 +444,12 @@ func GetIssueComment(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(
+		attribute.Int64("api_object_id", comment.ID),
+		attribute.Int64("api_object_repo_id", comment.Issue.RepoID),
+		attribute.Bool("issue_is_pull", comment.Issue.IsPull),
+		attribute.Bool("api_doer_can_read_issues_unit", ctx.Repo.Permission.CanRead(unit.TypeIssues)),
+		attribute.Bool("api_doer_can_read_pulls_unit", ctx.Repo.Permission.CanRead(unit.TypePullRequests)))
 	if !ctx.Repo.Permission.CanReadIssuesOrPulls(comment.Issue.IsPull) {
 		ctx.APIErrorNotFound()
 		return
@@ -532,11 +565,16 @@ func EditIssueCommentDeprecated(ctx *context.APIContext) {
 }
 
 func editIssueComment(ctx *context.APIContext, form api.EditIssueCommentOption) {
+	span := utils.StartAction(ctx, "api_comment_change", issueBase(ctx,
+		attribute.String("api_comment_action", "edit"),
+		attribute.Int("api_comment_body_length_requested", utf8.RuneCountInString(form.Body)))...)
+	defer utils.EndAction(ctx, span)
 	comment, err := issues_model.GetCommentWithRepoID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.SetAttributes(commentFacts(ctx, comment)...)
 	if !issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, comment.Issue, comment.PosterID, perm.AccessModeWrite) {
 		ctx.Status(http.StatusForbidden)
 		return
@@ -560,6 +598,7 @@ func editIssueComment(ctx *context.APIContext, form api.EditIssueCommentOption) 
 		}
 	}
 
+	span.SetAttributes(attribute.Int("api_comment_body_length_stored", utf8.RuneCountInString(comment.Content)))
 	ctx.JSON(http.StatusOK, convert.ToAPIComment(ctx, ctx.Repo.Repository, comment))
 }
 
@@ -636,11 +675,14 @@ func DeleteIssueCommentDeprecated(ctx *context.APIContext) {
 }
 
 func deleteIssueComment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_comment_change", issueBase(ctx, attribute.String("api_comment_action", "delete"))...)
+	defer utils.EndAction(ctx, span)
 	comment, err := issues_model.GetCommentWithRepoID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.SetAttributes(commentFacts(ctx, comment)...)
 	if !issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, comment.Issue, comment.PosterID, perm.AccessModeWrite) {
 		ctx.Status(http.StatusForbidden)
 		return
@@ -654,6 +696,11 @@ func deleteIssueComment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	remaining := int64(0)
+	if _, err := issues_model.GetCommentByID(ctx, comment.ID); err == nil {
+		remaining = 1
+	}
+	span.SetAttributes(attribute.Int64("comment_rows_remaining", remaining))
 
 	ctx.Status(http.StatusNoContent)
 }

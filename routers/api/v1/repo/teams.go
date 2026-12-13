@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"gitea.dev/models/organization"
 	access_model "gitea.dev/models/perm/access"
+	"gitea.dev/modules/util"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	repo_service "gitea.dev/services/repository"
@@ -189,6 +193,13 @@ func DeleteTeam(ctx *context.APIContext) {
 }
 
 func changeRepoTeam(ctx *context.APIContext, add bool) {
+	span := utils.StartAction(ctx, "api_repo_team_change", append(actor(ctx),
+		attribute.String("team_change", util.Iif(add, "add", "remove")),
+		attribute.Bool("repo_owner_is_org", ctx.Repo.Owner.IsOrganization()),
+		attribute.Int64("repo_owner_user_id", ctx.Repo.Repository.OwnerID),
+		attribute.Bool("doer_can_manage_collaborator_teams", access_model.CanDoerManageOrgRepoCollaboratorTeam(ctx, ctx.Repo.Repository, &ctx.Repo.Permission)))...)
+	defer utils.EndAction(ctx, span)
+
 	if !canChangeOrgRepoTeam(ctx) {
 		return
 	}
@@ -199,6 +210,9 @@ func changeRepoTeam(ctx *context.APIContext, add bool) {
 	}
 
 	repoHasTeam := repo_service.HasRepository(ctx, team, ctx.Repo.Repository.ID)
+	span.SetAttributes(attribute.Int64("team_id", team.ID),
+		attribute.Int64("team_org_id", team.OrgID),
+		attribute.Bool("team_has_repo_before", repoHasTeam))
 	var err error
 	if add {
 		if repoHasTeam {
@@ -218,6 +232,7 @@ func changeRepoTeam(ctx *context.APIContext, add bool) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("team_has_repo_after", repo_service.HasRepository(ctx, team, ctx.Repo.Repository.ID)))
 	ctx.Status(http.StatusNoContent)
 }
 

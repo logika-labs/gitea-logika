@@ -16,15 +16,21 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	attachment_service "gitea.dev/services/attachment"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // GetIssueCommentAttachment gets a single attachment of the comment
 func GetIssueCommentAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "comment"), attribute.String("api_attachment_action", "get"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/comments/{id}/assets/{attachment_id} issue issueGetIssueCommentAttachment
 	// ---
 	// summary: Get a comment attachment
@@ -63,7 +69,8 @@ func GetIssueCommentAttachment(ctx *context.APIContext) {
 	if comment == nil {
 		return
 	}
-	attachment := getIssueCommentAttachmentSafeRead(ctx, comment)
+	span.SetAttributes(commentFacts(ctx, comment)...)
+	attachment := getIssueCommentAttachmentSafeRead(ctx, comment, span)
 	if attachment == nil {
 		return
 	}
@@ -78,6 +85,8 @@ func GetIssueCommentAttachment(ctx *context.APIContext) {
 
 // ListIssueCommentAttachments lists all attachments of the comment
 func ListIssueCommentAttachments(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "comment_attachments"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/comments/{id}/assets issue issueListIssueCommentAttachments
 	// ---
 	// summary: List comment's attachments
@@ -115,11 +124,18 @@ func ListIssueCommentAttachments(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("api_object_repo_id", comment.Issue.RepoID))
+	span.SetAttributes(listFacts(len(comment.Attachments), -1, 0, 0)...)
+	if rows, err := repo_model.GetAttachmentsByCommentID(ctx, comment.ID); err == nil {
+		span.SetAttributes(attribute.Int64("api_list_counter_total", int64(len(rows))))
+	}
 	ctx.JSON(http.StatusOK, convert.ToAPIAttachments(ctx, ctx.Repo.Repository, comment.Attachments))
 }
 
 // CreateIssueCommentAttachment creates an attachment and saves the given file
 func CreateIssueCommentAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "comment"), attribute.String("api_attachment_action", "create"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation POST /repos/{owner}/{repo}/issues/comments/{id}/assets issue issueCreateIssueCommentAttachment
 	// ---
 	// summary: Create a comment attachment
@@ -175,8 +191,9 @@ func CreateIssueCommentAttachment(ctx *context.APIContext) {
 	if comment == nil {
 		return
 	}
+	span.SetAttributes(commentFacts(ctx, comment)...)
 
-	if !canUserWriteIssueCommentAttachment(ctx, comment) {
+	if !canUserWriteIssueCommentAttachment(ctx, comment, span) {
 		return
 	}
 
@@ -212,6 +229,8 @@ func CreateIssueCommentAttachment(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attachmentFacts(attachment)...)
+	span.SetAttributes(attribute.Int64("attachment_size_declared", header.Size))
 	if err := comment.LoadAttachments(ctx); err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -231,6 +250,8 @@ func CreateIssueCommentAttachment(ctx *context.APIContext) {
 
 // EditIssueCommentAttachment updates the given attachment
 func EditIssueCommentAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "comment"), attribute.String("api_attachment_action", "edit"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation PATCH /repos/{owner}/{repo}/issues/comments/{id}/assets/{attachment_id} issue issueEditIssueCommentAttachment
 	// ---
 	// summary: Edit a comment attachment
@@ -274,12 +295,14 @@ func EditIssueCommentAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
-	attach := getIssueCommentAttachmentSafeWrite(ctx)
+	attach := getIssueCommentAttachmentSafeWrite(ctx, span)
 	if attach == nil {
 		return
 	}
 
 	form := web.GetForm[*api.EditAttachmentOptions](ctx)
+	span.SetAttributes(attribute.Int("api_attachment_name_length_requested", runeLen(form.Name)),
+		attribute.Int("api_attachment_name_length_before", runeLen(attach.Name)))
 	if form.Name != "" {
 		attach.Name = form.Name
 	}
@@ -292,11 +315,14 @@ func EditIssueCommentAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Int("api_attachment_name_length_stored", runeLen(attach.Name)))
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attach))
 }
 
 // DeleteIssueCommentAttachment delete a given attachment
 func DeleteIssueCommentAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "comment"), attribute.String("api_attachment_action", "delete"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /repos/{owner}/{repo}/issues/comments/{id}/assets/{attachment_id} issue issueDeleteIssueCommentAttachment
 	// ---
 	// summary: Delete a comment attachment
@@ -332,7 +358,7 @@ func DeleteIssueCommentAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
-	attach := getIssueCommentAttachmentSafeWrite(ctx)
+	attach := getIssueCommentAttachmentSafeWrite(ctx, span)
 	if attach == nil {
 		return
 	}
@@ -341,6 +367,11 @@ func DeleteIssueCommentAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	remaining := int64(0)
+	if _, err := repo_model.GetAttachmentByID(ctx, attach.ID); err == nil {
+		remaining = 1
+	}
+	span.SetAttributes(attribute.Int64("api_attachment_rows_remaining", remaining))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -360,18 +391,20 @@ func getIssueCommentSafe(ctx *context.APIContext) *issues_model.Comment {
 	return comment
 }
 
-func getIssueCommentAttachmentSafeWrite(ctx *context.APIContext) *repo_model.Attachment {
+func getIssueCommentAttachmentSafeWrite(ctx *context.APIContext, span trace.Span) *repo_model.Attachment {
 	comment := getIssueCommentSafe(ctx)
 	if comment == nil {
 		return nil
 	}
-	if !canUserWriteIssueCommentAttachment(ctx, comment) {
+	span.SetAttributes(commentFacts(ctx, comment)...)
+	if !canUserWriteIssueCommentAttachment(ctx, comment, span) {
 		return nil
 	}
-	return getIssueCommentAttachmentSafeRead(ctx, comment)
+	return getIssueCommentAttachmentSafeRead(ctx, comment, span)
 }
 
-func canUserWriteIssueCommentAttachment(ctx *context.APIContext, comment *issues_model.Comment) bool {
+func canUserWriteIssueCommentAttachment(ctx *context.APIContext, comment *issues_model.Comment, span trace.Span) bool {
+	span.SetAttributes(attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()))
 	canEditComment := issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, comment.Issue, comment.PosterID, perm.AccessModeWrite)
 	if !canEditComment {
 		ctx.APIError(http.StatusForbidden, "user should have permission to edit comment")
@@ -381,12 +414,13 @@ func canUserWriteIssueCommentAttachment(ctx *context.APIContext, comment *issues
 	return true
 }
 
-func getIssueCommentAttachmentSafeRead(ctx *context.APIContext, comment *issues_model.Comment) *repo_model.Attachment {
+func getIssueCommentAttachmentSafeRead(ctx *context.APIContext, comment *issues_model.Comment, span trace.Span) *repo_model.Attachment {
 	attachment, err := repo_model.GetAttachmentByID(ctx, ctx.PathParamInt64("attachment_id"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	span.SetAttributes(attachmentFacts(attachment)...)
 	if !attachmentBelongsToRepoOrComment(ctx, attachment, comment) {
 		return nil
 	}

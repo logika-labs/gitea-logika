@@ -6,14 +6,20 @@ package repo
 import (
 	"encoding/base64"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"net/http"
 	"net/url"
 
+	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	notify_service "gitea.dev/services/notify"
@@ -55,6 +61,10 @@ func NewWikiPage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	form := web.GetForm[*api.CreateWikiPageOptions](ctx)
+	span := utils.StartAction(ctx, "api_wiki_change", append(actor(ctx),
+		attribute.String("wiki_change", "create"),
+		attribute.Bool("doer_can_write_wiki", ctx.IsUserRepoWriter([]unit.Type{unit.TypeWiki})))...)
+	defer utils.EndAction(ctx, span)
 	wikiName := wiki_service.UserTitleToWebPath("", form.Title)
 
 	if len(form.Message) == 0 {
@@ -67,6 +77,7 @@ func NewWikiPage(ctx *context.APIContext) {
 		return
 	}
 	form.ContentBase64 = string(content)
+	span.SetAttributes(attribute.Int("wiki_page_content_length_requested", len(content)))
 
 	if err := wiki_service.AddWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, wikiName, form.ContentBase64, form.Message); err != nil {
 		if repo_model.IsErrWikiReservedName(err) {
@@ -80,6 +91,7 @@ func NewWikiPage(ctx *context.APIContext) {
 	}
 
 	wikiPage := getWikiPage(ctx, wikiName)
+	noteWikiPage(span, wikiPage)
 
 	if !ctx.Written() {
 		notify_service.NewWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, string(wikiName), form.Message)
@@ -128,6 +140,10 @@ func EditWikiPage(ctx *context.APIContext) {
 
 	form := web.GetForm[*api.CreateWikiPageOptions](ctx)
 
+	span := utils.StartAction(ctx, "api_wiki_change", append(actor(ctx),
+		attribute.String("wiki_change", "edit"),
+		attribute.Bool("doer_can_write_wiki", ctx.IsUserRepoWriter([]unit.Type{unit.TypeWiki})))...)
+	defer utils.EndAction(ctx, span)
 	oldWikiName := wiki_service.WebPathFromRequest(ctx.PathParamRaw("pageName"))
 	newWikiName := wiki_service.UserTitleToWebPath("", form.Title)
 
@@ -145,6 +161,7 @@ func EditWikiPage(ctx *context.APIContext) {
 		return
 	}
 	form.ContentBase64 = string(content)
+	span.SetAttributes(attribute.Int("wiki_page_content_length_requested", len(content)))
 
 	if err := wiki_service.EditWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, oldWikiName, newWikiName, form.ContentBase64, form.Message); err != nil {
 		ctx.APIErrorInternal(err)
@@ -152,6 +169,7 @@ func EditWikiPage(ctx *context.APIContext) {
 	}
 
 	wikiPage := getWikiPage(ctx, newWikiName)
+	noteWikiPage(span, wikiPage)
 
 	if !ctx.Written() {
 		notify_service.EditWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, string(newWikiName), form.Message)
@@ -234,6 +252,10 @@ func DeleteWikiPage(ctx *context.APIContext) {
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
 
+	span := utils.StartAction(ctx, "api_wiki_change", append(actor(ctx),
+		attribute.String("wiki_change", "delete"),
+		attribute.Bool("doer_can_write_wiki", ctx.IsUserRepoWriter([]unit.Type{unit.TypeWiki})))...)
+	defer utils.EndAction(ctx, span)
 	wikiName := wiki_service.WebPathFromRequest(ctx.PathParamRaw("pageName"))
 
 	if err := wiki_service.DeleteWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, wikiName); err != nil {
@@ -323,6 +345,7 @@ func ListWikiPages(ctx *context.APIContext) {
 
 	ctx.SetLinkHeader(int64(len(entries)), limit)
 	ctx.SetTotalCountHeader(int64(len(entries)))
+	listed(ctx, "api_repo_list", "wiki_pages", db.ListOptions{Page: page, PageSize: limit}, int64(len(entries)), len(pages))
 	ctx.JSON(http.StatusOK, pages)
 }
 
@@ -505,4 +528,17 @@ func wikiContentsByName(ctx *context.APIContext, wikiRepo *git.Repository, commi
 		return "", ""
 	}
 	return wikiContentsByEntry(ctx, wikiRepo, entry), gitFilename
+}
+
+// noteWikiPage records the size of the page content the response carries.
+func noteWikiPage(span trace.Span, page *api.WikiPage) {
+	if page == nil {
+		return
+	}
+	content, err := base64.StdEncoding.DecodeString(page.ContentBase64)
+	if err != nil {
+		logika.Fail(span, err)
+		return
+	}
+	span.SetAttributes(attribute.Int("wiki_page_content_length_returned", len(content)))
 }

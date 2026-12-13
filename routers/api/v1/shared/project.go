@@ -25,6 +25,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	project_service "gitea.dev/services/projects"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // projectScope identifies whose projects a route operates on. Exactly one of Repo /
@@ -303,6 +305,8 @@ func ListProjects(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_list", scope, attribute.String("project_state_requested", ctx.FormTrim("state")))
+	defer utils.EndAction(ctx, span)
 	listOptions := utils.GetListOptions(ctx)
 	projects, count, err := db.FindAndCount[project_model.Project](ctx, project_model.SearchOptions{
 		ListOptions: listOptions,
@@ -319,6 +323,18 @@ func ListProjects(ctx *context.APIContext) {
 
 	// attach first, else LoadOwner re-queries the owner this scope already holds, per project
 	scope.attach(projects...)
+	outside, wrongState := 0, 0
+	closedFilter := common.ParseIssueFilterStateIsClosed(ctx.FormTrim("state"))
+	for _, p := range projects {
+		if p.RepoID != scope.repoID() || (scope.Repo == nil && p.OwnerID != scope.ownerID()) {
+			outside++
+		}
+		if closedFilter.Has() && p.IsClosed != closedFilter.Value() {
+			wrongState++
+		}
+	}
+	span.SetAttributes(attribute.Int("projects_listed", len(projects)), attribute.Int64("projects_total", count),
+		attribute.Int("projects_listed_outside_scope", outside), attribute.Int("projects_listed_violating_state", wrongState))
 	if err := project_service.LoadIssueNumbersForProjects(ctx, projects, ctx.Doer); err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -488,6 +504,9 @@ func CreateProject(ctx *context.APIContext) {
 
 	scope := projectScopeFromContext(ctx)
 	form := web.GetForm[*api.CreateProjectOption](ctx)
+	span := startProject(ctx, "api_project_change", scope, attribute.String("project_action", "create"),
+		attribute.String("project_title_requested", form.Title))
+	defer utils.EndAction(ctx, span)
 
 	templateType, err := convert.ProjectTemplateTypeFromString(form.TemplateType)
 	if err != nil {
@@ -513,6 +532,11 @@ func CreateProject(ctx *context.APIContext) {
 	if err := project_model.NewProject(ctx, project); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, err := project_model.GetProjectByID(ctx, project.ID); err == nil {
+		span.SetAttributes(attribute.Int64("project_id", stored.ID), attribute.Int64("project_repo_id_stored", stored.RepoID),
+			attribute.Int64("project_owner_id_stored", stored.OwnerID), attribute.String("project_title_stored", stored.Title),
+			attribute.Int64("project_creator_id_stored", stored.CreatorID))
 	}
 	audit.Record(ctx, audit_model.ProjectCreate, scope.auditScope(), "project", project.Title, "project_id", project.ID)
 
@@ -623,6 +647,13 @@ func EditProject(ctx *context.APIContext) {
 	}
 
 	form := web.GetForm[*api.EditProjectOption](ctx)
+	before := *project
+	span := startProject(ctx, "api_project_change", scope, attribute.String("project_action", "edit"),
+		attribute.Int64("project_id", project.ID), attribute.Bool("project_closed_before", before.IsClosed))
+	defer utils.EndAction(ctx, span)
+	if form.State != nil {
+		span.SetAttributes(attribute.String("project_state_requested", string(*form.State)))
+	}
 	opts := project_service.UpdateProjectOptions{
 		Title:       optional.FromPtr(form.Title),
 		Description: optional.FromPtr(form.Description),
@@ -649,6 +680,24 @@ func EditProject(ctx *context.APIContext) {
 	if err := project_service.UpdateProject(ctx, project, opts); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, err := project_model.GetProjectByID(ctx, project.ID); err == nil {
+		unasked := 0
+		if form.Title == nil && stored.Title != before.Title {
+			unasked++
+		}
+		if form.Description == nil && stored.Description != before.Description {
+			unasked++
+		}
+		if form.CardType == nil && stored.CardType != before.CardType {
+			unasked++
+		}
+		if form.State == nil && stored.IsClosed != before.IsClosed {
+			unasked++
+		}
+		span.SetAttributes(attribute.Bool("project_closed_after", stored.IsClosed),
+			attribute.Int64("project_repo_id_stored", stored.RepoID), attribute.Int64("project_owner_id_stored", stored.OwnerID),
+			attribute.Int("project_fields_changed_unasked", unasked))
 	}
 	audit.Record(ctx, audit_model.ProjectUpdate, scope.auditScope(), "project", project.Title, "project_id", project.ID)
 
@@ -726,14 +775,20 @@ func DeleteProject(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_change", scope, attribute.String("project_action", "delete"))
+	defer utils.EndAction(ctx, span)
 	project := scope.findProject(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_id", project.ID))
 	if err := project_model.DeleteProjectByID(ctx, project.ID); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_rows_after", countProjectRows(ctx, new(project_model.Project), "id", project.ID)),
+		attribute.Int64("project_columns_after", countProjectRows(ctx, new(project_model.Column), "project_id", project.ID)),
+		attribute.Int64("project_issue_rows_after", countProjectRows(ctx, new(project_model.ProjectIssue), "project_id", project.ID)))
 	audit.Record(ctx, audit_model.ProjectDelete, scope.auditScope(), "project", project.Title, "project_id", project.ID)
 	ctx.Status(http.StatusNoContent)
 }
@@ -956,12 +1011,16 @@ func CreateProjectColumn(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	project := projectScopeFromContext(ctx).findOpenProject(ctx)
+	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_column_change", scope, attribute.String("project_column_action", "create"))
+	defer utils.EndAction(ctx, span)
+	project := scope.findOpenProject(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	form := web.GetForm[*api.CreateProjectColumnOption](ctx)
+	span.SetAttributes(attribute.Int64("project_id", project.ID), attribute.String("project_column_title_requested", form.Title))
 	column := &project_model.Column{
 		Title:     form.Title,
 		Color:     form.Color,
@@ -971,6 +1030,10 @@ func CreateProjectColumn(ctx *context.APIContext) {
 	if err := project_model.NewColumn(ctx, column); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if stored, err := project_model.GetColumn(ctx, column.ID); err == nil {
+		span.SetAttributes(attribute.Int64("project_column_id", stored.ID), attribute.Int64("project_column_project_id_stored", stored.ProjectID),
+			attribute.String("project_column_title_stored", stored.Title), attribute.Int64("project_column_creator_id_stored", stored.CreatorID))
 	}
 	ctx.JSON(http.StatusCreated, convert.ToProjectColumn(ctx, column, ctx.Doer))
 }
@@ -1190,10 +1253,15 @@ func EditProjectColumn(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	_, column := projectScopeFromContext(ctx).findOpenColumn(ctx)
+	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_column_change", scope, attribute.String("project_column_action", "edit"))
+	defer utils.EndAction(ctx, span)
+	project, column := scope.findOpenColumn(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_id", project.ID), attribute.Int64("project_column_id", column.ID))
+	before := *column
 
 	form := web.GetForm[*api.EditProjectColumnOption](ctx)
 	if form.Title != nil {
@@ -1213,6 +1281,23 @@ func EditProjectColumn(ctx *context.APIContext) {
 	if err := project_model.UpdateColumn(ctx, column); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if stored, err := project_model.GetColumn(ctx, column.ID); err == nil {
+		unasked := 0
+		if form.Title == nil && stored.Title != before.Title {
+			unasked++
+		}
+		if form.Color == nil && stored.Color != before.Color {
+			unasked++
+		}
+		if form.Sorting == nil && stored.Sorting != before.Sorting {
+			unasked++
+		}
+		if stored.Default != before.Default {
+			unasked++
+		}
+		span.SetAttributes(attribute.Int64("project_column_project_id_stored", stored.ProjectID),
+			attribute.Int("project_column_fields_changed_unasked", unasked))
 	}
 	ctx.JSON(http.StatusOK, convert.ToProjectColumn(ctx, column, ctx.Doer))
 }
@@ -1316,14 +1401,22 @@ func DeleteProjectColumn(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	_, column := projectScopeFromContext(ctx).findOpenColumn(ctx)
+	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_change", scope, attribute.String("project_action", "delete_column"))
+	defer utils.EndAction(ctx, span)
+	project, column := scope.findOpenColumn(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_id", project.ID),
+		attribute.Int64("project_issue_rows_before", countProjectRows(ctx, new(project_model.ProjectIssue), "project_id", project.ID)),
+		attribute.Bool("project_column_is_default", column.Default))
 	if err := project_model.DeleteColumnByID(ctx, column.ID); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_column_rows_after", countProjectRows(ctx, new(project_model.Column), "id", column.ID)),
+		attribute.Int64("project_issue_rows_after", countProjectRows(ctx, new(project_model.ProjectIssue), "project_id", project.ID)))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -1420,13 +1513,28 @@ func SetDefaultProjectColumn(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	project, column := projectScopeFromContext(ctx).findOpenColumn(ctx)
+	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_column_change", scope, attribute.String("project_column_action", "set_default"))
+	defer utils.EndAction(ctx, span)
+	project, column := scope.findOpenColumn(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_id", project.ID), attribute.Int64("project_column_id", column.ID))
 	if err := project_model.SetDefaultColumn(ctx, project.ID, column.ID); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if columns, err := project_model.GetColumns(ctx, project.ID, db.ListOptionsAll); err == nil {
+		defaults := 0
+		isDefault := false
+		for _, c := range columns {
+			if c.Default {
+				defaults++
+				isDefault = isDefault || c.ID == column.ID
+			}
+		}
+		span.SetAttributes(attribute.Int("project_default_columns_after", defaults), attribute.Bool("project_column_is_default_after", isDefault))
 	}
 	ctx.Status(http.StatusNoContent)
 }
@@ -1530,10 +1638,14 @@ func MoveProjectColumns(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
-	project := projectScopeFromContext(ctx).findOpenProject(ctx)
+	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_column_change", scope, attribute.String("project_column_action", "move"))
+	defer utils.EndAction(ctx, span)
+	project := scope.findOpenProject(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_id", project.ID))
 
 	form := web.GetForm[*api.MoveProjectColumnsOption](ctx)
 	columns, err := project_model.GetColumns(ctx, project.ID, db.ListOptionsAll)
@@ -1554,6 +1666,20 @@ func MoveProjectColumns(ctx *context.APIContext) {
 	if err := project_model.MoveColumnsOnProject(ctx, project, sortedColumnIDs); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if after, err := project_model.GetColumns(ctx, project.ID, db.ListOptionsAll); err == nil {
+		position := make(map[int64]int, len(form.ColumnIDs))
+		for i, id := range form.ColumnIDs {
+			position[id] = i
+		}
+		outOfOrder := 0
+		for _, c := range after {
+			if int(c.Sorting) != position[c.ID] {
+				outOfOrder++
+			}
+		}
+		span.SetAttributes(attribute.Int("project_columns_requested", len(form.ColumnIDs)), attribute.Int("project_columns_stored", len(after)),
+			attribute.Int("project_columns_out_of_order", outOfOrder))
 	}
 	ctx.Status(http.StatusNoContent)
 }
@@ -1671,16 +1797,18 @@ func ListProjectColumnIssues(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 
 	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_column_issue_list", scope)
+	defer utils.EndAction(ctx, span)
 	project, column := scope.findColumn(ctx)
 	if ctx.Written() {
 		return
 	}
-
 	issueIDs, err := project_model.GetColumnIssueIDs(ctx, column)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("project_id", project.ID), attribute.Int("column_issue_ids", len(issueIDs)))
 	if len(issueIDs) == 0 {
 		ctx.SetTotalCountHeader(0)
 		ctx.JSON(http.StatusOK, []*api.Issue{})
@@ -1719,6 +1847,14 @@ func ListProjectColumnIssues(ctx *context.APIContext) {
 		return
 	}
 
+	outside := 0
+	for _, issue := range issues {
+		if scope.Repo != nil && issue.RepoID != scope.Repo.ID {
+			outside++
+		}
+	}
+	span.SetAttributes(attribute.Int("issues_listed", len(issues)), attribute.Int64("issues_total", count),
+		attribute.Int("issues_listed_outside_scope", outside))
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, convert.ToAPIIssueList(ctx, ctx.Doer, issues))
@@ -1845,14 +1981,19 @@ func AddIssueToProjectColumn(ctx *context.APIContext) {
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
 
-	column, issue := projectScopeFromContext(ctx).findColumnIssue(ctx)
+	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_issue_change", scope, attribute.String("project_issue_action", "add"))
+	defer utils.EndAction(ctx, span)
+	column, issue := scope.findColumnIssue(ctx)
 	if ctx.Written() {
 		return
 	}
+	recordProjectIssue(ctx, span, column, issue)
 	if err := project_service.AddIssueToColumn(ctx, ctx.Doer, issue, column); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	recordIssueInColumnAfter(ctx, span, column, issue)
 	ctx.Status(http.StatusCreated)
 }
 
@@ -1968,14 +2109,19 @@ func RemoveIssueFromProjectColumn(ctx *context.APIContext) {
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
 
-	column, issue := projectScopeFromContext(ctx).findColumnIssue(ctx)
+	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_issue_change", scope, attribute.String("project_issue_action", "remove"))
+	defer utils.EndAction(ctx, span)
+	column, issue := scope.findColumnIssue(ctx)
 	if ctx.Written() {
 		return
 	}
+	recordProjectIssue(ctx, span, column, issue)
 	if err := project_service.RemoveIssueFromColumn(ctx, ctx.Doer, issue, column); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	recordIssueInColumnAfter(ctx, span, column, issue)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -2098,11 +2244,12 @@ func MoveProjectIssue(ctx *context.APIContext) {
 	//     "$ref": "#/responses/repoArchivedError"
 
 	scope := projectScopeFromContext(ctx)
+	span := startProject(ctx, "api_project_issue_change", scope, attribute.String("project_issue_action", "move"))
+	defer utils.EndAction(ctx, span)
 	project := scope.findOpenProject(ctx)
 	if ctx.Written() {
 		return
 	}
-
 	form := web.GetForm[*api.MoveProjectIssueOption](ctx)
 	column, err := project_model.GetColumnByIDAndProjectID(ctx, form.ColumnID, project.ID)
 	if err != nil {
@@ -2118,10 +2265,11 @@ func MoveProjectIssue(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
-
+	recordProjectIssue(ctx, span, column, issue)
 	if err := project_service.MoveIssueToColumn(ctx, ctx.Doer, issue, column, optional.FromPtr(form.Sorting)); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	recordIssueInColumnAfter(ctx, span, column, issue)
 	ctx.Status(http.StatusNoContent)
 }

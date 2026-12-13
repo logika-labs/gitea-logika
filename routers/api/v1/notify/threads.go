@@ -10,9 +10,12 @@ import (
 	activities_model "gitea.dev/models/activities"
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/notifications"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetThread get notification by ID
@@ -89,6 +92,12 @@ func ReadThread(ctx *context.APIContext) {
 		targetStatus = activities_model.NotificationStatusRead
 	}
 
+	span := utils.StartAction(ctx, "api_notification_read",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("notification_scope", "thread"),
+		attribute.Bool("last_read_at_requested", false))
+	defer utils.EndAction(ctx, span)
+	span.SetAttributes(toStatusAttributes(ctx)...)
 	notif, err := notifications.SetNotificationStatus(ctx, n.ID, ctx.Doer, targetStatus)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -102,6 +111,11 @@ func ReadThread(ctx *context.APIContext) {
 }
 
 func getThread(ctx *context.APIContext) *activities_model.Notification {
+	span := utils.StartAction(ctx, "api_notification_thread_access",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("notification_id", ctx.PathParamInt64("id")))
+	defer utils.EndAction(ctx, span)
 	n, err := activities_model.GetNotificationByID(ctx, ctx.PathParamInt64("id"))
 	if err != nil {
 		if db.IsErrNotExist(err) {
@@ -111,6 +125,7 @@ func getThread(ctx *context.APIContext) *activities_model.Notification {
 		}
 		return nil
 	}
+	span.SetAttributes(attribute.Int64("notification_owner_id", n.UserID))
 	if n.UserID != ctx.Doer.ID && !ctx.Doer.IsAdmin {
 		ctx.APIError(http.StatusForbidden, fmt.Sprintf("only user itself and admin are allowed to read/change this thread %d", n.ID))
 		return nil

@@ -213,6 +213,13 @@ func CreateTeam(ctx *context.APIContext) {
 	//   "422":
 	//     "$ref": "#/responses/validationError"
 	form := web.GetForm[*api.CreateTeamOption](ctx)
+	span := utils.StartAction(ctx, "api_team_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.String("team_action", "create"),
+		attribute.String("team_permission_requested", string(form.Permission)),
+		attribute.Int("team_units_requested", len(form.Units)+len(form.UnitsMap)))
+	defer utils.EndAction(ctx, span)
 	team := &organization.Team{
 		OrgID:                   ctx.Org.Organization.ID,
 		Name:                    form.Name,
@@ -236,6 +243,10 @@ func CreateTeam(ctx *context.APIContext) {
 		return
 	}
 
+	if stored, getErr := organization.GetTeamByID(ctx, team.ID); getErr == nil {
+		span.SetAttributes(attribute.Int64("team_id", stored.ID), attribute.Int64("team_org_id", stored.OrgID),
+			attribute.Int("team_access_mode_after", int(stored.AccessMode)), attribute.String("team_name_after", stored.Name))
+	}
 	apiTeam, err := convert.ToTeam(ctx, team, true)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -271,10 +282,23 @@ func EditTeam(ctx *context.APIContext) {
 
 	form := web.GetForm[*api.EditTeamOption](ctx)
 	team := ctx.Org.Team
+	span := utils.StartAction(ctx, "api_team_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("team_id", team.ID),
+		attribute.String("team_action", "edit"),
+		attribute.Bool("team_is_owner_team", team.IsOwnerTeam()),
+		attribute.String("team_permission_requested", string(form.Permission)),
+		attribute.Int("team_units_requested", len(form.Units)+len(form.UnitsMap)),
+		attribute.String("team_name_before", team.Name),
+		attribute.Int("team_access_mode_before", int(team.AccessMode)),
+		attribute.Bool("team_includes_all_repositories_before", team.IncludesAllRepositories))
+	defer utils.EndAction(ctx, span)
 	if err := team.LoadUnits(ctx); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	was := *team
 
 	if form.CanCreateOrgRepo != nil {
 		team.CanCreateOrgRepo = team.IsOwnerTeam() || *form.CanCreateOrgRepo
@@ -318,6 +342,28 @@ func EditTeam(ctx *context.APIContext) {
 		return
 	}
 
+	if stored, getErr := organization.GetTeamByID(ctx, team.ID); getErr == nil {
+		unasked := 0
+		if len(form.Name) == 0 && stored.Name != was.Name {
+			unasked++
+		}
+		if form.Description == nil && stored.Description != was.Description {
+			unasked++
+		}
+		if form.CanCreateOrgRepo == nil && stored.CanCreateOrgRepo != was.CanCreateOrgRepo {
+			unasked++
+		}
+		if form.IncludesAllRepositories == nil && stored.IncludesAllRepositories != was.IncludesAllRepositories {
+			unasked++
+		}
+		if form.Permission == "" && len(form.Units) == 0 && len(form.UnitsMap) == 0 && stored.AccessMode != was.AccessMode {
+			unasked++
+		}
+		span.SetAttributes(attribute.Int64("team_org_id", stored.OrgID), attribute.String("team_name_after", stored.Name),
+			attribute.Int("team_access_mode_after", int(stored.AccessMode)),
+			attribute.Bool("team_includes_all_repositories_after", stored.IncludesAllRepositories),
+			attribute.Int("team_fields_changed_unasked", unasked))
+	}
 	apiTeam, err := convert.ToTeam(ctx, team)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -649,12 +695,23 @@ func GetTeamRepo(ctx *context.APIContext) {
 	}
 
 	// A public-only token must not confirm the existence of a private repo.
+	span := utils.StartAction(ctx, "api_team_repo_read",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Int64("org_id", ctx.Org.Team.OrgID),
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.Bool("doer_has_any_repo_unit_access", permission.HasAnyUnitAccessOrPublicAccess()),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin))
+	defer utils.EndAction(ctx, span)
 	if !ctx.TokenCanAccessRepo(repo) {
 		ctx.APIErrorNotFound()
 		return
 	}
 
-	if !organization.HasTeamRepo(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, repo.ID) {
+	hasTeamRepo := organization.HasTeamRepo(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, repo.ID)
+	span.SetAttributes(attribute.Bool("team_has_repo", hasTeamRepo))
+	if !hasTeamRepo {
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -729,6 +786,18 @@ func AddTeamRepository(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	_ = repo.LoadOwner(ctx)
+	span := utils.StartAction(ctx, "api_team_repo_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("team_repo_action", "add"),
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+		attribute.Int64("team_org_id", ctx.Org.Team.OrgID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("repo_owner_id", repo.OwnerID),
+		attribute.Bool("doer_is_repo_owner_level", perm.IsOwner()),
+		attribute.Bool("doer_is_repo_admin", perm.IsAdmin()),
+		attribute.Bool("repo_owner_lets_admins_change_team_access", repo.Owner != nil && repo.Owner.RepoAdminChangeTeamAccess))
+	defer utils.EndAction(ctx, span)
 	if !canManageRepoCollaboratorTeam(ctx, repo, perm) {
 		return
 	}
@@ -736,6 +805,7 @@ func AddTeamRepository(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("team_has_repo_after", organization.HasTeamRepo(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, repo.ID)))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -777,6 +847,18 @@ func RemoveTeamRepository(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	_ = repo.LoadOwner(ctx)
+	span := utils.StartAction(ctx, "api_team_repo_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("team_repo_action", "remove"),
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+		attribute.Int64("team_org_id", ctx.Org.Team.OrgID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("repo_owner_id", repo.OwnerID),
+		attribute.Bool("doer_is_repo_owner_level", perm.IsOwner()),
+		attribute.Bool("doer_is_repo_admin", perm.IsAdmin()),
+		attribute.Bool("repo_owner_lets_admins_change_team_access", repo.Owner != nil && repo.Owner.RepoAdminChangeTeamAccess))
+	defer utils.EndAction(ctx, span)
 	if !canManageRepoCollaboratorTeam(ctx, repo, perm) {
 		return
 	}
@@ -784,6 +866,7 @@ func RemoveTeamRepository(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("team_has_repo_after", organization.HasTeamRepo(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, repo.ID)))
 	ctx.Status(http.StatusNoContent)
 }
 

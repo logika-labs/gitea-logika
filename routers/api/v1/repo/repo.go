@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"net/http"
 	"slices"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/markup"
 	"gitea.dev/modules/optional"
 	repo_module "gitea.dev/modules/repository"
@@ -203,7 +205,14 @@ func Search(ctx *context.APIContext) {
 	}
 
 	results := make([]*api.Repository, len(repos))
+	privateReturned, ownerMismatched := 0, 0
 	for i, repo := range repos {
+		if repo.IsPrivate {
+			privateReturned++
+		}
+		if opts.OwnerID != 0 && repo.OwnerID != opts.OwnerID {
+			ownerMismatched++
+		}
 		if err = repo.LoadOwner(ctx); err != nil {
 			ctx.JSON(http.StatusInternalServerError, api.SearchError{
 				OK:    false,
@@ -222,6 +231,12 @@ func Search(ctx *context.APIContext) {
 	}
 	ctx.SetLinkHeader(count, opts.PageSize)
 	ctx.SetTotalCountHeader(count)
+	listed(ctx, "api_repo_list", "repo_search", opts.ListOptions, count, len(results),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Int("repo_list_private_returned", privateReturned),
+		attribute.Bool("repo_list_public_only", ctx.PublicOnly),
+		attribute.Int64("repo_list_owner_filter", opts.OwnerID),
+		attribute.Int("repo_list_owner_mismatched", ownerMismatched))
 	ctx.JSON(http.StatusOK, api.SearchResults{
 		OK:   true,
 		Data: results,
@@ -230,6 +245,16 @@ func Search(ctx *context.APIContext) {
 
 // CreateUserRepo create a repository for a user
 func CreateUserRepo(ctx *context.APIContext, owner *user_model.User, opt api.CreateRepoOption) {
+	span := utils.StartAction(ctx, "api_repo_create",
+		attribute.String("repo_create_via", "create"),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("owner_id", owner.ID),
+		attribute.Bool("owner_is_organization", owner.IsOrganization()),
+		attribute.String("repo_name_requested", opt.Name),
+		attribute.Bool("repo_is_private_requested", opt.Private),
+		attribute.Bool("repo_force_private_setting", setting.Repository.ForcePrivate))
+	defer utils.EndAction(ctx, span)
 	if opt.AutoInit && opt.Readme == "" {
 		opt.Readme = "Default"
 	}
@@ -263,7 +288,12 @@ func CreateUserRepo(ctx *context.APIContext, owner *user_model.User, opt api.Cre
 	repo, err = repo_model.GetRepositoryByID(ctx, repo.ID)
 	if err != nil {
 		ctx.APIErrorInternal(err)
+		return
 	}
+	span.SetAttributes(attribute.Int64("created_repo_id", repo.ID),
+		attribute.String("repo_name_stored", repo.Name),
+		attribute.Int64("repo_owner_user_id_after", repo.OwnerID),
+		attribute.Bool("repo_is_private_after", repo.IsPrivate))
 
 	ctx.JSON(http.StatusCreated, convert.ToRepo(ctx, repo, access_model.Permission{AccessMode: perm.AccessModeOwner}))
 }
@@ -337,6 +367,16 @@ func Generate(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	form := web.GetForm[*api.GenerateRepoOption](ctx)
 
+	span := utils.StartAction(ctx, "api_repo_create",
+		attribute.String("repo_create_via", "generate"),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("repo_name_requested", form.Name),
+		attribute.Bool("repo_is_private_requested", form.Private),
+		attribute.Bool("repo_force_private_setting", setting.Repository.ForcePrivate),
+		attribute.Bool("repo_template_is_template", ctx.Repo.Repository.IsTemplate))
+	defer utils.EndAction(ctx, span)
+
 	if !ctx.Repo.Repository.IsTemplate {
 		ctx.APIError(http.StatusUnprocessableEntity, "this is not a template repo")
 		return
@@ -399,6 +439,7 @@ func Generate(ctx *context.APIContext) {
 		}
 	}
 
+	span.SetAttributes(attribute.Int64("owner_id", ctxUser.ID), attribute.Bool("owner_is_organization", ctxUser.IsOrganization()))
 	repo, err := repo_service.GenerateRepository(ctx, ctx.Doer, ctxUser, ctx.Repo.Repository, opts)
 	if err != nil {
 		if repo_model.IsErrRepoAlreadyExist(err) {
@@ -412,6 +453,10 @@ func Generate(ctx *context.APIContext) {
 		return
 	}
 	log.Trace("Repository generated [%d]: %s/%s", repo.ID, ctxUser.Name, repo.Name)
+	span.SetAttributes(attribute.Int64("created_repo_id", repo.ID),
+		attribute.String("repo_name_stored", repo.Name),
+		attribute.Int64("repo_owner_user_id_after", repo.OwnerID),
+		attribute.Bool("repo_is_private_after", repo.IsPrivate))
 
 	ctx.JSON(http.StatusCreated, convert.ToRepo(ctx, repo, access_model.Permission{AccessMode: perm.AccessModeOwner}))
 }
@@ -520,6 +565,11 @@ func Get(ctx *context.APIContext) {
 
 // GetByID returns a single Repository
 func GetByID(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_repo_by_id",
+		attribute.Int64("repo_id", ctx.PathParamInt64("id")),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()))
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repositories/{id} repository repoGetByID
 	// ---
 	// summary: Get a repository by id
@@ -547,7 +597,11 @@ func GetByID(ctx *context.APIContext) {
 		}
 		return
 	}
-	if !ctx.TokenCanAccessRepo(repo) {
+	tokenCanAccess := ctx.TokenCanAccessRepo(repo)
+	span.SetAttributes(attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.Int64("repo_owner_user_id", repo.OwnerID),
+		attribute.Bool("token_can_access_repo", tokenCanAccess))
+	if !tokenCanAccess {
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -556,7 +610,9 @@ func GetByID(ctx *context.APIContext) {
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
-	} else if !permission.HasAnyUnitAccess() {
+	}
+	span.SetAttributes(attribute.Bool("doer_has_any_repo_unit_access", permission.HasAnyUnitAccess()))
+	if !permission.HasAnyUnitAccess() {
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -598,6 +654,38 @@ func Edit(ctx *context.APIContext) {
 
 	opts := *web.GetForm[*api.EditRepoOption](ctx)
 
+	before := ctx.Repo.Repository
+	span := utils.StartAction(ctx, "api_repo_edit",
+		attribute.Int64("repo_id", before.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin()),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Bool("repo_is_private_before", before.IsPrivate),
+		attribute.Bool("repo_is_archived", before.IsArchived),
+		attribute.Bool("repo_is_mirror", before.IsMirror),
+		attribute.Bool("repo_is_fork", before.IsFork),
+		attribute.String("repo_default_branch", before.DefaultBranch),
+		attribute.Int("repo_description_length_before", len(before.Description)),
+		attribute.Bool("repo_force_private_setting", setting.Repository.ForcePrivate),
+		attribute.Bool("repo_description_requested", opts.Description != nil))
+	defer utils.EndAction(ctx, span)
+	if opts.Private != nil {
+		span.SetAttributes(attribute.Bool("repo_is_private_requested", *opts.Private))
+		if before.IsFork {
+			if err := before.GetBaseRepo(ctx); err != nil {
+				logika.Fail(span, err)
+			} else if before.BaseRepo != nil {
+				span.SetAttributes(attribute.Bool("repo_base_is_private", before.BaseRepo.IsPrivate))
+			}
+		}
+	}
+	if opts.Archived != nil {
+		span.SetAttributes(attribute.Bool("repo_archived_requested", *opts.Archived))
+	}
+	if opts.DefaultBranch != nil {
+		span.SetAttributes(attribute.String("repo_default_branch_requested", *opts.DefaultBranch))
+	}
+
 	if err := updateBasicProperties(ctx, opts); err != nil {
 		return
 	}
@@ -608,7 +696,7 @@ func Edit(ctx *context.APIContext) {
 	}
 
 	if opts.Archived != nil {
-		if err := updateRepoArchivedState(ctx, opts); err != nil {
+		if err := updateRepoArchivedState(ctx, span, opts); err != nil {
 			return
 		}
 	}
@@ -628,6 +716,10 @@ func Edit(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.SetAttributes(attribute.Bool("repo_is_private_after", repo.IsPrivate),
+		attribute.Bool("repo_is_archived_after", repo.IsArchived),
+		attribute.String("repo_default_branch_after", repo.DefaultBranch),
+		attribute.Int("repo_description_length_after", len(repo.Description)))
 
 	ctx.JSON(http.StatusOK, convert.ToRepo(ctx, repo, ctx.Repo.Permission))
 }
@@ -977,7 +1069,7 @@ func updateRepoUnits(ctx *context.APIContext, opts api.EditRepoOption) error {
 }
 
 // updateRepoArchivedState updates repo's archive state
-func updateRepoArchivedState(ctx *context.APIContext, opts api.EditRepoOption) error {
+func updateRepoArchivedState(ctx *context.APIContext, span trace.Span, opts api.EditRepoOption) error {
 	repo := ctx.Repo.Repository
 	// archive / un-archive
 	if opts.Archived != nil {
@@ -996,6 +1088,7 @@ func updateRepoArchivedState(ctx *context.APIContext, opts api.EditRepoOption) e
 				return err
 			}
 			if err := actions_service.CleanRepoScheduleTasks(ctx, repo); err != nil {
+				logika.Fail(span, err)
 				log.Error("CleanRepoScheduleTasks for archived repo %s/%s: %v", ctx.Repo.Owner.Name, repo.Name, err)
 			}
 			audit.Record(ctx, audit_model.RepositoryArchive, repo)
@@ -1008,6 +1101,7 @@ func updateRepoArchivedState(ctx *context.APIContext, opts api.EditRepoOption) e
 			}
 			if ctx.Repo.Repository.UnitEnabled(ctx, unit_model.TypeActions) {
 				if err := actions_service.DetectAndHandleSchedules(ctx, repo); err != nil {
+					logika.Fail(span, err)
 					log.Error("DetectAndHandleSchedules for un-archived repo %s/%s: %v", ctx.Repo.Owner.Name, repo.Name, err)
 				}
 			}
@@ -1317,6 +1411,7 @@ func ListRepoActivityFeeds(ctx *context.APIContext) {
 		return
 	}
 	ctx.SetTotalCountHeader(count)
+	listed(ctx, "api_repo_list", "activity_feeds", listOptions, count, len(feeds))
 
 	ctx.JSON(http.StatusOK, convert.ToActivities(ctx, feeds, ctx.Doer))
 }

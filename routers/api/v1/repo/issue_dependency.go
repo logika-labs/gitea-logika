@@ -17,10 +17,14 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetIssueDependencies list an issue's dependencies
 func GetIssueDependencies(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_dependencies"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/dependencies issue issueListIssueDependencies
 	// ---
 	// summary: List an issue's dependencies, i.e all issues that block this issue.
@@ -130,6 +134,7 @@ func GetIssueDependencies(ctx *context.APIContext) {
 		}
 		blockerIssues = append(blockerIssues, &blocker.Issue)
 	}
+	span.SetAttributes(listFacts(len(blockerIssues), total, listOptions.PageSize, max(listOptions.Page, 1))...)
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, convert.ToAPIIssueList(ctx, ctx.Doer, blockerIssues))
@@ -183,12 +188,13 @@ func CreateIssueDependency(ctx *context.APIContext) {
 		return
 	}
 
-	dependencyPerm := getPermissionForRepo(ctx, dependencyPermRepo(target, dependency))
+	permRepo := dependencyPermRepo(target, dependency)
+	dependencyPerm := getPermissionForRepo(ctx, permRepo)
 	if ctx.Written() {
 		return
 	}
 
-	createIssueDependency(ctx, target, dependency, ctx.Repo.Permission, *dependencyPerm)
+	createIssueDependency(ctx, target, dependency, ctx.Repo.Permission, *dependencyPerm, ctx.Repo.Repository.ID, permRepo.ID)
 	if ctx.Written() {
 		return
 	}
@@ -244,12 +250,13 @@ func RemoveIssueDependency(ctx *context.APIContext) {
 		return
 	}
 
-	dependencyPerm := getPermissionForRepo(ctx, dependencyPermRepo(target, dependency))
+	permRepo := dependencyPermRepo(target, dependency)
+	dependencyPerm := getPermissionForRepo(ctx, permRepo)
 	if ctx.Written() {
 		return
 	}
 
-	removeIssueDependency(ctx, target, dependency, ctx.Repo.Permission, *dependencyPerm)
+	removeIssueDependency(ctx, target, dependency, ctx.Repo.Permission, *dependencyPerm, ctx.Repo.Repository.ID, permRepo.ID)
 	if ctx.Written() {
 		return
 	}
@@ -259,6 +266,8 @@ func RemoveIssueDependency(ctx *context.APIContext) {
 
 // GetIssueBlocks list issues that are blocked by this issue
 func GetIssueBlocks(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_blocks"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/blocks issue issueListBlocks
 	// ---
 	// summary: List issues that are blocked by this issue
@@ -352,6 +361,7 @@ func GetIssueBlocks(ctx *context.APIContext) {
 		issues = append(issues, &depMeta.Issue)
 	}
 
+	span.SetAttributes(listFacts(len(issues), -1, limit, page)...)
 	ctx.JSON(http.StatusOK, convert.ToAPIIssueList(ctx, ctx.Doer, issues))
 }
 
@@ -404,7 +414,7 @@ func CreateIssueBlocking(ctx *context.APIContext) {
 		return
 	}
 
-	createIssueDependency(ctx, target, dependency, *targetPerm, ctx.Repo.Permission)
+	createIssueDependency(ctx, target, dependency, *targetPerm, ctx.Repo.Permission, target.Repo.ID, ctx.Repo.Repository.ID)
 	if ctx.Written() {
 		return
 	}
@@ -461,7 +471,7 @@ func RemoveIssueBlocking(ctx *context.APIContext) {
 		return
 	}
 
-	removeIssueDependency(ctx, target, dependency, *targetPerm, ctx.Repo.Permission)
+	removeIssueDependency(ctx, target, dependency, *targetPerm, ctx.Repo.Permission, target.Repo.ID, ctx.Repo.Repository.ID)
 	if ctx.Written() {
 		return
 	}
@@ -470,6 +480,11 @@ func RemoveIssueBlocking(ctx *context.APIContext) {
 }
 
 func getFormIssue(ctx *context.APIContext, form *api.IssueMeta) *issues_model.Issue {
+	crossRepo := form.Owner != ctx.Repo.Repository.OwnerName || form.Name != ctx.Repo.Repository.Name
+	span := utils.StartAction(ctx, "api_issue_dependency_lookup", issueBase(ctx,
+		attribute.Bool("api_dependency_cross_repo", crossRepo),
+		attribute.Bool("api_dependency_cross_repo_allowed", setting.Service.AllowCrossRepositoryDependencies))...)
+	defer utils.EndAction(ctx, span)
 	var repo *repo_model.Repository
 	if form.Owner != ctx.Repo.Repository.OwnerName || form.Name != ctx.Repo.Repository.Name {
 		if !setting.Service.AllowCrossRepositoryDependencies {
@@ -509,7 +524,20 @@ func getPermissionForRepo(ctx *context.APIContext, repo *repo_model.Repository) 
 	return &perm
 }
 
-func createIssueDependency(ctx *context.APIContext, target, dependency *issues_model.Issue, targetPerm, dependencyPerm access_model.Permission) {
+func createIssueDependency(ctx *context.APIContext, target, dependency *issues_model.Issue, targetPerm, dependencyPerm access_model.Permission, targetPermRepoID, dependencyPermRepoID int64) {
+	span := utils.StartAction(ctx, "api_issue_dependency_change", issueBase(ctx,
+		attribute.String("dependency_action", "add"),
+		attribute.Int64("issue_id", target.ID),
+		attribute.Int64("api_dependency_target_repo_id", target.RepoID),
+		attribute.Int64("dependency_issue_id", dependency.ID),
+		attribute.Int64("dependency_repo_id", dependency.RepoID),
+		attribute.Int64("api_dependency_target_perm_repo_id", targetPermRepoID),
+		attribute.Int64("api_dependency_perm_repo_id", dependencyPermRepoID),
+		attribute.Bool("api_dependency_target_can_write", targetPerm.CanWriteIssuesOrPulls(target.IsPull)),
+		attribute.Bool("api_dependency_doer_can_read_dependency", dependencyPerm.CanReadIssuesOrPulls(dependency.IsPull)),
+		attribute.Bool("api_dependency_target_repo_archived", target.Repo.IsArchived),
+		attribute.Bool("issue_dependencies_enabled", target.Repo.IsDependenciesEnabled(ctx)))...)
+	defer utils.EndAction(ctx, span)
 	if target.Repo.IsArchived || !target.Repo.IsDependenciesEnabled(ctx) {
 		// The target's repository doesn't have dependencies enabled
 		ctx.APIErrorNotFound()
@@ -535,7 +563,20 @@ func createIssueDependency(ctx *context.APIContext, target, dependency *issues_m
 	}
 }
 
-func removeIssueDependency(ctx *context.APIContext, target, dependency *issues_model.Issue, targetPerm, dependencyPerm access_model.Permission) {
+func removeIssueDependency(ctx *context.APIContext, target, dependency *issues_model.Issue, targetPerm, dependencyPerm access_model.Permission, targetPermRepoID, dependencyPermRepoID int64) {
+	span := utils.StartAction(ctx, "api_issue_dependency_change", issueBase(ctx,
+		attribute.String("dependency_action", "remove"),
+		attribute.Int64("issue_id", target.ID),
+		attribute.Int64("api_dependency_target_repo_id", target.RepoID),
+		attribute.Int64("dependency_issue_id", dependency.ID),
+		attribute.Int64("dependency_repo_id", dependency.RepoID),
+		attribute.Int64("api_dependency_target_perm_repo_id", targetPermRepoID),
+		attribute.Int64("api_dependency_perm_repo_id", dependencyPermRepoID),
+		attribute.Bool("api_dependency_target_can_write", targetPerm.CanWriteIssuesOrPulls(target.IsPull)),
+		attribute.Bool("api_dependency_doer_can_read_dependency", dependencyPerm.CanReadIssuesOrPulls(dependency.IsPull)),
+		attribute.Bool("api_dependency_target_repo_archived", target.Repo.IsArchived),
+		attribute.Bool("issue_dependencies_enabled", target.Repo.IsDependenciesEnabled(ctx)))...)
+	defer utils.EndAction(ctx, span)
 	if target.Repo.IsArchived || !target.Repo.IsDependenciesEnabled(ctx) {
 		// The target's repository doesn't have dependencies enabled
 		ctx.APIErrorNotFound()

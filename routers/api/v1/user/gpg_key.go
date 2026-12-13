@@ -16,6 +16,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func listGPGKeys(ctx *context.APIContext, uid int64, listOptions db.ListOptions) {
@@ -141,6 +143,14 @@ func GetGPGKey(ctx *context.APIContext) {
 
 // CreateUserGPGKey creates new GPG key to given user by ID.
 func CreateUserGPGKey(ctx *context.APIContext, form api.CreateGPGKeyOption, uid int64) {
+	span := utils.StartAction(ctx, "api_key_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_kind", "gpg"),
+		attribute.String("key_action", "create"),
+		attribute.Int64("key_owner_requested", uid),
+		attribute.Bool("key_management_disabled", user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys)))
+	defer utils.EndAction(ctx, span)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys) {
 		ctx.APIErrorNotFound("gpg keys setting is not allowed to be changed")
 		return
@@ -156,6 +166,10 @@ func CreateUserGPGKey(ctx *context.APIContext, form api.CreateGPGKeyOption, uid 
 	if err != nil {
 		HandleAddGPGKeyError(ctx, err, token)
 		return
+	}
+	var stored asymkey_model.GPGKey
+	if found, _ := db.GetEngine(ctx).ID(keys[0].ID).Get(&stored); found {
+		span.SetAttributes(attribute.Int64("key_id", stored.ID), attribute.Int64("key_owner_stored", stored.OwnerID))
 	}
 	ctx.JSON(http.StatusCreated, convert.ToGPGKey(keys[0]))
 }
@@ -204,6 +218,13 @@ func VerifyUserGPGKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.VerifyGPGKeyOption](ctx)
+	span := utils.StartAction(ctx, "api_key_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_kind", "gpg"),
+		attribute.String("key_action", "verify"),
+		attribute.Bool("key_management_disabled", false))
+	defer utils.EndAction(ctx, span)
 	token := asymkey_model.VerificationToken(ctx.Doer, 1)
 	lastToken := asymkey_model.VerificationToken(ctx.Doer, 0)
 
@@ -296,14 +317,33 @@ func DeleteGPGKey(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 
+	keyID := ctx.PathParamInt64("id")
+	span := utils.StartAction(ctx, "api_key_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.Doer.IsAdmin),
+		attribute.String("key_kind", "gpg"),
+		attribute.String("key_action", "delete"),
+		attribute.Int64("key_id", keyID),
+		attribute.Bool("key_management_disabled", user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys)))
+	defer utils.EndAction(ctx, span)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys) {
 		ctx.APIErrorNotFound("gpg keys setting is not allowed to be changed")
 		return
 	}
 
-	if err := asymkey_model.DeleteGPGKey(ctx, ctx.Doer, ctx.PathParamInt64("id")); err != nil {
+	var before asymkey_model.GPGKey
+	found, _ := db.GetEngine(ctx).ID(keyID).Get(&before)
+	span.SetAttributes(attribute.Bool("key_existed_before", found))
+	if found {
+		span.SetAttributes(attribute.Int64("key_owner_before", before.OwnerID))
+	}
+	if err := asymkey_model.DeleteGPGKey(ctx, ctx.Doer, keyID); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	rowsAfter, err := db.GetEngine(ctx).ID(keyID).Count(new(asymkey_model.GPGKey))
+	if err == nil {
+		span.SetAttributes(attribute.Int64("key_rows_after", rowsAfter))
 	}
 
 	ctx.Status(http.StatusNoContent)

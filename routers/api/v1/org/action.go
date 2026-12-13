@@ -75,6 +75,8 @@ func (Action) ListActionsSecrets(ctx *context.APIContext) {
 
 // create or update one secret of the organization
 func (Action) CreateOrUpdateSecret(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "org", ctx.Org.Organization.ID, "secret", "create_or_update")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation PUT /orgs/{org}/actions/secrets/{secretname} organization updateOrgSecret
 	// ---
 	// summary: Create or Update a secret value in an organization
@@ -116,6 +118,7 @@ func (Action) CreateOrUpdateSecret(ctx *context.APIContext) {
 	}
 
 	actions := audit.SecretUpdate
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Org.Organization.ID, "secret")
 	if created {
 		actions = audit.SecretAdd
 	}
@@ -130,6 +133,8 @@ func (Action) CreateOrUpdateSecret(ctx *context.APIContext) {
 
 // DeleteSecret delete one secret of the organization
 func (Action) DeleteSecret(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "org", ctx.Org.Organization.ID, "secret", "delete")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /orgs/{org}/actions/secrets/{secretname} organization deleteOrgSecret
 	// ---
 	// summary: Delete a secret in an organization
@@ -164,6 +169,7 @@ func (Action) DeleteSecret(ctx *context.APIContext) {
 
 	audit.RecordScoped(ctx, ctx.Org.Organization.AsUser(), nil, audit.SecretRemove, "secret", s.Name)
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Org.Organization.ID, "secret")
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -290,6 +296,8 @@ func (Action) GetVariable(ctx *context.APIContext) {
 
 // DeleteVariable delete an org-level variable
 func (Action) DeleteVariable(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "org", ctx.Org.Organization.ID, "variable", "delete")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /orgs/{org}/actions/variables/{variablename} organization deleteOrgVariable
 	// ---
 	// summary: Delete an org-level variable
@@ -323,11 +331,14 @@ func (Action) DeleteVariable(ctx *context.APIContext) {
 		return
 	}
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Org.Organization.ID, "variable")
 	ctx.Status(http.StatusNoContent)
 }
 
 // CreateVariable create an org-level variable
 func (Action) CreateVariable(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "org", ctx.Org.Organization.ID, "variable", "create")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation POST /orgs/{org}/actions/variables/{variablename} organization createOrgVariable
 	// ---
 	// summary: Create an org-level variable
@@ -383,11 +394,14 @@ func (Action) CreateVariable(ctx *context.APIContext) {
 		return
 	}
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Org.Organization.ID, "variable")
 	ctx.Status(http.StatusCreated)
 }
 
 // UpdateVariable update an org-level variable
 func (Action) UpdateVariable(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "org", ctx.Org.Organization.ID, "variable", "update")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation PUT /orgs/{org}/actions/variables/{variablename} organization updateOrgVariable
 	// ---
 	// summary: Update an org-level variable
@@ -444,6 +458,7 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 		return
 	}
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Org.Organization.ID, "variable")
 	ctx.Status(http.StatusNoContent)
 }
 

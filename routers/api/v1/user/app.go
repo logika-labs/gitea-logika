@@ -6,7 +6,6 @@ package user
 
 import (
 	"fmt"
-	"go.opentelemetry.io/otel/attribute"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	audit_model "gitea.dev/models/audit"
 	auth_model "gitea.dev/models/auth"
 	"gitea.dev/models/db"
+	"gitea.dev/modules/logika"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -21,6 +21,9 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ListAccessTokens list all the access tokens
@@ -50,6 +53,12 @@ func ListAccessTokens(ctx *context.APIContext) {
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
 
+	span := utils.StartAction(ctx, "api_token_list",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("token_owner_id", ctx.ContextUser.ID))
+	defer utils.EndAction(ctx, span)
+
 	opts := auth_model.ListAccessTokensOptions{UserID: ctx.ContextUser.ID, ListOptions: utils.GetListOptions(ctx)}
 
 	tokens, count, err := db.FindAndCount[auth_model.AccessToken](ctx, opts)
@@ -57,6 +66,14 @@ func ListAccessTokens(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	foreign := 0
+	for _, t := range tokens {
+		if t.UID != ctx.ContextUser.ID {
+			foreign++
+		}
+	}
+	span.SetAttributes(attribute.Int("tokens_listed", len(tokens)), attribute.Int64("tokens_total", count),
+		attribute.Int("tokens_listed_of_other_owners", foreign))
 
 	apiTokens := make([]*api.AccessToken, len(tokens))
 	for i := range tokens {
@@ -268,7 +285,16 @@ func CreateOauth2Application(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 
 	data := web.GetForm[*api.CreateOAuth2ApplicationOptions](ctx)
-	if invalidURI := forms.DetectInvalidOAuth2ApplicationRedirectURI(data.RedirectURIs); invalidURI != "" {
+	span := utils.StartAction(ctx, "api_oauth2_app",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("oauth2_app_action", "create"),
+		attribute.Int("oauth2_redirect_uris_requested", len(data.RedirectURIs)),
+		attribute.Bool("oauth2_confidential_requested", data.ConfidentialClient),
+		attribute.Bool("oauth2_skip_consent_requested", data.SkipSecondaryAuthorization))
+	defer utils.EndAction(ctx, span)
+	invalidURI := forms.DetectInvalidOAuth2ApplicationRedirectURI(data.RedirectURIs)
+	span.SetAttributes(attribute.Bool("oauth2_redirect_uri_invalid", invalidURI != ""))
+	if invalidURI != "" {
 		ctx.APIError(http.StatusBadRequest, "invalid redirect URI: "+invalidURI)
 		return
 	}
@@ -289,6 +315,7 @@ func CreateOauth2Application(ctx *context.APIContext) {
 		return
 	}
 	app.ClientSecret = secret
+	recordStoredOauth2App(ctx, span, app.ID)
 
 	audit.Record(ctx, audit_model.UserOAuth2ApplicationAdd, ctx.Doer, "oauth2_application", app.Name)
 
@@ -315,6 +342,10 @@ func ListOauth2Applications(ctx *context.APIContext) {
 	//   "200":
 	//     "$ref": "#/responses/OAuth2ApplicationList"
 
+	span := utils.StartAction(ctx, "api_oauth2_app",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("oauth2_app_action", "list"))
+	defer utils.EndAction(ctx, span)
 	apps, total, err := db.FindAndCount[auth_model.OAuth2Application](ctx, auth_model.FindOAuth2ApplicationsOptions{
 		ListOptions: utils.GetListOptions(ctx),
 		OwnerID:     ctx.Doer.ID,
@@ -323,6 +354,14 @@ func ListOauth2Applications(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	foreign := 0
+	for _, app := range apps {
+		if app.UID != ctx.Doer.ID {
+			foreign++
+		}
+	}
+	span.SetAttributes(attribute.Int("oauth2_apps_listed", len(apps)), attribute.Int64("oauth2_apps_total", total),
+		attribute.Int("oauth2_apps_listed_of_other_owners", foreign))
 
 	apiApps := make([]*api.OAuth2Application, len(apps))
 	for i := range apps {
@@ -354,6 +393,11 @@ func DeleteOauth2Application(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 	appID := ctx.PathParamInt64("id")
+	span := utils.StartAction(ctx, "api_oauth2_app",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("oauth2_app_action", "delete"),
+		attribute.Int64("oauth2_application_id", appID))
+	defer utils.EndAction(ctx, span)
 	app, err := auth_model.GetOAuth2ApplicationByID(ctx, appID)
 	if err != nil {
 		if auth_model.IsErrOAuthApplicationNotFound(err) {
@@ -363,6 +407,7 @@ func DeleteOauth2Application(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.SetAttributes(attribute.Int64("oauth2_app_owner_id", app.UID))
 	if err := auth_model.DeleteOAuth2Application(ctx, appID, ctx.Doer.ID); err != nil {
 		if auth_model.IsErrOAuthApplicationNotFound(err) {
 			ctx.APIErrorNotFound()
@@ -371,6 +416,9 @@ func DeleteOauth2Application(ctx *context.APIContext) {
 		}
 		return
 	}
+
+	_, remainErr := auth_model.GetOAuth2ApplicationByID(ctx, appID)
+	span.SetAttributes(attribute.Bool("oauth2_app_remaining", remainErr == nil))
 
 	audit.Record(ctx, audit_model.UserOAuth2ApplicationRemove, ctx.Doer, "oauth2_application", app.Name)
 
@@ -397,6 +445,11 @@ func GetOauth2Application(ctx *context.APIContext) {
 	//   "404":
 	//     "$ref": "#/responses/notFound"
 	appID := ctx.PathParamInt64("id")
+	span := utils.StartAction(ctx, "api_oauth2_app",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("oauth2_app_action", "get"),
+		attribute.Int64("oauth2_application_id", appID))
+	defer utils.EndAction(ctx, span)
 	app, err := auth_model.GetOAuth2ApplicationByID(ctx, appID)
 	if err != nil {
 		if auth_model.IsErrOauthClientIDInvalid(err) || auth_model.IsErrOAuthApplicationNotFound(err) {
@@ -406,6 +459,7 @@ func GetOauth2Application(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.SetAttributes(attribute.Int64("oauth2_app_owner_id", app.UID))
 	if app.UID != ctx.Doer.ID {
 		ctx.APIErrorNotFound()
 		return
@@ -445,7 +499,17 @@ func UpdateOauth2Application(ctx *context.APIContext) {
 	appID := ctx.PathParamInt64("id")
 
 	data := web.GetForm[*api.CreateOAuth2ApplicationOptions](ctx)
-	if invalidURI := forms.DetectInvalidOAuth2ApplicationRedirectURI(data.RedirectURIs); invalidURI != "" {
+	span := utils.StartAction(ctx, "api_oauth2_app",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("oauth2_app_action", "update"),
+		attribute.Int64("oauth2_application_id", appID),
+		attribute.Int("oauth2_redirect_uris_requested", len(data.RedirectURIs)),
+		attribute.Bool("oauth2_confidential_requested", data.ConfidentialClient),
+		attribute.Bool("oauth2_skip_consent_requested", data.SkipSecondaryAuthorization))
+	defer utils.EndAction(ctx, span)
+	invalidURI := forms.DetectInvalidOAuth2ApplicationRedirectURI(data.RedirectURIs)
+	span.SetAttributes(attribute.Bool("oauth2_redirect_uri_invalid", invalidURI != ""))
+	if invalidURI != "" {
 		ctx.APIError(http.StatusBadRequest, "invalid redirect URI: "+invalidURI)
 		return
 	}
@@ -471,8 +535,21 @@ func UpdateOauth2Application(ctx *context.APIContext) {
 		ctx.APIError(http.StatusBadRequest, "error updating application secret")
 		return
 	}
+	recordStoredOauth2App(ctx, span, app.ID)
 
 	audit.Record(ctx, audit_model.UserOAuth2ApplicationUpdate, ctx.Doer, "oauth2_application", app.Name)
 
 	ctx.JSON(http.StatusOK, convert.ToOAuth2Application(app))
+}
+
+// recordStoredOauth2App logs what the application row holds once written, read back rather than taken from the request.
+func recordStoredOauth2App(ctx *context.APIContext, span trace.Span, appID int64) {
+	stored, err := auth_model.GetOAuth2ApplicationByID(ctx, appID)
+	if err != nil {
+		logika.Fail(span, err)
+		return
+	}
+	span.SetAttributes(attribute.Int64("oauth2_application_id", stored.ID), attribute.Int64("oauth2_app_owner_id", stored.UID),
+		attribute.Int("oauth2_redirect_uris_stored", len(stored.RedirectURIs)), attribute.Bool("oauth2_confidential_stored", stored.ConfidentialClient),
+		attribute.Bool("oauth2_skip_consent_stored", stored.SkipSecondaryAuthorization))
 }

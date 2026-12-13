@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
 	"gitea.dev/models/perm"
@@ -25,6 +27,7 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/migrations"
@@ -57,6 +60,15 @@ func Migrate(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 
 	form := web.GetForm[*api.MigrateRepoOptions](ctx)
+	span := utils.StartAction(ctx, "api_repo_migrate", append(actor(ctx),
+		attribute.Bool("repo_is_private_requested", form.Private),
+		attribute.Bool("repo_force_private_setting", setting.Repository.ForcePrivate),
+		attribute.Bool("migrate_mirror", form.Mirror),
+		attribute.Bool("mirror_new_pull_disabled", setting.Mirror.DisableNewPull),
+		attribute.Bool("migrations_disabled", setting.Repository.DisableMigrations),
+		attribute.String("repo_name_requested", form.RepoName),
+		attribute.Int("migrate_items_requested", countTrue(form.Wiki, form.Issues, form.Milestones, form.Labels, form.PullRequests, form.Releases)))...)
+	defer utils.EndAction(ctx, span)
 
 	// get repoOwner
 	var (
@@ -79,6 +91,8 @@ func Migrate(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("owner_id", repoOwner.ID),
+		attribute.Bool("owner_is_organization", repoOwner.IsOrganization()))
 	if !ctx.Doer.IsAdmin {
 		if !repoOwner.IsOrganization() && ctx.Doer.ID != repoOwner.ID {
 			ctx.APIError(http.StatusForbidden, "Given user is not an organization.")
@@ -88,6 +102,7 @@ func Migrate(ctx *context.APIContext) {
 		if repoOwner.IsOrganization() {
 			// Check ownership of organization.
 			isOwner, err := organization.OrgFromUser(repoOwner).IsOwnedBy(ctx, ctx.Doer.ID)
+			span.SetAttributes(attribute.Bool("doer_is_org_owner", isOwner))
 			if err != nil {
 				ctx.APIErrorInternal(err)
 				return
@@ -182,6 +197,8 @@ func Migrate(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int64("created_repo_id", createdRepo.ID),
+		attribute.Int("migrate_items_kept", countTrue(opts.Wiki, opts.Issues, opts.Milestones, opts.Labels, opts.PullRequests, opts.Releases)))
 	opts.MigrateToRepoID = createdRepo.ID
 
 	doLongTimeMigrate := func(ctx gocontext.Context, doer *user_model.User) (migratedRepo *repo_model.Repository, retErr error) {
@@ -212,6 +229,9 @@ func Migrate(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Bool("repo_is_private_after", migratedRepo.IsPrivate),
+		attribute.Int64("repo_owner_user_id_after", migratedRepo.OwnerID),
+		attribute.String("repo_name_stored", migratedRepo.Name))
 	ctx.JSON(http.StatusCreated, convert.ToRepo(ctx, migratedRepo, access_model.Permission{AccessMode: perm.AccessModeAdmin}))
 }
 
@@ -273,4 +293,15 @@ func handleRemoteAddrError(ctx *context.APIContext, err error) {
 	} else {
 		ctx.APIErrorInternal(err)
 	}
+}
+
+// countTrue counts the flags set.
+func countTrue(flags ...bool) int {
+	n := 0
+	for _, flag := range flags {
+		if flag {
+			n++
+		}
+	}
+	return n
 }

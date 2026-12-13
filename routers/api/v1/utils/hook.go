@@ -5,6 +5,7 @@ package utils
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,8 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	webhook_service "gitea.dev/services/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListOwnerHooks lists the webhooks of the provided owner
@@ -203,6 +206,14 @@ func updateHookEvents(events []string) webhook_module.HookEvents {
 // addHook add the hook specified by `form`, `ownerID` and `repoID`. If there is
 // an error, write to `ctx` accordingly. Return (webhook, ok)
 func addHook(ctx *context.APIContext, form *api.CreateHookOption, ownerID, repoID int64) (*webhook.Webhook, bool) {
+	span := StartAction(ctx, "api_webhook_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("hook_action", "create"),
+		attribute.Int64("hook_owner_id_requested", ownerID),
+		attribute.Int64("hook_repo_id_requested", repoID),
+		attribute.Int("hook_events_requested", len(form.Events)),
+		attribute.Bool("hook_active_requested", form.Active))
+	defer EndAction(ctx, span)
 	var isSystemWebhook bool
 	if !checkCreateHookOption(ctx, form) {
 		return nil, false
@@ -270,6 +281,12 @@ func addHook(ctx *context.APIContext, form *api.CreateHookOption, ownerID, repoI
 	} else if err := webhook.CreateWebhook(ctx, w); err != nil {
 		ctx.APIErrorInternal(err)
 		return nil, false
+	}
+	if stored, err := webhook.GetWebhookByID(ctx, w.ID); err == nil {
+		span.SetAttributes(attribute.Int64("hook_id", stored.ID),
+			attribute.Int64("hook_owner_id_stored", stored.OwnerID), attribute.Int64("hook_repo_id_stored", stored.RepoID),
+			attribute.Bool("hook_is_system_stored", stored.IsSystemWebhook), attribute.Bool("hook_active_stored", stored.IsActive),
+			attribute.Int("hook_events_enabled_after", len(stored.EventsArray())))
 	}
 	return w, true
 }
@@ -344,6 +361,19 @@ func EditRepoHook(ctx *context.APIContext, form *api.EditHookOption, hookID int6
 // editHook edit the webhook `w` according to `form`. If an error occurs, write
 // to `ctx` accordingly and return the error. Return whether successful
 func editHook(ctx *context.APIContext, form *api.EditHookOption, w *webhook.Webhook) bool {
+	eventsBefore := w.EventsArray()
+	branchFilterBefore := w.BranchFilter
+	authHeaderBefore := w.HeaderAuthorizationEncrypted != ""
+	activeBefore := w.IsActive
+	span := StartAction(ctx, "api_webhook_change",
+		attribute.Int64("user_id", ctx.Doer.ID),
+		attribute.String("hook_action", "edit"),
+		attribute.Int64("hook_id", w.ID),
+		attribute.Int64("hook_owner_id_requested", w.OwnerID),
+		attribute.Int64("hook_repo_id_requested", w.RepoID),
+		attribute.Int("hook_events_requested", len(form.Events)),
+		attribute.Int("hook_events_enabled_before", len(eventsBefore)))
+	defer EndAction(ctx, span)
 	if form.Config != nil {
 		if url, ok := form.Config["url"]; ok {
 			if !validation.IsValidURL(url) {
@@ -406,6 +436,15 @@ func editHook(ctx *context.APIContext, form *api.EditHookOption, w *webhook.Webh
 	if err := webhook.UpdateWebhook(ctx, w); err != nil {
 		ctx.APIErrorInternal(err)
 		return false
+	}
+	if stored, err := webhook.GetWebhookByID(ctx, w.ID); err == nil {
+		unaskedEvents := len(form.Events) == 0 && !slices.Equal(stored.EventsArray(), eventsBefore)
+		span.SetAttributes(attribute.Int64("hook_owner_id_stored", stored.OwnerID), attribute.Int64("hook_repo_id_stored", stored.RepoID),
+			attribute.Int("hook_events_enabled_after", len(stored.EventsArray())),
+			attribute.Bool("hook_events_changed_unasked", unaskedEvents),
+			attribute.Bool("hook_branch_filter_changed_unasked", form.BranchFilter == "" && stored.BranchFilter != branchFilterBefore),
+			attribute.Bool("hook_auth_header_dropped_unasked", form.AuthorizationHeader == "" && authHeaderBefore && stored.HeaderAuthorizationEncrypted == ""),
+			attribute.Bool("hook_active_changed_unasked", form.Active == nil && stored.IsActive != activeBefore))
 	}
 	return true
 }

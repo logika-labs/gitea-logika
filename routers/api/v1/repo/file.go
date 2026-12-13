@@ -14,12 +14,17 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	git_model "gitea.dev/models/git"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/httpcache"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/lfs"
+	"gitea.dev/modules/logika"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
 	api "gitea.dev/modules/structs"
@@ -324,9 +329,25 @@ func base64Reader(s string) (io.ReadSeeker, error) {
 
 func ReqChangeRepoFileOptionsAndCheck(ctx *context.APIContext) {
 	commonOpts := web.GetForm[api.FileOptionsInterface](ctx).GetFileOptions()
+	branchGiven, newBranchGiven := commonOpts.BranchName, commonOpts.NewBranchName
 	commonOpts.BranchName = util.IfZero(commonOpts.BranchName, ctx.Repo.Repository.DefaultBranch)
 	commonOpts.NewBranchName = util.IfZero(commonOpts.NewBranchName, commonOpts.BranchName)
-	if !ctx.Repo.CanWriteToBranch(ctx, ctx.Doer, commonOpts.NewBranchName) && !ctx.IsUserSiteAdmin() {
+	canCommit := ctx.Repo.CanWriteToBranch(ctx, ctx.Doer, commonOpts.NewBranchName)
+	allowed := canCommit || ctx.IsUserSiteAdmin()
+	outcome := "allowed"
+	if !allowed {
+		outcome = "refused_forbidden"
+	}
+	_, span := logika.Tracer.Start(ctx, "api_file_branch_gate", trace.WithAttributes(append(actor(ctx),
+		attribute.String("outcome", outcome),
+		attribute.String("files_branch_old_requested", branchGiven),
+		attribute.String("files_branch_new_requested", newBranchGiven),
+		attribute.String("files_branch_old", commonOpts.BranchName),
+		attribute.String("files_branch_new", commonOpts.NewBranchName),
+		attribute.String("repo_default_branch", ctx.Repo.Repository.DefaultBranch),
+		attribute.Bool("doer_can_commit_to_branch", canCommit))...))
+	span.End()
+	if !allowed {
 		ctx.APIError(http.StatusForbidden, "user should have a permission to write to the target branch")
 	}
 }
@@ -421,6 +442,9 @@ func ChangeFiles(ctx *context.APIContext) {
 		opts.Files = append(opts.Files, changeRepoFile)
 	}
 
+	span := startFileChange(ctx, "api_file_change", "change_files", opts)
+	defer utils.EndAction(ctx, span)
+
 	if opts.Message == "" {
 		opts.Message = changeFilesCommitMessage(ctx, opts.Files)
 	}
@@ -428,6 +452,7 @@ func ChangeFiles(ctx *context.APIContext) {
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		endFileChange(span, filesResponse)
 		ctx.JSON(http.StatusCreated, filesResponse)
 	}
 }
@@ -489,6 +514,9 @@ func CreateFile(ctx *context.APIContext) {
 		TreePath:      ctx.PathParam("*"),
 		ContentReader: contentReader,
 	})
+	span := startFileChange(ctx, "api_file_change", "create", opts)
+	defer utils.EndAction(ctx, span)
+
 	if opts.Message == "" {
 		opts.Message = changeFilesCommitMessage(ctx, opts.Files)
 	}
@@ -496,6 +524,7 @@ func CreateFile(ctx *context.APIContext) {
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		endFileChange(span, filesResponse)
 		fileResponse := files_service.GetFileResponseFromFilesResponse(filesResponse, 0)
 		ctx.JSON(http.StatusCreated, fileResponse)
 	}
@@ -562,6 +591,9 @@ func UpdateFile(ctx *context.APIContext) {
 		FromTreePath:  apiOpts.FromPath,
 		TreePath:      ctx.PathParam("*"),
 	})
+	span := startFileChange(ctx, "api_file_change", "update", opts)
+	defer utils.EndAction(ctx, span)
+
 	if opts.Message == "" {
 		opts.Message = changeFilesCommitMessage(ctx, opts.Files)
 	}
@@ -569,6 +601,7 @@ func UpdateFile(ctx *context.APIContext) {
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		endFileChange(span, filesResponse)
 		fileResponse := files_service.GetFileResponseFromFilesResponse(filesResponse, 0)
 		ctx.JSON(util.Iif(willCreate, http.StatusCreated, http.StatusOK), fileResponse)
 	}
@@ -680,6 +713,9 @@ func DeleteFile(ctx *context.APIContext) {
 		SHA:       apiOpts.SHA,
 		TreePath:  ctx.PathParam("*"),
 	})
+	span := startFileChange(ctx, "api_file_change", "delete", opts)
+	defer utils.EndAction(ctx, span)
+
 	if opts.Message == "" {
 		opts.Message = changeFilesCommitMessage(ctx, opts.Files)
 	}
@@ -687,6 +723,7 @@ func DeleteFile(ctx *context.APIContext) {
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		endFileChange(span, filesResponse)
 		fileResponse := files_service.GetFileResponseFromFilesResponse(filesResponse, 0)
 		ctx.JSON(http.StatusOK, fileResponse) // FIXME on APIv2: return http.StatusNoContent
 	}
@@ -955,4 +992,24 @@ func handleGetFileContents(ctx *context.APIContext, opts *api.GetFilesOptions) {
 	}
 	filesResponse := files_service.GetContentsListFromTreePaths(ctx, ctx.Repo.Repository, ctx.Repo.GitRepo, refCommit, opts.Files)
 	ctx.JSON(http.StatusOK, util.SliceNilAsEmpty(filesResponse))
+}
+
+// startFileChange opens api_file_change once the files to commit are known.
+func startFileChange(ctx *context.APIContext, event string, via string, opts *files_service.ChangeRepoFilesOptions) trace.Span {
+	attrs := append(actor(ctx),
+		attribute.String("file_change_via", via),
+		attribute.Bool("doer_is_repo_writer", ctx.IsUserRepoWriter([]unit.Type{unit.TypeCode})),
+		attribute.String("files_branch_old", opts.OldBranch),
+		attribute.String("files_branch_new", opts.NewBranch),
+		attribute.Bool("files_force_push", opts.ForcePush),
+		attribute.Int("files_requested", len(opts.Files)))
+	return utils.StartAction(ctx, event, attrs...)
+}
+
+// endFileChange records what the response of a committed change carries.
+func endFileChange(span trace.Span, resp *api.FilesResponse) {
+	span.SetAttributes(attribute.Int("files_returned", len(resp.Files)), attribute.Bool("files_commit_returned", resp.Commit != nil))
+	if resp.Commit != nil {
+		span.SetAttributes(attribute.String("files_commit_id", resp.Commit.SHA))
+	}
 }

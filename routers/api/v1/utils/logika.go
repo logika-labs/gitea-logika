@@ -27,6 +27,8 @@ func OutcomeOfStatus(status int) string {
 	switch {
 	case status >= 200 && status < 300:
 		return "succeeded"
+	case status >= 300 && status < 400:
+		return "redirected"
 	case status == http.StatusUnauthorized:
 		return "refused_unauthorized"
 	case status == http.StatusForbidden:

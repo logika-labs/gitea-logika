@@ -14,15 +14,21 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	attachment_service "gitea.dev/services/attachment"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // GetIssueAttachment gets a single attachment of the issue
 func GetIssueAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "issue"), attribute.String("api_attachment_action", "get"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/assets/{attachment_id} issue issueGetIssueAttachment
 	// ---
 	// summary: Get an issue attachment
@@ -61,8 +67,9 @@ func GetIssueAttachment(ctx *context.APIContext) {
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
 
-	attach := getIssueAttachmentSafeRead(ctx, issue)
+	attach := getIssueAttachmentSafeRead(ctx, issue, span)
 	if attach == nil {
 		return
 	}
@@ -72,6 +79,8 @@ func GetIssueAttachment(ctx *context.APIContext) {
 
 // ListIssueAttachments lists all attachments of the issue
 func ListIssueAttachments(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_list", issueBase(ctx, attribute.String("api_list_name", "issue_attachments"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation GET /repos/{owner}/{repo}/issues/{index}/assets issue issueListIssueAttachments
 	// ---
 	// summary: List issue's attachments
@@ -110,11 +119,18 @@ func ListIssueAttachments(ctx *context.APIContext) {
 		return
 	}
 
-	ctx.JSON(http.StatusOK, convert.ToAPIIssue(ctx, ctx.Doer, issue).Attachments)
+	attachments := convert.ToAPIIssue(ctx, ctx.Doer, issue).Attachments
+	span.SetAttributes(listFacts(len(attachments), -1, 0, 0)...)
+	if rows, err := repo_model.GetAttachmentsByIssueID(ctx, issue.ID); err == nil {
+		span.SetAttributes(attribute.Int64("api_list_counter_total", int64(len(rows))))
+	}
+	ctx.JSON(http.StatusOK, attachments)
 }
 
 // CreateIssueAttachment creates an attachment and saves the given file
 func CreateIssueAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "issue"), attribute.String("api_attachment_action", "create"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation POST /repos/{owner}/{repo}/issues/{index}/assets issue issueCreateIssueAttachment
 	// ---
 	// summary: Create an issue attachment
@@ -167,8 +183,9 @@ func CreateIssueAttachment(ctx *context.APIContext) {
 	if issue == nil {
 		return
 	}
+	span.SetAttributes(issueFacts(ctx, issue)...)
 
-	if !canUserWriteIssueAttachment(ctx, issue) {
+	if !canUserWriteIssueAttachment(ctx, issue, span) {
 		return
 	}
 
@@ -203,6 +220,8 @@ func CreateIssueAttachment(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attachmentFacts(attachment)...)
+	span.SetAttributes(attribute.Int64("attachment_size_declared", header.Size))
 	issue.Attachments = append(issue.Attachments, attachment)
 
 	if err := issue_service.ChangeContent(ctx, issue, ctx.Doer, issue.Content, issue.ContentVersion); err != nil {
@@ -215,6 +234,8 @@ func CreateIssueAttachment(ctx *context.APIContext) {
 
 // EditIssueAttachment updates the given attachment
 func EditIssueAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "issue"), attribute.String("api_attachment_action", "edit"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation PATCH /repos/{owner}/{repo}/issues/{index}/assets/{attachment_id} issue issueEditIssueAttachment
 	// ---
 	// summary: Edit an issue attachment
@@ -259,13 +280,15 @@ func EditIssueAttachment(ctx *context.APIContext) {
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
 
-	attachment := getIssueAttachmentSafeWrite(ctx)
+	attachment := getIssueAttachmentSafeWrite(ctx, span)
 	if attachment == nil {
 		return
 	}
 
 	// do changes to attachment. only meaningful change is name.
 	form := web.GetForm[*api.EditAttachmentOptions](ctx)
+	span.SetAttributes(attribute.Int("api_attachment_name_length_requested", runeLen(form.Name)),
+		attribute.Int("api_attachment_name_length_before", runeLen(attachment.Name)))
 	if form.Name != "" {
 		attachment.Name = form.Name
 	}
@@ -279,11 +302,14 @@ func EditIssueAttachment(ctx *context.APIContext) {
 		return
 	}
 
+	span.SetAttributes(attribute.Int("api_attachment_name_length_stored", runeLen(attachment.Name)))
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attachment))
 }
 
 // DeleteIssueAttachment delete a given attachment
 func DeleteIssueAttachment(ctx *context.APIContext) {
+	span := utils.StartAction(ctx, "api_attachment_access", issueBase(ctx, attribute.String("api_attachment_target", "issue"), attribute.String("api_attachment_action", "delete"))...)
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /repos/{owner}/{repo}/issues/{index}/assets/{attachment_id} issue issueDeleteIssueAttachment
 	// ---
 	// summary: Delete an issue attachment
@@ -320,7 +346,7 @@ func DeleteIssueAttachment(ctx *context.APIContext) {
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
 
-	attachment := getIssueAttachmentSafeWrite(ctx)
+	attachment := getIssueAttachmentSafeWrite(ctx, span)
 	if attachment == nil {
 		return
 	}
@@ -329,36 +355,44 @@ func DeleteIssueAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if _, err := repo_model.GetAttachmentByID(ctx, attachment.ID); err == nil {
+		span.SetAttributes(attribute.Int64("api_attachment_rows_remaining", 1))
+	} else {
+		span.SetAttributes(attribute.Int64("api_attachment_rows_remaining", 0))
+	}
 
 	ctx.Status(http.StatusNoContent)
 }
 
-func getIssueAttachmentSafeWrite(ctx *context.APIContext) *repo_model.Attachment {
+func getIssueAttachmentSafeWrite(ctx *context.APIContext, span trace.Span) *repo_model.Attachment {
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return nil
 	}
 
-	if !canUserWriteIssueAttachment(ctx, issue) {
+	span.SetAttributes(issueFacts(ctx, issue)...)
+	if !canUserWriteIssueAttachment(ctx, issue, span) {
 		return nil
 	}
 
-	return getIssueAttachmentSafeRead(ctx, issue)
+	return getIssueAttachmentSafeRead(ctx, issue, span)
 }
 
-func getIssueAttachmentSafeRead(ctx *context.APIContext, issue *issues_model.Issue) *repo_model.Attachment {
+func getIssueAttachmentSafeRead(ctx *context.APIContext, issue *issues_model.Issue, span trace.Span) *repo_model.Attachment {
 	attachment, err := repo_model.GetAttachmentByID(ctx, ctx.PathParamInt64("attachment_id"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	span.SetAttributes(attachmentFacts(attachment)...)
 	if !attachmentBelongsToRepoOrIssue(ctx, attachment, issue) {
 		return nil
 	}
 	return attachment
 }
 
-func canUserWriteIssueAttachment(ctx *context.APIContext, issue *issues_model.Issue) bool {
+func canUserWriteIssueAttachment(ctx *context.APIContext, issue *issues_model.Issue, span trace.Span) bool {
+	span.SetAttributes(attribute.Int64("issue_poster_id", issue.PosterID), attribute.Bool("doer_is_repo_admin", ctx.IsUserRepoAdmin()), attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()))
 	canEditIssue := ctx.IsSigned && (ctx.Doer.ID == issue.PosterID || ctx.IsUserRepoAdmin() || ctx.IsUserSiteAdmin() || ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull))
 	if !canEditIssue {
 		ctx.APIError(http.StatusForbidden, "user should have permission to write issue")

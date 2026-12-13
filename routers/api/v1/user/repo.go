@@ -13,10 +13,24 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // listUserRepos - List the repositories owned by the given user.
 func listUserRepos(ctx *context.APIContext, u *user_model.User, private bool) {
+	var doerID int64
+	if ctx.Doer != nil {
+		doerID = ctx.Doer.ID
+	}
+	span := utils.StartAction(ctx, "api_repo_list_of_owner",
+		attribute.Int64("user_id", doerID),
+		attribute.Bool("doer_is_signed", ctx.IsSigned),
+		attribute.Bool("doer_is_site_admin", ctx.IsUserSiteAdmin()),
+		attribute.Int64("repo_list_owner_id", u.ID),
+		attribute.Bool("repo_list_includes_private", private),
+		attribute.Bool("token_public_only", ctx.PublicOnly))
+	defer utils.EndAction(ctx, span)
 	opts := utils.GetListOptions(ctx)
 
 	searchOpts := repo_model.SearchRepoOptions{
@@ -50,6 +64,22 @@ func listUserRepos(ctx *context.APIContext, u *user_model.User, private bool) {
 		}
 	}
 
+	otherOwners, privateToAnonymous, privatePublicOnly := 0, 0, 0
+	for _, r := range apiRepos {
+		if r.Owner == nil || r.Owner.ID != u.ID {
+			otherOwners++
+		}
+		if r.Private && !ctx.IsSigned {
+			privateToAnonymous++
+		}
+		if r.Private && ctx.PublicOnly {
+			privatePublicOnly++
+		}
+	}
+	span.SetAttributes(attribute.Int("repos_found", len(repos)), attribute.Int("repos_listed", len(apiRepos)),
+		attribute.Int64("repos_total", count), attribute.Int("repos_listed_of_other_owners", otherOwners),
+		attribute.Int("repos_private_listed_to_anonymous", privateToAnonymous),
+		attribute.Int("repos_private_listed_to_public_only_token", privatePublicOnly))
 	ctx.SetLinkHeader(count, opts.PageSize)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, &apiRepos)

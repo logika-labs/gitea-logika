@@ -22,6 +22,7 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 
+	"go.opentelemetry.io/otel/attribute"
 	"xorm.io/builder"
 )
 
@@ -49,6 +50,11 @@ func ListJobs(ctx *context.APIContext, ownerID, repoID, runID int64, runAttemptI
 	if ownerID != 0 && repoID != 0 {
 		setting.PanicInDevOrTesting("ownerID and repoID should not be both set")
 	}
+	span := startScoped(ctx, "api_actions_list", ownerID, repoID,
+		attribute.String("actions_list_kind", "jobs"),
+		attribute.Int64("actions_list_run_id", runID),
+		attribute.Int("actions_status_filters_requested", len(ctx.FormStrings("status"))))
+	defer utils.EndAction(ctx, span)
 	listOptions := utils.GetListOptions(ctx)
 	orderBy, ok := utils.ResolveSortOrder(ctx, actions_model.JobOrderByMap, actions_model.JobOrderByMap["asc"]["id"])
 	if !ok {
@@ -88,6 +94,22 @@ func ListJobs(ctx *context.APIContext, ownerID, repoID, runID int64, runAttemptI
 	if err := jobList.LoadAttributes(ctx, true); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	outside := 0
+	jobRepos := make([]*repo_model.Repository, 0, len(jobs))
+	for _, j := range jobs {
+		if (ownerID > 0 && j.OwnerID != ownerID) || (repoID > 0 && j.RepoID != repoID) || (runID > 0 && j.RunID != runID) {
+			outside++
+		}
+		if j.Run != nil {
+			jobRepos = append(jobRepos, j.Run.Repo)
+		}
+	}
+	span.SetAttributes(attribute.Int("actions_status_filters_applied", len(opts.Statuses)),
+		attribute.Int("actions_items_listed", len(jobs)), attribute.Int64("actions_items_total", total),
+		attribute.Int("actions_items_outside_scope", outside))
+	if opts.AccessibleRepoIDsSubQuery != nil {
+		span.SetAttributes(attribute.Int("actions_items_in_unreadable_repo", countUnreadable(ctx, jobRepos)))
 	}
 
 	res.Entries = make([]*api.ActionWorkflowJob, len(jobs))
@@ -156,6 +178,10 @@ func ListRuns(ctx *context.APIContext, ownerID, repoID int64, workflowID string)
 	if ownerID != 0 && repoID != 0 {
 		setting.PanicInDevOrTesting("ownerID and repoID should not be both set")
 	}
+	span := startScoped(ctx, "api_actions_list", ownerID, repoID,
+		attribute.String("actions_list_kind", "runs"),
+		attribute.Int("actions_status_filters_requested", len(ctx.FormStrings("status"))))
+	defer utils.EndAction(ctx, span)
 	listOptions := utils.GetListOptions(ctx)
 	opts := actions_model.FindRunOptions{
 		OwnerID:     ownerID,
@@ -225,8 +251,15 @@ func ListRuns(ctx *context.APIContext, ownerID, repoID int64, workflowID string)
 	}
 
 	res.Entries = make([]*api.ActionWorkflowRun, 0, len(runs))
+	dropped, outside := 0, 0
+	runRepos := make([]*repo_model.Repository, 0, len(runs))
 	for _, run := range runs {
+		if (ownerID > 0 && run.OwnerID != ownerID) || (repoID > 0 && run.RepoID != repoID) {
+			outside++
+		}
+		runRepos = append(runRepos, run.Repo)
 		if run.Repo == nil {
+			dropped++
 			// Orphaned row: drop it rather than failing the page, so total stays an upper bound
 			// until "doctor check --run check-db-consistency" removes it.
 			total--
@@ -241,6 +274,12 @@ func ListRuns(ctx *context.APIContext, ownerID, repoID int64, workflowID string)
 		res.Entries = append(res.Entries, convertedRun)
 	}
 	res.TotalCount = total
+	span.SetAttributes(attribute.Int("actions_status_filters_applied", len(opts.Status)),
+		attribute.Int("actions_items_listed", len(res.Entries)), attribute.Int64("actions_items_total", total),
+		attribute.Int("actions_items_outside_scope", outside), attribute.Int("actions_runs_dropped_missing_repo", dropped))
+	if opts.AccessibleRepoIDsSubQuery != nil {
+		span.SetAttributes(attribute.Int("actions_items_in_unreadable_repo", countUnreadable(ctx, runRepos)))
+	}
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, &res)

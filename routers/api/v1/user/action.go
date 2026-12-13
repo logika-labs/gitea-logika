@@ -22,6 +22,8 @@ import (
 
 // create or update one secret of the user scope
 func CreateOrUpdateSecret(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "user", ctx.Doer.ID, "secret", "create_or_update")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation PUT /user/actions/secrets/{secretname} user updateUserSecret
 	// ---
 	// summary: Create or Update a secret value in a user scope
@@ -58,6 +60,7 @@ func CreateOrUpdateSecret(ctx *context.APIContext) {
 	}
 
 	actions := audit.SecretUpdate
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Doer.ID, "secret")
 	if created {
 		actions = audit.SecretAdd
 	}
@@ -72,6 +75,8 @@ func CreateOrUpdateSecret(ctx *context.APIContext) {
 
 // DeleteSecret delete one secret of the user scope
 func DeleteSecret(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "user", ctx.Doer.ID, "secret", "delete")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /user/actions/secrets/{secretname} user deleteUserSecret
 	// ---
 	// summary: Delete a secret in a user scope
@@ -101,11 +106,14 @@ func DeleteSecret(ctx *context.APIContext) {
 
 	audit.RecordScoped(ctx, ctx.Doer, nil, audit.SecretRemove, "secret", s.Name)
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Doer.ID, "secret")
 	ctx.Status(http.StatusNoContent)
 }
 
 // CreateVariable create a user-level variable
 func CreateVariable(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "user", ctx.Doer.ID, "variable", "create")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation POST /user/actions/variables/{variablename} user createUserVariable
 	// ---
 	// summary: Create a user-level variable
@@ -154,11 +162,14 @@ func CreateVariable(ctx *context.APIContext) {
 		return
 	}
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Doer.ID, "variable")
 	ctx.Status(http.StatusCreated)
 }
 
 // UpdateVariable update a user-level variable which is created by current doer
 func UpdateVariable(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "user", ctx.Doer.ID, "variable", "update")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation PUT /user/actions/variables/{variablename} user updateUserVariable
 	// ---
 	// summary: Update a user-level variable which is created by current doer
@@ -210,11 +221,14 @@ func UpdateVariable(ctx *context.APIContext) {
 		return
 	}
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Doer.ID, "variable")
 	ctx.Status(http.StatusNoContent)
 }
 
 // DeleteVariable delete a user-level variable which is created by current doer
 func DeleteVariable(ctx *context.APIContext) {
+	span := utils.StartActionsItemChange(ctx, "api_actions_item_change", "user", ctx.Doer.ID, "variable", "delete")
+	defer utils.EndAction(ctx, span)
 	// swagger:operation DELETE /user/actions/variables/{variablename} user deleteUserVariable
 	// ---
 	// summary: Delete a user-level variable which is created by current doer
@@ -241,6 +255,7 @@ func DeleteVariable(ctx *context.APIContext) {
 		return
 	}
 
+	utils.RecordActionsItemsAfter(ctx, span, ctx.Doer.ID, "variable")
 	ctx.Status(http.StatusNoContent)
 }
 
