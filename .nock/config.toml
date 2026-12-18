@@ -1,0 +1,25 @@
+# nock's settings. Defaults live in .nock/core/nock/configuration.py;
+# machine-specific overrides go in .nock/local/config.toml (not committed).
+
+branch = "main"
+
+# Checks `.nock/nock check` runs besides the @nock.check functions in
+# .nock/tools/. Exit 0 passes, 1 fails (the code is wrong), anything else
+# means the machine is.
+# [checks.lint]
+# command = "ruff check ."
+# fix = "ruff check --fix ."
+#
+# [checks.test]
+# command = "pytest -q"
+
+[agent]
+# The model of the agents nock dispatches (the sharer that vets a round's summary); empty is Claude Code's default.
+model = ""
+
+[permissions]
+# How Claude Code treats a command only the owner may set off (confirm=True):
+# "ask" has the owner approve each call, even in bypass mode; "allow" lets the
+# agent run it, when the owner's request calls for it. `nock init` rewrites
+# the rules after a change.
+confirm = "ask"

@@ -1,0 +1,26 @@
+title = "Improve"
+summary = "Improve the project's .nock/ toolbox from its telemetry."
+relevant = "Every project with nock."
+
+[due]
+# Due after 50 tool runs, or any tool failing 3 times, since the last run.
+measure = "tools"
+threshold = 50
+
+
+[material.process]
+python = "process"
+
+[lead]
+reads = ["process"]
+writes = ["report.md"]
+
+[[agents]]
+name = "improve"
+reads = ["process"]
+changes = [".nock/tools/", ".nock/config.toml"]
+
+[end]
+checks = ["nock-tools"]
+commit = [".nock/tools", ".nock/config.toml"]
+kinds = ["add", "change", "retire", "check", "other"]

@@ -1,0 +1,8 @@
+{
+  "ledger": "gitea",
+  "components": [],
+  "config": {
+    "generate": [],
+    "ignore": []
+  }
+}

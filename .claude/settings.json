@@ -1,0 +1,82 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "logika hook session-start",
+            "timeout": 900
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.nock/nock hook SessionStart"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "logika hook stop",
+            "timeout": 900
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.nock/nock hook Stop"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.nock/nock hook PreToolUse",
+            "if": "Bash(*.nock/nock *)"
+          }
+        ],
+        "matcher": "Bash"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.nock/nock hook SessionEnd"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(.nock/nock)",
+      "Bash(.nock/nock --help)",
+      "Bash(.nock/nock check:*)",
+      "Bash(.nock/nock docs:*)",
+      "Bash(.nock/nock query:*)",
+      "Bash(.nock/nock status:*)",
+      "Bash(.nock/nock config:*)",
+      "Bash(.nock/nock reflect:*)"
+    ],
+    "ask": [
+      "Bash(.nock/nock share:*)",
+      "Bash(.nock/nock report:*)",
+      "Bash(.nock/nock init:*)",
+      "Bash(.nock/nock upgrade:*)"
+    ]
+  }
+}

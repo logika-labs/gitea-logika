@@ -1,0 +1,14 @@
+# The team's settings: whatever the people working on this project share,
+# committed. `.nock/nock config` lists and sets them; the code's
+# settings are in .nock/config.toml, one machine's in .nock/local/config.toml.
+
+# Whether nock speaks up unasked: the primer's advice, the toolbox and an
+# occasional word on where things stand at a session's start. false: silent unless asked.
+reminders = true
+
+# Whether nock shares a usage report with its makers, weekly: counts and
+# categories, and a random id for the project, never code, paths, names or
+# text. Unset until the owner answers nock's question, and nothing is sent
+# unless it is true; false sends nothing at all. `.nock/nock config share` shows
+# exactly what would be sent.
+# share = false

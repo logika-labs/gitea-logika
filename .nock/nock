@@ -1,0 +1,11 @@
+#!/bin/sh
+# nock, vendored: the code is in .nock/core and belongs to this project.
+# It needs Python 3.12 or newer and nothing else; NOCK_PYTHON picks the interpreter.
+# NOCK_SOURCE runs nock from elsewhere, such as a checkout's src/.
+here="$(cd "$(dirname "$0")" && pwd -P)"
+separator=: python=python3
+case "${OSTYPE:-}" in
+# Git Bash on Windows: Windows' Python reads a Windows path list, and has no python3 of its own.
+msys*) here="$(cd "$here" && pwd -W)" separator=';' python=python && export PYTHONUTF8=1 ;;
+esac
+PYTHONPATH="${NOCK_SOURCE:-$here/core}${PYTHONPATH:+$separator$PYTHONPATH}" exec "${NOCK_PYTHON:-$python}" -m nock "$@"
