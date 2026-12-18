@@ -5,9 +5,12 @@
 package main
 
 import (
+	"context"
+	_ "embed"
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"gitea.dev/cmd"
@@ -23,6 +26,7 @@ import (
 	_ "gitea.dev/modules/markup/orgmode"
 
 	"github.com/urfave/cli/v3"
+	"logika.host/logikaotel"
 )
 
 // these flags will be set by the build flags
@@ -37,16 +41,42 @@ func init() {
 	setting.AppStartTime = time.Now().UTC()
 }
 
+//go:embed logika.json
+var logikaLedger []byte
+
 func main() {
 	gitproxy.MaybeTunnel()
+	shutdownLogika := startLogika()
 	cli.OsExiter = func(code int) {
 		log.GetManager().Close()
+		shutdownLogika()
 		os.Exit(code)
 	}
 	app := cmd.NewMainApp(cmd.AppVersion{Version: Version, Extra: formatBuiltWith()})
 	_ = cmd.RunMainApp(app, os.Args...) // all errors should have been handled by the RunMainApp
 	// flush the queued logs before exiting, it is a MUST, otherwise there will be log loss
 	log.GetManager().Close()
+	shutdownLogika()
+}
+
+// startLogika exports to Logika only where the deploy gives an SDK key: most Gitea instances run without one.
+func startLogika() func() {
+	if os.Getenv("OTEL_EXPORTER_OTLP_HEADERS") == "" {
+		return func() {}
+	}
+	ledger, err := logikaotel.ParseLedger(logikaLedger)
+	if err != nil {
+		log.Fatal("Unable to parse the embedded logika.json: %v", err)
+	}
+	inst, err := logikaotel.Start(context.Background(),
+		logikaotel.WithServiceVersion(Version),
+		logikaotel.WithLedgerData(ledger),
+	)
+	if err != nil {
+		log.Fatal("Unable to start Logika: %v", err)
+	}
+	log.ExportToOpenTelemetry(inst.LoggerProvider())
+	return sync.OnceFunc(func() { _ = inst.Shutdown(context.Background()) })
 }
 
 func formatBuiltWith() string {

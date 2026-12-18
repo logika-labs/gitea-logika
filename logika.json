@@ -1,8 +1,113 @@
 {
   "ledger": "gitea",
-  "components": [],
+  "components": [
+    {
+      "name": "server",
+      "paths": [
+        "main.go",
+        "main_timezones.go",
+        "cmd",
+        "models",
+        "modules",
+        "routers",
+        "services",
+        "modelmigration"
+      ],
+      "languages": [
+        "go"
+      ],
+      "init": [
+        "main.go"
+      ],
+      "version": "main.go: Version",
+      "conventions": {
+        "notes": "Version is set at build by the Makefile's -ldflags -X main.Version=$(GITEA_VERSION), from the git tag. The build commit comes from go build's vcs.revision stamp (the Dockerfile bind-mounts .git for make backend; release CI builds in a checkout). logika.json is embedded in the binary (main.go) since Gitea's working directory varies."
+      }
+    }
+  ],
   "config": {
     "generate": [],
-    "ignore": []
+    "ignore": [
+      "**/*_test.go",
+      "tests/**",
+      "tools/**",
+      "build/**",
+      "contrib/**",
+      "modules/test/**",
+      "modules/testlogger/**",
+      "models/unittest/**",
+      "models/fixtures/**",
+      "services/contexttest/**",
+      "modelmigration/migrationtest/**",
+      "modelmigration/fixtures/**",
+      "modelmigration/v1_*/**",
+      "modelmigration/base/**"
+    ],
+    "immaterial": [
+      {
+        "path": "main.go",
+        "function": "main",
+        "reason": "process entry: dispatches to the CLI command whose own events log the work; the enhancer's instance start and end show the process's life"
+      },
+      {
+        "path": "main.go",
+        "function": "startLogika",
+        "reason": "starts the exporter itself: whether it started shows in Logika's handshake and instance markers, nothing a rule could compare"
+      },
+      {
+        "path": "main.go",
+        "function": "formatBuiltWith",
+        "reason": "formats the build description for the version string, decides nothing"
+      },
+      {
+        "path": "modules/log/otel.go",
+        "reason": "forwards Gitea's own warning and error log records to Logika: its output is the records themselves"
+      },
+      {
+        "params": [
+          "http_request.http_method",
+          "http_request.url_path",
+          "http_request.http_route"
+        ],
+        "reason": "context: which request it was; the decisions a request makes are judged by the handler and service events beneath it"
+      },
+      {
+        "params": [
+          "http_request.http_status"
+        ],
+        "reason": "context: a 5xx already fails the span and a panic records its error; each refusal's reason and inputs are judged by the event of the handler that decides it"
+      }
+    ]
+  },
+  "events": [
+    {
+      "name": "http_request",
+      "message": "{http_method} {url_path} answered {http_status}",
+      "params": [
+        "http_method",
+        "url_path",
+        "http_route?",
+        "http_status?"
+      ],
+      "span": {}
+    }
+  ],
+  "params": {
+    "http_method": {
+      "type": "str",
+      "description": "the request's HTTP method as received"
+    },
+    "url_path": {
+      "type": "str",
+      "description": "the request's URL path as received, without the query"
+    },
+    "http_route": {
+      "type": "str",
+      "description": "the route pattern the router matched, empty when none did"
+    },
+    "http_status": {
+      "type": "int",
+      "description": "the HTTP status written to the client, 0 when none was written"
+    }
   }
 }

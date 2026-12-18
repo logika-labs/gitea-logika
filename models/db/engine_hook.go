@@ -25,7 +25,7 @@ func (*EngineHook) BeforeProcess(c *contexts.ContextHook) (context.Context, erro
 	if c.Ctx.Value(ContextKeyTestFixtures) != nil {
 		return c.Ctx, nil
 	}
-	ctx, _ := gtprof.GetTracer().Start(c.Ctx, gtprof.TraceSpanDatabase)
+	ctx, _ := gtprof.GetTracer().Start(c.Ctx, gtprof.TraceSpanDatabase) // logika: ignore[dynamic-span-name] -- Gitea's built-in gtprof profiler, not OpenTelemetry
 	return ctx, nil
 }
 

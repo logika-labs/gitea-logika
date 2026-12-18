@@ -21,6 +21,7 @@ import (
 	"gitea.dev/modules/setting/config"
 	"gitea.dev/modules/storage"
 	"gitea.dev/modules/tempdir"
+	"gitea.dev/modules/test"
 	"gitea.dev/modules/testlogger"
 	"gitea.dev/modules/util"
 
@@ -44,6 +45,12 @@ func MainTest(m *testing.M, testOptsArg ...*TestOptions) {
 
 func mainTest(m *testing.M, testOptsArg ...*TestOptions) int {
 	testOpts := util.OptionalArg(testOptsArg, &TestOptions{})
+
+	shutdownLogika, err := test.StartLogika()
+	if err != nil {
+		return testlogger.MainErrorf("Failed to start Logika: %v", err)
+	}
+	defer shutdownLogika()
 
 	tempWorkPath, tempCleanup, err := tempdir.OsTempDir("gitea-test").MkdirTempRandom("unit-test-dir-")
 	if err != nil {

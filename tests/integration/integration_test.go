@@ -26,6 +26,7 @@ import (
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/test"
 	"gitea.dev/modules/testlogger"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
@@ -82,7 +83,13 @@ func TestMain(m *testing.M) {
 	if flag.Lookup("test.list").Value.String() != "" {
 		os.Exit(m.Run())
 	}
-	os.Exit(testMain(m))
+	shutdownLogika, err := test.StartLogika()
+	if err != nil {
+		os.Exit(testlogger.MainErrorf("Failed to start Logika: %v", err))
+	}
+	exitCode := testMain(m)
+	shutdownLogika()
+	os.Exit(exitCode)
 }
 
 type TestSession struct {

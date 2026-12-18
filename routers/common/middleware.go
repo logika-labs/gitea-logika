@@ -21,7 +21,13 @@ import (
 	"gitea.com/go-chi/session"
 	"github.com/chi-middleware/proxy"
 	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/routers/common")
 
 // ProtocolMiddlewares returns HTTP protocol related middlewares, and it provides a global panic recovery
 func ProtocolMiddlewares() (handlers []any) {
@@ -73,16 +79,31 @@ func RequestContextHandler() func(h http.Handler) http.Handler {
 			ctx, finished := reqctx.NewRequestContext(req.Context(), profDesc)
 			defer finished()
 
-			ctx, span := gtprof.GetTracer().Start(ctx, gtprof.TraceSpanHTTP)
+			ctx, span := gtprof.GetTracer().Start(ctx, gtprof.TraceSpanHTTP) // logika: ignore[dynamic-span-name] -- Gitea's built-in gtprof profiler, not OpenTelemetry
+			ctx, otelSpan := tracer.Start(ctx, "http_request", trace.WithAttributes(
+				attribute.String("http_method", req.Method),
+				attribute.String("url_path", req.URL.Path),
+			))
 			req = req.WithContext(ctx)
 			defer func() {
 				chiCtx := chi.RouteContext(req.Context())
 				span.SetAttributeString(gtprof.TraceAttrHTTPRoute, chiCtx.RoutePattern())
 				span.End()
+				status := respWriter.WrittenStatus()
+				otelSpan.SetAttributes(
+					attribute.String("http_route", chiCtx.RoutePattern()),
+					attribute.Int64("http_status", int64(status)),
+				)
+				if status >= http.StatusInternalServerError {
+					otelSpan.SetStatus(codes.Error, http.StatusText(status))
+				}
+				otelSpan.End()
 			}()
 
 			defer func() {
 				if recovered := recover(); recovered != nil {
+					otelSpan.RecordError(fmt.Errorf("panic: %v", recovered))
+					otelSpan.SetStatus(codes.Error, "panic")
 					renderPanicErrorPage(respWriter, req, recovered) // it should never panic, and it handles the stack trace internally
 				}
 			}()

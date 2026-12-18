@@ -149,7 +149,7 @@ type mutableContext interface {
 // So here we use our "reqctx" framework to achieve the same result: web request context could always see the latest "span".
 func (t *Tracer) StartInContext(ctx mutableContext, spanName string) (*TraceSpan, func()) {
 	curTraceSpan := GetContextSpan(ctx)
-	_, newTraceSpan := GetTracer().Start(ctx, spanName)
+	_, newTraceSpan := GetTracer().Start(ctx, spanName) // logika: ignore[dynamic-span-name] -- Gitea's built-in gtprof profiler, not OpenTelemetry
 	ctx.SetContextValue(contextKeySpan, newTraceSpan)
 	return newTraceSpan, func() {
 		newTraceSpan.End()

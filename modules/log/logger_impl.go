@@ -235,6 +235,7 @@ func (l *LoggerImpl) Log(skip int, event *Event, format string, logArgs ...any) 
 	event.MsgSimpleText = colorSprintf(false, format, msgArgs...)
 	event.msgFormat = format
 	event.msgArgs = msgArgs
+	exportEvent(event)
 	l.SendLogEvent(event)
 }
 
