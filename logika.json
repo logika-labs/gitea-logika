@@ -108,6 +108,34 @@
     "http_status": {
       "type": "int",
       "description": "the HTTP status written to the client, 0 when none was written"
+    },
+    "actor_id": {
+      "type": "int",
+      "description": "the id of the user doing it (the signed-in doer, the token's owner or the pusher), 0 when anonymous, -2 for Gitea Actions"
+    },
+    "actor_is_admin": {
+      "type": "bool",
+      "description": "whether the actor is a site administrator"
+    },
+    "owner_id": {
+      "type": "int",
+      "description": "the id of the user or organization that owns the repository or package acted on"
+    },
+    "repo_id": {
+      "type": "int",
+      "description": "the id of the repository acted on"
+    },
+    "user_id": {
+      "type": "int",
+      "description": "the id of the user acted on (not the actor)"
+    },
+    "org_id": {
+      "type": "int",
+      "description": "the id of the organization acted on"
+    },
+    "outcome": {
+      "type": "str",
+      "description": "how the unit of work ended, one value of the event's own enumerated set (done, refused_<reason>, skipped_<reason>, failed)"
     }
   }
 }
