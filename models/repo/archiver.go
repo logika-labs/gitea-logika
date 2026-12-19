@@ -14,6 +14,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -154,6 +156,23 @@ func (opts FindRepoArchiversOption) ToOrders() string {
 
 // SetArchiveRepoState sets if a repo is archived
 func SetArchiveRepoState(ctx context.Context, repo *Repository, isArchived bool) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_archive_state_set", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Bool("repo_archived_requested", isArchived),
+		attribute.Bool("repo_archived_before", countSQL(ctx, "SELECT COUNT(*) FROM `repository` WHERE id = ? AND is_archived = ?", repo.ID, true) == 1),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Bool("repo_archived_after", countSQL(ctx, "SELECT COUNT(*) FROM `repository` WHERE id = ? AND is_archived = ?", repo.ID, true) == 1),
+				attribute.Int64("repo_archived_unix_after", countSQL(ctx, "SELECT archived_unix FROM `repository` WHERE id = ?", repo.ID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	repo.IsArchived = isArchived
 
 	if isArchived {
@@ -162,6 +181,9 @@ func SetArchiveRepoState(ctx context.Context, repo *Repository, isArchived bool)
 		repo.ArchivedUnix = timeutil.TimeStamp(0)
 	}
 
-	_, err = db.GetEngine(ctx).ID(repo.ID).Cols("is_archived", "archived_unix").NoAutoTime().Update(repo)
-	return err
+	if _, err = db.GetEngine(ctx).ID(repo.ID).Cols("is_archived", "archived_unix").NoAutoTime().Update(repo); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }

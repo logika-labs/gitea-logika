@@ -217,6 +217,9 @@ func TestAPICreateAndUpdateRelease(t *testing.T) {
 	}
 	unittest.AssertExistsAndLoadBean(t, rel)
 	assert.Equal(t, rel.Note, newRelease.Note)
+
+	MakeRequest(t, NewRequest(t, "DELETE", urlStr).AddTokenAuth(token), http.StatusNoContent)
+	MakeRequest(t, NewRequest(t, "GET", urlStr).AddTokenAuth(token), http.StatusNotFound)
 }
 
 func TestAPICreateProtectedTagRelease(t *testing.T) {
@@ -450,5 +453,11 @@ func TestAPIUploadAssetRelease(t *testing.T) {
 
 		assert.Equal(t, "stream.bin", attachment.Name)
 		assert.EqualValues(t, len(bufImageBytes), attachment.Size)
+
+		attachmentURL := fmt.Sprintf("%s/%d", assetURL, attachment.ID)
+		resp = MakeRequest(t, NewRequestWithJSON(t, "PATCH", attachmentURL, &api.EditAttachmentOptions{Name: "renamed.bin"}).AddTokenAuth(token), http.StatusCreated)
+		assert.Equal(t, "renamed.bin", DecodeJSON(t, resp, &api.Attachment{}).Name)
+		MakeRequest(t, NewRequest(t, "DELETE", attachmentURL).AddTokenAuth(token), http.StatusNoContent)
+		MakeRequest(t, NewRequest(t, "GET", attachmentURL).AddTokenAuth(token), http.StatusNotFound)
 	})
 }

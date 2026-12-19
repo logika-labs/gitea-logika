@@ -14,6 +14,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -147,9 +149,12 @@ func removeTopicFromRepo(ctx context.Context, repoID int64, topic *Topic) error 
 }
 
 // RemoveTopicsFromRepo remove all topics from the repo and decrements respective topics repo count
-func RemoveTopicsFromRepo(ctx context.Context, repoID int64) error {
+func RemoveTopicsFromRepo(ctx context.Context, repoID int64) (err error) {
+	ctx, span := startTopicsChange(ctx, repoID, "remove_all")
+	outcome, removed := "failed", 0
+	defer func() { endTopicsChange(ctx, span, repoID, outcome, 0, removed, err) }()
 	e := db.GetEngine(ctx)
-	_, err := e.Where(
+	_, err = e.Where(
 		builder.In("id",
 			builder.Select("topic_id").From("repo_topic").Where(builder.Eq{"repo_id": repoID}),
 		),
@@ -158,10 +163,11 @@ func RemoveTopicsFromRepo(ctx context.Context, repoID int64) error {
 		return err
 	}
 
-	if _, err = e.Delete(&RepoTopic{RepoID: repoID}); err != nil {
+	deleted, err := e.Delete(&RepoTopic{RepoID: repoID})
+	if err != nil {
 		return err
 	}
-
+	outcome, removed = "done", int(deleted)
 	return nil
 }
 
@@ -219,8 +225,38 @@ func GetRepoTopicByName(ctx context.Context, repoID int64, topicName string) (*T
 	return nil, err
 }
 
+// startTopicsChange opens the span of a change to a repository's topics, counting its topics before.
+func startTopicsChange(ctx context.Context, repoID int64, op string) (context.Context, trace.Span) {
+	return tracer.Start(ctx, "repo_topics_change", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("topic_op", op),
+		attribute.Int64("repo_topic_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `repo_topic` WHERE repo_id = ?", repoID)),
+		attribute.Int64("topic_count_drift_before", topicCountDrift(ctx)),
+	))
+}
+
+// topicCountDrift is how far the topics' stored repository counts are from their links, over all topics.
+func topicCountDrift(ctx context.Context) int64 {
+	return countSQL(ctx, "SELECT COALESCE(SUM(repo_count), 0) - (SELECT COUNT(*) FROM `repo_topic`) FROM `topic`")
+}
+
+func endTopicsChange(ctx context.Context, span trace.Span, repoID int64, outcome string, added, removed int, err error) {
+	span.SetAttributes(attribute.Int64("topics_added", int64(added)), attribute.Int64("topics_removed", int64(removed)))
+	if err == nil {
+		span.SetAttributes(
+			attribute.Int64("repo_topic_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_topic` WHERE repo_id = ?", repoID)),
+			attribute.Int64("topic_count_drift_after", topicCountDrift(ctx)),
+		)
+	}
+	endSpan(span, outcome, err)
+}
+
 // AddTopic adds a topic name to a repository (if it does not already have it)
-func AddTopic(ctx context.Context, repoID int64, topicName string) (*Topic, error) {
+func AddTopic(ctx context.Context, repoID int64, topicName string) (_ *Topic, err error) {
+	ctx, span := startTopicsChange(ctx, repoID, "add")
+	outcome, added := "failed", 0
+	defer func() { endTopicsChange(ctx, span, repoID, outcome, added, 0, err) }()
+
 	return db.WithTx2(ctx, func(ctx context.Context) (*Topic, error) {
 		topic, err := GetRepoTopicByName(ctx, repoID, topicName)
 		if err != nil {
@@ -228,6 +264,7 @@ func AddTopic(ctx context.Context, repoID int64, topicName string) (*Topic, erro
 		}
 		if topic != nil {
 			// Repo already have topic
+			outcome = "skipped_present"
 			return topic, nil
 		}
 
@@ -239,18 +276,24 @@ func AddTopic(ctx context.Context, repoID int64, topicName string) (*Topic, erro
 		if err = syncTopicsInRepository(ctx, repoID); err != nil {
 			return nil, err
 		}
+		outcome, added = "done", 1
 		return topic, nil
 	})
 }
 
 // DeleteTopic removes a topic name from a repository (if it has it)
-func DeleteTopic(ctx context.Context, repoID int64, topicName string) (*Topic, error) {
+func DeleteTopic(ctx context.Context, repoID int64, topicName string) (_ *Topic, err error) {
+	ctx, span := startTopicsChange(ctx, repoID, "delete")
+	outcome, removed := "failed", 0
+	defer func() { endTopicsChange(ctx, span, repoID, outcome, 0, removed, err) }()
+
 	topic, err := GetRepoTopicByName(ctx, repoID, topicName)
 	if err != nil {
 		return nil, err
 	}
 	if topic == nil {
 		// Repo doesn't have topic, can't be removed
+		outcome = "skipped_absent"
 		return nil, nil //nolint:nilnil // return nil to indicate that the topic does not exist
 	}
 
@@ -261,12 +304,17 @@ func DeleteTopic(ctx context.Context, repoID int64, topicName string) (*Topic, e
 		if err = syncTopicsInRepository(ctx, repoID); err != nil {
 			return nil, err
 		}
+		outcome, removed = "done", 1
 		return topic, nil
 	})
 }
 
 // SaveTopics save topics to a repository
-func SaveTopics(ctx context.Context, repoID int64, topicNames ...string) error {
+func SaveTopics(ctx context.Context, repoID int64, topicNames ...string) (err error) {
+	ctx, span := startTopicsChange(ctx, repoID, "save")
+	outcome, added, removed := "failed", 0, 0
+	defer func() { endTopicsChange(ctx, span, repoID, outcome, added, removed, err) }()
+
 	topics, err := db.Find[Topic](ctx, &FindTopicOptions{
 		RepoID: repoID,
 	})
@@ -321,19 +369,32 @@ func SaveTopics(ctx context.Context, repoID int64, topicNames ...string) error {
 			}
 		}
 
-		return syncTopicsInRepository(ctx, repoID)
+		if err := syncTopicsInRepository(ctx, repoID); err != nil {
+			return err
+		}
+		outcome, added, removed = "done", len(addedTopicNames), len(removeTopics)
+		return nil
 	})
 }
 
 // GenerateTopics generates topics from a template repository
-func GenerateTopics(ctx context.Context, templateRepo, generateRepo *Repository) error {
+func GenerateTopics(ctx context.Context, templateRepo, generateRepo *Repository) (err error) {
+	ctx, span := startTopicsChange(ctx, generateRepo.ID, "generate")
+	span.SetAttributes(attribute.Int64("source_repo_id", templateRepo.ID))
+	outcome, added := "failed", 0
+	defer func() { endTopicsChange(ctx, span, generateRepo.ID, outcome, added, 0, err) }()
 	for _, topic := range templateRepo.Topics {
-		if _, err := addTopicByNameToRepo(ctx, generateRepo.ID, topic); err != nil {
+		if _, err = addTopicByNameToRepo(ctx, generateRepo.ID, topic); err != nil {
 			return err
 		}
+		added++
 	}
 
-	return syncTopicsInRepository(ctx, generateRepo.ID)
+	if err = syncTopicsInRepository(ctx, generateRepo.ID); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 // syncTopicsInRepository makes sure topics in the topics table are copied into the topics field of the repository

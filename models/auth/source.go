@@ -16,6 +16,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm"
 	"xorm.io/xorm/convert"
@@ -215,11 +217,22 @@ func (source *Source) TwoFactorShouldSkip() bool {
 
 // CreateSource inserts a AuthSource in the DB if not already
 // existing with the given name.
-func CreateSource(ctx context.Context, source *Source) error {
+func CreateSource(ctx context.Context, source *Source) (err error) {
+	ctx, span := tracer.Start(ctx, "auth_source_create", trace.WithAttributes(
+		attribute.Int64("auth_source_type", int64(source.Type)),
+		attribute.Bool("auth_source_active", source.IsActive),
+		attribute.Bool("auth_source_sync_requested", source.IsSyncEnabled),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_name_taken", nil, err))
+	}()
 	has, err := db.GetEngine(ctx).Where("name=?", source.Name).Exist(new(Source))
 	if err != nil {
 		return err
 	} else if has {
+		outcome = "refused_name_taken"
 		return ErrSourceAlreadyExist{source.Name}
 	}
 	// Synchronization is only available with LDAP for now
@@ -231,6 +244,11 @@ func CreateSource(ctx context.Context, source *Source) error {
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.Int64("auth_source_id", source.ID),
+		attribute.Bool("auth_source_sync_stored", source.IsSyncEnabled),
+	)
+	outcome = "created"
 
 	if !source.IsActive {
 		return nil
@@ -245,10 +263,13 @@ func CreateSource(ctx context.Context, source *Source) error {
 
 	err = registerableSource.RegisterSource()
 	if err != nil {
+		outcome = "failed_register"
 		// remove the AuthSource in case of errors while registering configuration
 		if _, err := db.GetEngine(ctx).ID(source.ID).Delete(new(Source)); err != nil {
 			log.Error("CreateSource: Error while wrapOpenIDConnectInitializeError: %v", err)
 		}
+		left, _ := db.GetEngine(ctx).ID(source.ID).Count(new(Source))
+		span.SetAttributes(attribute.Int64("auth_source_rows_left", left))
 	}
 	return err
 }
@@ -309,7 +330,18 @@ func GetSourceByID(ctx context.Context, id int64) (*Source, error) {
 }
 
 // UpdateSource updates a Source record in DB.
-func UpdateSource(ctx context.Context, source *Source) error {
+func UpdateSource(ctx context.Context, source *Source) (err error) {
+	ctx, span := tracer.Start(ctx, "auth_source_update", trace.WithAttributes(
+		attribute.Int64("auth_source_id", source.ID),
+		attribute.Int64("auth_source_type", int64(source.Type)),
+		attribute.Bool("auth_source_active", source.IsActive),
+		attribute.Bool("auth_source_sync_requested", source.IsSyncEnabled),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_name_taken", nil, err))
+	}()
 	var originalSource *Source
 	if source.IsOAuth2() {
 		// keep track of the original values so we can restore in case of errors while registering OAuth2 providers
@@ -318,11 +350,34 @@ func UpdateSource(ctx context.Context, source *Source) error {
 			return err
 		}
 	}
+	if before, has, _ := db.Get[Source](ctx, builder.Eq{"id": source.ID}); before != nil && has {
+		span.SetAttributes(
+			attribute.Int64("auth_source_type_before", int64(before.Type)),
+			attribute.Bool("auth_source_active_before", before.IsActive),
+			attribute.Bool("auth_source_sync_before", before.IsSyncEnabled),
+		)
+	}
+	defer func() {
+		if after, has, _ := db.Get[Source](ctx, builder.Eq{"id": source.ID}); after != nil && has {
+			span.SetAttributes(
+				attribute.Int64("auth_source_type_stored", int64(after.Type)),
+				attribute.Bool("auth_source_active_stored", after.IsActive),
+				attribute.Bool("auth_source_sync_stored", after.IsSyncEnabled),
+				attribute.Bool("auth_source_name_stored_as_requested", after.Name == source.Name),
+			)
+		}
+	}()
 
+	sameName, err := db.GetEngine(ctx).Where(builder.Eq{"name": source.Name}.And(builder.Neq{"id": source.ID})).Count(new(Source))
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("auth_sources_same_name", sameName))
 	has, err := db.GetEngine(ctx).Where("name=? AND id!=?", source.Name, source.ID).Exist(new(Source))
 	if err != nil {
 		return err
 	} else if has {
+		outcome = "refused_name_taken"
 		return ErrSourceAlreadyExist{source.Name}
 	}
 
@@ -330,6 +385,7 @@ func UpdateSource(ctx context.Context, source *Source) error {
 	if err != nil {
 		return err
 	}
+	outcome = "updated"
 
 	if !source.IsActive {
 		return nil
@@ -344,6 +400,7 @@ func UpdateSource(ctx context.Context, source *Source) error {
 
 	err = registerableSource.RegisterSource()
 	if err != nil {
+		outcome = "failed_register_restored"
 		// restore original values since we cannot update the provider itself
 		if _, err := db.GetEngine(ctx).ID(source.ID).AllCols().Update(originalSource); err != nil {
 			log.Error("UpdateSource: Error while wrapOpenIDConnectInitializeError: %v", err)

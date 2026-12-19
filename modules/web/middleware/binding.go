@@ -16,7 +16,12 @@ import (
 	"gitea.dev/modules/validation"
 
 	"gitea.com/go-chi/binding" //nolint:depguard // this package wraps it
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/web/middleware")
 
 type (
 	ValidateContext      = structs.ValidateContext
@@ -36,7 +41,9 @@ func BindFormAny[T any](req *http.Request, binder *binding.Binder, _ T) (ret *T,
 		panic("BindFormAny: template type must be a struct and the function returns its pointer")
 	}
 	form := new(T)
+	_, span := tracer.Start(req.Context(), "web_form_bind", formBindAttrs(req, typ.String()))
 	errs := binder.Bind(req, form)
+	endFormBindSpan(span, errs)
 	return form, errs
 }
 
@@ -48,9 +55,35 @@ func BindFormValidate[T Form](req *http.Request, binder *binding.Binder) (ret T,
 	structType := ptrType.Elem()
 	ptrVal := reflect.New(structType)
 	form := ptrVal.Interface().(Form) //nolint:forcetypeassert // must implement Form
+	_, span := tracer.Start(req.Context(), "web_form_bind", formBindAttrs(req, structType.String()))
 	errs := binder.Bind(req, form)
 	errs = form.Validate(&ValidateContext{Locale: locale}, errs)
+	endFormBindSpan(span, errs)
 	return form.(T), errs //nolint:forcetypeassert // must be type T
+}
+
+func formBindAttrs(req *http.Request, formType string) trace.SpanStartOption {
+	return trace.WithAttributes(
+		attribute.String("web_form_type", formType),
+		attribute.String("web_form_content_type", req.Header.Get("Content-Type")),
+	)
+}
+
+// endFormBindSpan closes a binding with what was refused and why: a refusal of the client's input, never ours
+func endFormBindSpan(span trace.Span, errs validation.BindingErrors) {
+	classes := make([]string, 0, len(errs))
+	fields := make([]string, 0, len(errs))
+	for _, e := range errs {
+		classes = append(classes, e.Classification)
+		fields = append(fields, e.FieldNames...)
+	}
+	span.SetAttributes(
+		attribute.Int64("web_form_error_count", int64(len(errs))),
+		attribute.StringSlice("web_form_error_classes", classes),
+		attribute.StringSlice("web_form_error_fields", fields),
+		attribute.String("outcome", util.Iif(len(errs) == 0, "bound", "invalid")),
+	)
+	span.End()
 }
 
 // AssignForm assign form values back to the template data, the template variable names are in "snake_case"

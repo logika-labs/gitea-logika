@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	golog "log"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"gitea.dev/services/doctor"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newDoctorCommand() *cli.Command {
@@ -96,7 +99,22 @@ You should back-up your database before doing this and ensure that your database
 	}
 }
 
-func runRecreateTable(ctx context.Context, cmd *cli.Command) error {
+func runRecreateTable(ctx context.Context, cmd *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "doctor_recreate_table", trace.WithAttributes(attribute.StringSlice("db_tables_requested", cmd.Args().Slice())))
+	var swallowed error
+	var refusal string
+	defer func() {
+		if swallowed != nil {
+			endSpan(span, "", swallowed)
+			return
+		}
+		if refusal == "" && errors.Is(err, modelmigration.ErrDBNotCurrent) {
+			refusal = "refused_db_not_current"
+		} else if refusal == "" {
+			refusal = refusalOf(err)
+		}
+		endSpan(span, refusal, err)
+	}()
 	// Redirect the default golog to here
 	golog.SetFlags(0)
 	golog.SetPrefix("")
@@ -116,6 +134,8 @@ func runRecreateTable(ctx context.Context, cmd *cli.Command) error {
 	if err := db.InitEngine(ctx); err != nil {
 		cprintln(cmd, err)
 		cprintln(cmd, "Check if you are using the right config file. You can use a --config directive to specify one.")
+		// the command exits 0 here, but no table was recreated
+		swallowed = err
 		return nil
 	}
 
@@ -127,11 +147,13 @@ func runRecreateTable(ctx context.Context, cmd *cli.Command) error {
 
 	beans, err := db.NamesToBean(names...)
 	if err != nil {
+		refusal = "refused_not_found" // a name that matches no table is the operator's input
 		return err
 	}
+	span.SetAttributes(attribute.Int64("db_tables_recreated", int64(len(beans))))
 	recreateTables := base.RecreateTables(beans...)
 
-	return db.InitEngineWithMigration(context.Background(), func(ctx context.Context, x db.EngineMigration) error {
+	return db.InitEngineWithMigration(trace.ContextWithSpan(context.Background(), span), func(ctx context.Context, x db.EngineMigration) error {
 		if err := modelmigration.EnsureUpToDate(ctx, x); err != nil {
 			return err
 		}
@@ -161,7 +183,22 @@ func setupDoctorDefaultLogger(cmd *cli.Command, colorize bool) {
 	}
 }
 
-func runDoctorCheck(ctx context.Context, cmd *cli.Command) error {
+func runDoctorCheck(ctx context.Context, cmd *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "doctor_run", trace.WithAttributes(
+		attribute.Bool("doctor_list", cmd.IsSet("list")),
+		attribute.Bool("doctor_run_all", cmd.Bool("all")),
+		attribute.Bool("doctor_run_default", cmd.Bool("default")),
+		attribute.Bool("doctor_fix", cmd.Bool("fix")),
+		attribute.StringSlice("doctor_checks_requested", cmd.StringSlice("run")),
+		attribute.Int64("doctor_checks_available", int64(len(doctor.Checks))),
+		attribute.Int64("doctor_checks_default_available", int64(countDefaultChecks())),
+	))
+	var outcome string
+	var selected []string
+	defer func() {
+		span.SetAttributes(attribute.StringSlice("doctor_checks_selected", selected))
+		endSpan(span, outcome, err)
+	}()
 	colorize := log.CanColorStdout
 	if cmd.IsSet("color") {
 		colorize = cmd.Bool("color")
@@ -188,6 +225,7 @@ func runDoctorCheck(ctx context.Context, cmd *cli.Command) error {
 			_, _ = w.Write([]byte(check.Title))
 			_, _ = w.Write([]byte{'\n'})
 		}
+		outcome = "listed"
 		return w.Flush()
 	}
 
@@ -205,6 +243,7 @@ func runDoctorCheck(ctx context.Context, cmd *cli.Command) error {
 			}
 		}
 		if len(runNamesSet) > 0 {
+			outcome = "refused_unknown_checks"
 			return fmt.Errorf("unknown checks: %q", strings.Join(runNamesSet.Values(), ","))
 		}
 	} else {
@@ -214,5 +253,18 @@ func runDoctorCheck(ctx context.Context, cmd *cli.Command) error {
 			}
 		}
 	}
+	for _, check := range checks {
+		selected = append(selected, check.Name)
+	}
 	return doctor.RunChecks(ctx, colorize, cmd.Bool("fix"), checks)
+}
+
+// countDefaultChecks counts the registered checks marked default, apart from the selection runDoctorCheck makes
+func countDefaultChecks() (n int) {
+	for _, c := range doctor.Checks {
+		if c.IsDefault {
+			n++
+		}
+	}
+	return n
 }

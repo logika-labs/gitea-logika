@@ -11,7 +11,13 @@ import (
 
 	"gitea.dev/modules/highlight"
 	"gitea.dev/modules/indexer/code/internal"
+	indexer_internal "gitea.dev/modules/indexer/internal"
+	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Result a search result to display
@@ -130,15 +136,39 @@ func searchResult(result *internal.SearchResult, startIndex, endIndex int) (*Res
 }
 
 // PerformSearch perform a search on a repository
-func PerformSearch(ctx context.Context, opts *SearchOptions) (int64, []*Result, []*SearchResultLanguages, error) {
+func PerformSearch(ctx context.Context, opts *SearchOptions) (_ int64, _ []*Result, _ []*SearchResultLanguages, err error) {
 	if opts == nil || len(opts.Keyword) == 0 {
 		return 0, nil, nil, nil
 	}
+
+	_, pageSize := opts.GetSkipTake()
+	actorID, actorIsAdmin, inRequest := indexer_internal.SignedUser(ctx)
+	ctx, span := tracer.Start(ctx, "code_search", trace.WithAttributes(
+		attribute.Int64("actor_id", actorID),
+		attribute.Bool("actor_is_admin", actorIsAdmin),
+		attribute.Bool("search_for_request", inRequest),
+		attribute.String("index_backend", setting.Indexer.RepoType),
+		attribute.String("search_mode", string(opts.SearchMode)),
+		attribute.Int64("search_keyword_length", int64(len(opts.Keyword))),
+		attribute.Int64("search_repo_count", int64(len(opts.RepoIDs))),
+		attribute.Int64("search_page_size", int64(pageSize)),
+	))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	total, results, resultLanguages, err := (*globalIndexer.Load()).Search(ctx, opts)
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	span.SetAttributes(
+		attribute.Int64("search_hits", int64(len(results))),
+		attribute.Int64("search_total", total),
+	)
 
 	displayResults := make([]*Result, len(results))
 

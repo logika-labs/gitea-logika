@@ -14,11 +14,27 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ServeBlob download a git.Blob
-func ServeBlob(ctx *context.Base, repo *repo_model.Repository, filePath string, blob *git.Blob, lastModified *time.Time) error {
+func ServeBlob(ctx *context.Base, repo *repo_model.Repository, filePath string, blob *git.Blob, lastModified *time.Time) (err error) {
+	_, span := tracer.Start(ctx, "blob_serve", trace.WithAttributes(attribute.Int64("repo_id", repo.ID), attribute.Bool("repo_is_private", repo.IsPrivate)))
+	outcome := "failed"
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	if httpcache.HandleGenericETagPrivateCache(ctx.Req, ctx.Resp, `"`+blob.ID.String()+`"`, lastModified) {
+		outcome = "not_modified"
 		return nil
 	}
 
@@ -35,11 +51,19 @@ func ServeBlob(ctx *context.Base, repo *repo_model.Repository, filePath string, 
 	if lastModified == nil {
 		lastModified = new(time.Time)
 	}
-	httplib.ServeUserContentByReader(ctx.Req, ctx.Resp, blob.Size(ctx), dataRc, httplib.ServeHeaderOptions{
+	cacheIsPublic := !repo.IsPrivate && repo.Owner.Visibility == structs.VisibleTypePublic
+	blobSize := blob.Size(ctx)
+	span.SetAttributes(
+		attribute.String("owner_visibility", repo.Owner.Visibility.String()),
+		attribute.Bool("cache_is_public", cacheIsPublic),
+		attribute.Int64("blob_size", blobSize),
+	)
+	httplib.ServeUserContentByReader(ctx.Req, ctx.Resp, blobSize, dataRc, httplib.ServeHeaderOptions{
 		Filename:      path.Base(filePath),
-		CacheIsPublic: !repo.IsPrivate && repo.Owner.Visibility == structs.VisibleTypePublic,
+		CacheIsPublic: cacheIsPublic,
 		CacheDuration: setting.StaticCacheTime,
 		LastModified:  *lastModified,
 	})
+	outcome = "served"
 	return nil
 }

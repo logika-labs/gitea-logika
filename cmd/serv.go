@@ -6,6 +6,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -33,6 +34,9 @@ import (
 
 	"github.com/kballard/go-shellquote"
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newServCommand() *cli.Command {
@@ -62,12 +66,23 @@ func setup(ctx context.Context, debug bool) {
 	}
 	setting.MustInstalled()
 	if _, err := os.Stat(setting.RepoRootPath); err != nil {
-		_ = fail(ctx, "Unable to access repository path", "Unable to access repository path %q, err: %v", setting.RepoRootPath, err)
+		failSpan(ctx, fail(ctx, "Unable to access repository path", "Unable to access repository path %q, err: %v", setting.RepoRootPath, err))
 		return
 	}
 	if err := git.InitSimple(); err != nil {
-		_ = fail(ctx, "Failed to init git", "Failed to init git, err: %v", err)
+		failSpan(ctx, fail(ctx, "Failed to init git", "Failed to init git, err: %v", err))
 	}
+}
+
+// failSpan makes a setup failure the command carries on from loud on the command's span
+func failSpan(ctx context.Context, err error) {
+	msg := err.Error()
+	if fe, ok := errors.AsType[failError](err); ok {
+		msg = fe.msg
+	}
+	span := trace.SpanFromContext(ctx)
+	span.RecordError(errors.New(msg))
+	span.SetStatus(codes.Error, msg)
 }
 
 // fail prints message to stdout, it's mainly used for git serv and git hook commands.
@@ -96,8 +111,9 @@ func fail(ctx context.Context, userMessage, logMsgFmt string, args ...any) error
 			logMsg = userMessage + ". " + logMsg
 		}
 		_ = private.SSHLog(ctx, true, logMsg)
+		return failError{msg: logMsg}
 	}
-	return cli.Exit("", 1)
+	return failError{msg: userMessage}
 }
 
 // handleCliResponseExtra handles the extra response from the cli sub-commands
@@ -134,12 +150,21 @@ func getAccessMode(verb, lfsVerb string) (mode perm.AccessMode, ok bool) {
 	return perm.AccessModeNone, false
 }
 
-func runServ(ctx context.Context, c *cli.Command) error {
+func runServ(ctx context.Context, c *cli.Command) (err error) {
+	cmd := os.Getenv("SSH_ORIGINAL_COMMAND")
+	ctx, span := tracer.Start(ctx, "ssh_serv", trace.WithAttributes(
+		attribute.String("ssh_key_arg", c.Args().First()),
+		attribute.Bool("ssh_has_command", cmd != ""),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
+
 	// FIXME: This needs to internationalised
 	setup(ctx, c.Bool("debug"))
 
 	if setting.SSH.Disabled {
 		cprintln(c, "Gitea: SSH has been disabled")
+		outcome = "skipped_ssh_disabled"
 		return nil
 	}
 
@@ -147,30 +172,36 @@ func runServ(ctx context.Context, c *cli.Command) error {
 		if err := cli.ShowSubcommandHelp(c); err != nil {
 			cprintf(c, "error showing subcommand help: %v\n", err)
 		}
+		outcome = "skipped_no_key_arg"
 		return nil
 	}
 
 	defer func() {
-		if err := recover(); err != nil {
-			_ = fail(ctx, "Internal Server Error", "Panic: %v\n%s", err, log.Stack(2))
+		if r := recover(); r != nil {
+			err = fail(ctx, "Internal Server Error", "Panic: %v\n%s", r, log.Stack(2))
+			outcome = ""
 		}
 	}()
 
 	keys := strings.Split(c.Args().First(), "-")
 	if len(keys) != 2 || keys[0] != "key" {
+		outcome = "refused_key_format"
 		return fail(ctx, "Key ID format error", "Invalid key argument: %s", c.Args().First())
 	}
 	keyID, err := strconv.ParseInt(keys[1], 10, 64)
 	if err != nil {
+		outcome = "refused_key_format"
 		return fail(ctx, "Key ID parsing error", "Invalid key argument: %s", c.Args().Get(1))
 	}
+	span.SetAttributes(attribute.Int64("ssh_key_id", keyID))
 
-	cmd := os.Getenv("SSH_ORIGINAL_COMMAND")
 	if len(cmd) == 0 {
 		key, user, err := private.ServNoCommand(ctx, keyID)
 		if err != nil {
 			return fail(ctx, "Key check failed", "Failed to check provided key: %v", err)
 		}
+		span.SetAttributes(attribute.Int64("ssh_key_id_resolved", key.ID))
+		outcome = "done_greeting"
 		var authSuccessMsg string
 		switch key.Type {
 		case asymkey_model.KeyTypeDeploy:
@@ -191,6 +222,7 @@ func runServ(ctx context.Context, c *cli.Command) error {
 
 	sshCmdArgs, err := shellquote.Split(cmd)
 	if err != nil {
+		outcome = "refused_command_format"
 		return fail(ctx, "Error parsing arguments", "Failed to parse arguments: %v", err)
 	}
 
@@ -199,11 +231,14 @@ func runServ(ctx context.Context, c *cli.Command) error {
 			// for AGit Flow
 			if cmd == "ssh_info" {
 				cprintf(c, "%s", agit.SshInfoJson)
+				outcome = "done_ssh_info"
 				return nil
 			}
 		}
+		outcome = "refused_command_format"
 		return fail(ctx, "Too few arguments", "Too few arguments in cmd: %s", cmd)
 	}
+	span.SetAttributes(attribute.String("git_service", sshCmdArgs[0]))
 
 	var reqOwnerName, reqRepoName string
 	{
@@ -211,12 +246,14 @@ func runServ(ctx context.Context, c *cli.Command) error {
 		reqRepoPath := strings.TrimPrefix(sshCmdArgs[1], "/")
 		reqOwnerName, reqRepoName, ok = strings.Cut(reqRepoPath, "/")
 		if !ok {
+			outcome = "refused_repo_path"
 			return fail(ctx, "Invalid repository path", "Invalid repository path: %v", reqRepoPath)
 		}
 		reqRepoName = strings.TrimSuffix(reqRepoName, ".git") // "the-repo-name" or "the-repo-name.wiki"
 	}
 
 	if !repo_model.IsValidSSHAccessRepoName(reqRepoName) {
+		outcome = "refused_repo_path"
 		return fail(ctx, "Invalid repo name", "Invalid repo name: %s", reqRepoName)
 	}
 
@@ -230,34 +267,52 @@ func runServ(ctx context.Context, c *cli.Command) error {
 
 	verb, lfsVerb := sshCmdArgs[0], ""
 	if !git.IsAllowedVerbForServe(verb) {
+		outcome = "refused_unknown_verb"
 		return fail(ctx, "Unknown git command", "Unknown git command %s", verb)
 	}
 
 	if git.IsAllowedVerbForServeLfs(verb) {
+		span.SetAttributes(
+			attribute.Bool("lfs_server_enabled", setting.LFS.StartServer),
+			attribute.Bool("lfs_allow_pure_ssh", setting.LFS.AllowPureSSH),
+		)
 		if !setting.LFS.StartServer {
+			outcome = "refused_lfs_disabled"
 			return fail(ctx, "LFS Server is not enabled", "")
 		}
 		if verb == git.CmdVerbLfsTransfer && !setting.LFS.AllowPureSSH {
+			outcome = "refused_lfs_disabled"
 			return fail(ctx, "LFS SSH transfer is not enabled", "")
 		}
 		if len(sshCmdArgs) > 2 {
 			lfsVerb = sshCmdArgs[2]
 		}
+		span.SetAttributes(attribute.String("lfs_operation", lfsVerb))
 	}
 
 	requestedMode, ok := getAccessMode(verb, lfsVerb)
 	if !ok {
+		outcome = "refused_unknown_verb"
 		return fail(ctx, "Unknown git command", "Unknown git command %s %s", verb, lfsVerb)
 	}
+	span.SetAttributes(attribute.Int64("access_mode_required", int64(requestedMode)))
 
 	results, extra := private.ServCommand(ctx, keyID, reqOwnerName, reqRepoName, requestedMode, verb, lfsVerb)
 	if extra.HasError() {
+		outcome = refusedByServer(span, extra)
 		return fail(ctx, extra.UserMsg, "ServCommand failed: %s", extra.Error)
 	}
+	span.SetAttributes(
+		attribute.Int64("ssh_key_id_resolved", results.PublicKeyID),
+		attribute.Int64("actor_id", results.UserID),
+		attribute.Int64("repo_id", results.RepoID),
+		attribute.Bool("is_wiki", results.IsWiki),
+	)
 
 	// LFS SSH protocol
 	if verb == git.CmdVerbLfsTransfer {
 		if results.IsWiki {
+			outcome = "refused_lfs_wiki"
 			return fail(ctx, "LFS Transfer is not supported for wikis", "")
 		}
 		token, err := lfs.GetLFSAuthTokenWithBearer(lfs.AuthTokenOptions{Op: lfsVerb, UserID: results.UserID, UserExtDoerData: results.UserExtDoerData, RepoID: results.RepoID})
@@ -270,6 +325,7 @@ func runServ(ctx context.Context, c *cli.Command) error {
 	// LFS token authentication
 	if verb == git.CmdVerbLfsAuthenticate {
 		if results.IsWiki {
+			outcome = "refused_lfs_wiki"
 			return fail(ctx, "LFS Authenticate is not supported for wikis", "")
 		}
 		lfsTokenHref := fmt.Sprintf("%s%s/%s.git/info/lfs", setting.AppURL, url.PathEscape(results.OwnerName), url.PathEscape(results.RepoName))

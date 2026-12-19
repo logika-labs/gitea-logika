@@ -25,6 +25,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -43,6 +45,7 @@ func xmlResponse(ctx *context.Context, status int, obj any) { //nolint:unparam /
 
 // https://github.com/NuGet/NuGet.Client/blob/dev/src/NuGet.Core/NuGet.Protocol/LegacyFeed/V2FeedQueryBuilder.cs
 func ServiceIndexV2(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet, attribute.Int("package_access_required", 0)).End() // unauthenticated for the NuGet client: service URLs only
 	base := setting.AppURL + "api/packages/" + ctx.Package.Owner.Name + "/nuget"
 
 	xmlResponse(ctx, http.StatusOK, &ServiceIndexResponseV2{
@@ -67,6 +70,7 @@ func ServiceIndexV2(ctx *context.Context) {
 
 // https://docs.microsoft.com/en-us/nuget/api/service-index
 func ServiceIndexV3(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet, attribute.Int("package_access_required", 0)).End() // unauthenticated for the NuGet client: service URLs only
 	root := setting.AppURL + "api/packages/" + ctx.Package.Owner.Name + "/nuget"
 
 	ctx.JSON(http.StatusOK, &ServiceIndexResponseV3{
@@ -87,6 +91,7 @@ func ServiceIndexV3(ctx *context.Context) {
 
 // https://github.com/NuGet/NuGet.Client/blob/dev/src/NuGet.Core/NuGet.Protocol/LegacyFeed/LegacyFeedCapabilityResourceV2Feed.cs
 func FeedCapabilityResource(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet, attribute.Int("package_access_required", 0)).End() // unauthenticated for the NuGet client: service URLs only
 	xmlResponse(ctx, http.StatusOK, Metadata)
 }
 
@@ -98,6 +103,7 @@ var (
 func getSearchTerm(ctx *context.Context) packages_model.SearchValue {
 	searchTerm := strings.Trim(ctx.FormTrim("searchTerm"), "'")
 	if searchTerm != "" {
+		helper.SetPackageAttrs(ctx, attribute.String("package_search_input_kind", "search_term"), attribute.Int("package_search_input_length", len(searchTerm)))
 		return packages_model.SearchValue{
 			Value:      searchTerm,
 			ExactMatch: false,
@@ -109,6 +115,7 @@ func getSearchTerm(ctx *context.Context) packages_model.SearchValue {
 	// https://www.odata.org/documentation/odata-version-2-0/uri-conventions/ section 4.5
 	// We don't support these queries, just extract the search term.
 	filter := ctx.FormTrim("$filter")
+	helper.SetPackageAttrs(ctx, attribute.String("package_search_input_kind", "filter"), attribute.Int("package_search_input_length", len(filter)))
 	match := searchTermExtract.FindStringSubmatch(filter)
 	if len(match) == 2 {
 		return packages_model.SearchValue{
@@ -122,13 +129,15 @@ func getSearchTerm(ctx *context.Context) packages_model.SearchValue {
 
 // https://github.com/NuGet/NuGet.Client/blob/dev/src/NuGet.Core/NuGet.Protocol/LegacyFeed/V2FeedQueryBuilder.cs
 func SearchServiceV2(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	skip, take := ctx.FormInt("$skip"), ctx.FormInt("$top")
 	paginator := db.NewAbsoluteListOptions(skip, take)
 
+	searchTerm := getSearchTerm(ctx)
 	pvs, total, err := packages_model.SearchLatestVersions(ctx, &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages_model.TypeNuGet,
-		Name:       getSearchTerm(ctx),
+		Name:       searchTerm,
 		IsInternal: optional.Some(false),
 		Paginator:  paginator,
 	})
@@ -136,6 +145,8 @@ func SearchServiceV2(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	searchSkip, searchTake := paginator.GetSkipTake()
+	helper.LogPackageSearch(ctx, ctx.Package.Owner.ID, searchTerm.Value, searchSkip, searchTake, len(pvs), total)
 
 	pds, err := packages_model.GetPackageDescriptors(ctx, pvs)
 	if err != nil {
@@ -174,6 +185,7 @@ func SearchServiceV2(ctx *context.Context) {
 
 // http://docs.oasis-open.org/odata/odata/v4.0/errata03/os/complete/part2-url-conventions/odata-v4.0-errata03-os-part2-url-conventions-complete.html#_Toc453752351
 func SearchServiceV2Count(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	count, err := nuget_model.CountPackages(ctx, &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Name:       getSearchTerm(ctx),
@@ -189,6 +201,7 @@ func SearchServiceV2Count(ctx *context.Context) {
 
 // https://docs.microsoft.com/en-us/nuget/api/search-query-service-resource#search-for-packages
 func SearchServiceV3(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	pvs, count, err := nuget_model.SearchVersions(ctx, &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Name:       packages_model.SearchValue{Value: ctx.FormTrim("q")},
@@ -220,6 +233,7 @@ func SearchServiceV3(ctx *context.Context) {
 
 // https://docs.microsoft.com/en-us/nuget/api/registration-base-url-resource#registration-index
 func RegistrationIndex(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	packageName := ctx.PathParam("id")
 
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeNuGet, packageName)
@@ -248,6 +262,7 @@ func RegistrationIndex(ctx *context.Context) {
 
 // https://github.com/NuGet/NuGet.Client/blob/dev/src/NuGet.Core/NuGet.Protocol/LegacyFeed/V2FeedQueryBuilder.cs
 func RegistrationLeafV2(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	packageName := ctx.PathParam("id")
 	packageVersion := ctx.PathParam("version")
 
@@ -278,6 +293,7 @@ func RegistrationLeafV2(ctx *context.Context) {
 
 // https://docs.microsoft.com/en-us/nuget/api/registration-base-url-resource#registration-leaf
 func RegistrationLeafV3(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	packageName := ctx.PathParam("id")
 	packageVersion := strings.TrimSuffix(ctx.PathParam("version"), ".json")
 
@@ -307,6 +323,7 @@ func RegistrationLeafV3(ctx *context.Context) {
 
 // https://github.com/NuGet/NuGet.Client/blob/dev/src/NuGet.Core/NuGet.Protocol/LegacyFeed/V2FeedQueryBuilder.cs
 func EnumeratePackageVersionsV2(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	packageName := strings.Trim(ctx.FormTrim("id"), "'")
 
 	skip, take := ctx.FormInt("$skip"), ctx.FormInt("$top")
@@ -326,6 +343,8 @@ func EnumeratePackageVersionsV2(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	searchSkip, searchTake := paginator.GetSkipTake()
+	helper.LogPackageSearch(ctx, ctx.Package.Owner.ID, packageName, searchSkip, searchTake, len(pvs), total)
 
 	pds, err := packages_model.GetPackageDescriptors(ctx, pvs)
 	if err != nil {
@@ -357,6 +376,7 @@ func EnumeratePackageVersionsV2(ctx *context.Context) {
 
 // http://docs.oasis-open.org/odata/odata/v4.0/errata03/os/complete/part2-url-conventions/odata-v4.0-errata03-os-part2-url-conventions-complete.html#_Toc453752351
 func EnumeratePackageVersionsV2Count(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	count, err := packages_model.CountVersions(ctx, &packages_model.PackageSearchOptions{
 		OwnerID: ctx.Package.Owner.ID,
 		Type:    packages_model.TypeNuGet,
@@ -376,6 +396,7 @@ func EnumeratePackageVersionsV2Count(ctx *context.Context) {
 
 // https://docs.microsoft.com/en-us/nuget/api/package-base-address-resource#enumerate-package-versions
 func EnumeratePackageVersionsV3(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNuGet).End()
 	packageName := ctx.PathParam("id")
 
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeNuGet, packageName)
@@ -396,6 +417,7 @@ func EnumeratePackageVersionsV3(ctx *context.Context) {
 // https://learn.microsoft.com/en-us/nuget/api/package-base-address-resource#download-package-manifest-nuspec
 // https://learn.microsoft.com/en-us/nuget/api/package-base-address-resource#download-package-content-nupkg
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeNuGet).End()
 	packageName := ctx.PathParam("id")
 	packageVersion := ctx.PathParam("version")
 	filename := ctx.PathParam("filename")
@@ -424,6 +446,7 @@ func DownloadPackageFile(ctx *context.Context) {
 // UploadPackage creates a new package with the metadata contained in the uploaded nupgk file
 // https://docs.microsoft.com/en-us/nuget/api/package-publish-resource#push-a-package
 func UploadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeNuGet).End()
 	np, buf, closables := processUploadedFile(ctx, nuget_module.DependencyPackage)
 	defer func() {
 		for _, c := range closables {
@@ -501,6 +524,7 @@ func UploadPackage(ctx *context.Context) {
 // UploadSymbolPackage adds a symbol package to an existing package
 // https://docs.microsoft.com/en-us/nuget/api/symbol-package-publish-resource
 func UploadSymbolPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeNuGet).End()
 	np, buf, closables := processUploadedFile(ctx, nuget_module.SymbolsPackage)
 	defer func() {
 		for _, c := range closables {
@@ -635,6 +659,7 @@ func processUploadedFile(ctx *context.Context, expectedType nuget_module.Package
 
 // https://github.com/dotnet/symstore/blob/main/docs/specs/Simple_Symbol_Query_Protocol.md#request
 func DownloadSymbolFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeNuGet).End()
 	filename := ctx.PathParam("filename")
 	guid := ctx.PathParam("guid")[:32]
 	filename2 := ctx.PathParam("filename2")
@@ -656,6 +681,7 @@ func DownloadSymbolFile(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, ctx.Package.Owner.ID, 0, guid, filename, len(pfs))
 	if len(pfs) != 1 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return
@@ -673,6 +699,7 @@ func DownloadSymbolFile(ctx *context.Context) {
 // DeletePackage hard deletes the package
 // https://docs.microsoft.com/en-us/nuget/api/package-publish-resource#delete-a-package
 func DeletePackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeNuGet).End()
 	packageName := ctx.PathParam("id")
 	packageVersion := ctx.PathParam("version")
 
@@ -693,6 +720,7 @@ func DeletePackage(ctx *context.Context) {
 		}
 		apiError(ctx, http.StatusInternalServerError, err)
 	}
+	helper.LogVersionRemaining(ctx, ctx.Package.Owner.ID, packages_model.TypeNuGet, packageName, packageVersion)
 
 	ctx.Status(http.StatusNoContent)
 }

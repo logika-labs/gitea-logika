@@ -17,16 +17,32 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
 // ApproveRuns returns the approved runs in the same order as runIDs.
-func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, runIDs []int64) ([]*actions_model.ActionRun, error) {
+func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, runIDs []int64) (_ []*actions_model.ActionRun, err error) {
+	ctx, span := tracer.Start(ctx, "actions_runs_approve", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("runs_requested", int64(len(runIDs))),
+	))
+	outcome := "failed"
 	updatedJobs := make([]*actions_model.ActionRunJob, 0)
 	cancelledConcurrencyJobs := make([]*actions_model.ActionRunJob, 0)
 	approvedRunIDs := make(container.Set[int64])
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("runs_approved", int64(len(approvedRunIDs))),
+			attribute.Int64("jobs_updated", int64(len(updatedJobs))),
+			attribute.Int64("jobs_cancelled", int64(len(cancelledConcurrencyJobs))),
+		)
+		finishSpan(span, err, outcome)
+	}()
 
-	err := db.WithTx(ctx, func(ctx context.Context) (err error) {
+	err = db.WithTx(ctx, func(ctx context.Context) (err error) {
 		for _, runID := range runIDs {
 			run, err := actions_model.GetRunByRepoAndID(ctx, repo.ID, runID)
 			if err != nil {
@@ -154,10 +170,16 @@ func ApproveRuns(ctx context.Context, repo *repo_model.Repository, doer *user_mo
 		return nil, fmt.Errorf("GetRunsByRepoAndID: %w", err)
 	}
 	runsByID := make(map[int64]*actions_model.ActionRun, len(reloaded))
+	stillAwaiting := 0
 	for _, run := range reloaded {
 		run.Repo = repo // the caller resolved runIDs against this repo, so spare every consumer a reload
 		runsByID[run.ID] = run
+		if run.IsAwaitingApproval() {
+			stillAwaiting++
+		}
 	}
+	span.SetAttributes(attribute.Int64("runs_awaiting_approval_after", int64(stillAwaiting)))
+	outcome = "done"
 
 	approvedRuns := make([]*actions_model.ActionRun, 0, len(runIDs))
 	for _, runID := range runIDs {

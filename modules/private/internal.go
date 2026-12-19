@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -19,6 +20,11 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/proxyprotocol"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Response is used for internal request response (for user message and error message)
@@ -79,10 +85,42 @@ func internalAPITLSConfig(protocol setting.Scheme, localURL, domain string) *tls
 	return &tls.Config{}
 }
 
+// localURLHostKind names the LOCAL_ROOT_URL host by its shape, apart from internalAPIConnectionIsLocal
+func localURLHostKind(protocol setting.Scheme, localURL string) string {
+	if protocol == setting.HTTPUnix {
+		return "unix"
+	}
+	u, err := url.Parse(localURL)
+	if err != nil {
+		return "unparsable"
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return "localhost"
+	}
+	ip, err := netip.ParseAddr(host)
+	switch {
+	case err != nil:
+		return "name"
+	case ip.IsLoopback():
+		return "loopback"
+	case ip.IsUnspecified():
+		return "unspecified"
+	}
+	return "ip"
+}
+
 var internalAPITransport = sync.OnceValue(func() http.RoundTripper {
+	tlsConfig := internalAPITLSConfig(setting.Protocol, setting.LocalURL, setting.AppDomain)
+	_, span := tracer.Start(context.Background(), "private_api_transport_config", trace.WithAttributes(
+		attribute.String("private_api_host_kind", localURLHostKind(setting.Protocol, setting.LocalURL)),
+		attribute.String("private_api_protocol", string(setting.Protocol)),
+		attribute.Bool("private_api_tls_verify_skipped", tlsConfig.InsecureSkipVerify),
+	))
+	span.End()
 	return &http.Transport{
 		DialContext:     dialContextInternalAPI,
-		TLSClientConfig: internalAPITLSConfig(setting.Protocol, setting.LocalURL, setting.AppDomain),
+		TLSClientConfig: tlsConfig,
 	}
 })
 
@@ -96,11 +134,18 @@ Ensure you are running in the correct environment or set the correct configurati
 		log.Fatal("Invalid internal request URL: %q", url)
 	}
 
-	return httplib.NewClientRequest(method, url).
+	req := httplib.NewClientRequest(method, url).
 		SetContext(ctx).
 		SetTransport(internalAPITransport()).
 		Header("X-Real-IP", getClientIP()).
 		Header("X-Gitea-Internal-Auth", "Bearer "+setting.InternalToken)
+	// lets the server's handler join the trace of the hook or serv process that called it
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	for k, v := range carrier {
+		req.Header(k, v)
+	}
+	return req
 }
 
 func newInternalRequestAPI(ctx context.Context, url, method string, body ...any) *httplib.ClientRequest {

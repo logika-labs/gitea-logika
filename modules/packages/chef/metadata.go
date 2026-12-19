@@ -6,14 +6,22 @@ package chef
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"io"
 	"regexp"
 	"strings"
 
 	"gitea.dev/modules/json"
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/chef")
 
 const (
 	KeyBits          = 4096
@@ -66,8 +74,21 @@ type chefMetadata struct {
 	EagerLoadLibraries bool              `json:"eager_load_libraries"`
 }
 
-// ParsePackage parses the Chef package file
-func ParsePackage(r io.Reader) (*Package, error) {
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "chef")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r)
+}
+
+// doParsePackage parses the Chef package file
+func doParsePackage(r io.Reader) (*Package, error) {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, err

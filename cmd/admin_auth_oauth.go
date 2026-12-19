@@ -5,8 +5,6 @@ package cmd
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net/url"
 
 	auth_model "gitea.dev/models/auth"
@@ -14,6 +12,7 @@ import (
 	"gitea.dev/services/auth/source/oauth2"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func oauthCLIFlags() []cli.Flag {
@@ -190,7 +189,9 @@ func parseOAuth2Config(c *cli.Command) *oauth2.Source {
 	}
 }
 
-func (a *authService) runAddOauth(ctx context.Context, c *cli.Command) error {
+func (a *authService) runAddOauth(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_add", trace.WithAttributes(authSourceFlagAttrs(c, auth_model.OAuth2)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if err := a.initDB(ctx); err != nil {
 		return err
 	}
@@ -199,22 +200,26 @@ func (a *authService) runAddOauth(ctx context.Context, c *cli.Command) error {
 	if config.Provider == "openidConnect" {
 		discoveryURL, err := url.Parse(config.OpenIDConnectAutoDiscoveryURL)
 		if err != nil || (discoveryURL.Scheme != "http" && discoveryURL.Scheme != "https") {
-			return fmt.Errorf("invalid Auto Discovery URL: %s (this must be a valid URL starting with http:// or https://)", config.OpenIDConnectAutoDiscoveryURL)
+			return util.NewInvalidArgumentErrorf("invalid Auto Discovery URL: %s (this must be a valid URL starting with http:// or https://)", config.OpenIDConnectAutoDiscoveryURL)
 		}
 	}
 
-	return a.createAuthSource(ctx, &auth_model.Source{
+	source := &auth_model.Source{
 		Type:            auth_model.OAuth2,
 		Name:            c.String("name"),
 		IsActive:        true,
 		Cfg:             config,
 		TwoFactorPolicy: util.Iif(c.Bool("skip-local-2fa"), "skip", ""),
-	})
+	}
+	setAuthSourceAfter(span, source)
+	return a.createAuthSource(ctx, source)
 }
 
-func (a *authService) runUpdateOauth(ctx context.Context, c *cli.Command) error {
+func (a *authService) runUpdateOauth(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_update", trace.WithAttributes(authSourceFlagAttrs(c, auth_model.OAuth2)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if !c.IsSet("id") {
-		return errors.New("--id flag is missing")
+		return util.NewInvalidArgumentErrorf("--id flag is missing")
 	}
 
 	if err := a.initDB(ctx); err != nil {
@@ -317,5 +322,6 @@ func (a *authService) runUpdateOauth(ctx context.Context, c *cli.Command) error 
 	oAuth2Config.CustomURLMapping = customURLMapping
 	source.Cfg = oAuth2Config
 	source.TwoFactorPolicy = util.Iif(c.Bool("skip-local-2fa"), "skip", "")
+	setAuthSourceAfter(span, source)
 	return a.updateAuthSource(ctx, source)
 }

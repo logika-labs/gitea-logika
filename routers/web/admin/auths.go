@@ -19,6 +19,7 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/webop"
 	auth_service "gitea.dev/services/auth"
 	"gitea.dev/services/auth/source/ldap"
 	"gitea.dev/services/auth/source/oauth2"
@@ -27,6 +28,8 @@ import (
 	"gitea.dev/services/auth/source/sspi"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -252,6 +255,13 @@ func NewAuthSourcePost(ctx *context.Context) {
 	ctx.Data["SSPISeparatorReplacement"] = "_"
 	ctx.Data["SSPIDefaultLanguage"] = ""
 
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "add_auth_source"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	logAuthSourceRequest(op, form)
 	hasTLS := false
 	var config auth.Config
 	switch auth.Type(form.Type) {
@@ -272,6 +282,7 @@ func NewAuthSourcePost(ctx *context.Context) {
 		if oauth2Config.Provider == "openidConnect" {
 			discoveryURL, err := url.Parse(oauth2Config.OpenIDConnectAutoDiscoveryURL)
 			if err != nil || (discoveryURL.Scheme != "http" && discoveryURL.Scheme != "https") {
+				op.Outcome("refused_form_invalid")
 				ctx.Data["Err_DiscoveryURL"] = true
 				ctx.RenderWithErrDeprecated(ctx.Tr("admin.auths.invalid_openIdConnectAutoDiscoveryURL"), tplAuthNew, form)
 				return
@@ -281,45 +292,67 @@ func NewAuthSourcePost(ctx *context.Context) {
 		var err error
 		config, err = parseSSPIConfig(ctx, form)
 		if err != nil {
+			op.Outcome("refused_form_invalid")
 			ctx.RenderWithErrDeprecated(err.Error(), tplAuthNew, form)
 			return
 		}
 		existing, err := db.Find[auth.Source](ctx, auth.FindSourcesOptions{LoginType: auth.SSPI})
+		if err != nil {
+			op.Fail(err) // answered as if an SSPI source existed
+		} else {
+			op.SetWebAttrs(attribute.Int64("sspi_sources_existing", int64(len(existing))))
+		}
 		if err != nil || len(existing) > 0 {
+			if err == nil {
+				op.Outcome("refused_sspi_exists")
+			}
 			ctx.Data["Err_Type"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("admin.auths.login_source_of_type_exist"), tplAuthNew, form)
 			return
 		}
 	default:
+		op.Outcome("refused_form_invalid")
 		ctx.HTTPError(http.StatusBadRequest)
 		return
 	}
 	ctx.Data["HasTLS"] = hasTLS
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplAuthNew)
 		return
 	}
 
-	if err := auth_service.CreateSource(ctx, &auth.Source{
+	newSource := &auth.Source{
 		Type:            auth.Type(form.Type),
 		Name:            form.Name,
 		IsActive:        form.IsActive,
 		IsSyncEnabled:   form.IsSyncEnabled,
 		TwoFactorPolicy: form.TwoFactorPolicy,
 		Cfg:             config,
-	}); err != nil {
+	}
+	if err := auth_service.CreateSource(ctx, newSource); err != nil {
 		if errExist, ok := errors.AsType[auth.ErrSourceAlreadyExist](err); ok {
+			op.Outcome("refused_name_taken")
 			ctx.Data["Err_Name"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("admin.auths.login_source_exist", errExist.Name), tplAuthNew, form)
 		} else if errInit, ok := err.(oauth2.ErrOpenIDConnectInitialize); ok {
+			op.Outcome("refused_oidc_discovery_failed")
+			op.Error(err)
 			ctx.Data["Err_DiscoveryURL"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("admin.auths.unable_to_initialize_openid", errInit.Unwrap()), tplAuthNew, form)
 		} else {
+			op.Fail(err)
 			ctx.ServerError("auth.CreateSource", err)
 		}
 		return
 	}
+	if stored, err := auth.GetSourceByID(ctx, newSource.ID); err != nil {
+		op.Error(err)
+	} else {
+		logAuthSourceStored(op, stored)
+	}
+	op.Outcome("done")
 
 	log.Trace("Authentication created by admin(%s): %s", ctx.Doer.Name, form.Name)
 
@@ -368,8 +401,17 @@ func EditAuthSourcePost(ctx *context.Context) {
 	oauth2providers := oauth2.GetSupportedOAuth2Providers(ctx)
 	ctx.Data["OAuth2Providers"] = oauth2providers
 
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "edit_auth_source"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("edited_auth_source_id", ctx.PathParamInt64("authid")))
+	logAuthSourceRequest(op, form)
 	source, err := auth.GetSourceByID(ctx, ctx.PathParamInt64("authid"))
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("auth.GetSourceByID", err)
 		return
 	}
@@ -377,6 +419,7 @@ func EditAuthSourcePost(ctx *context.Context) {
 	ctx.Data["HasTLS"] = source.HasTLS()
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplAuthEdit)
 		return
 	}
@@ -398,6 +441,7 @@ func EditAuthSourcePost(ctx *context.Context) {
 		if oauth2Config.Provider == "openidConnect" {
 			discoveryURL, err := url.Parse(oauth2Config.OpenIDConnectAutoDiscoveryURL)
 			if err != nil || (discoveryURL.Scheme != "http" && discoveryURL.Scheme != "https") {
+				op.Outcome("refused_form_invalid")
 				ctx.Data["Err_DiscoveryURL"] = true
 				ctx.RenderWithErrDeprecated(ctx.Tr("admin.auths.invalid_openIdConnectAutoDiscoveryURL"), tplAuthEdit, form)
 				return
@@ -406,10 +450,12 @@ func EditAuthSourcePost(ctx *context.Context) {
 	case auth.SSPI:
 		config, err = parseSSPIConfig(ctx, form)
 		if err != nil {
+			op.Outcome("refused_form_invalid")
 			ctx.RenderWithErrDeprecated(err.Error(), tplAuthEdit, form)
 			return
 		}
 	default:
+		op.Outcome("refused_form_invalid")
 		ctx.HTTPError(http.StatusBadRequest)
 		return
 	}
@@ -421,9 +467,12 @@ func EditAuthSourcePost(ctx *context.Context) {
 	source.TwoFactorPolicy = form.TwoFactorPolicy
 	if err := auth_service.UpdateSource(ctx, source); err != nil {
 		if errExist, ok := errors.AsType[auth.ErrSourceAlreadyExist](err); ok {
+			op.Outcome("refused_name_taken")
 			ctx.Data["Err_Name"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("admin.auths.login_source_exist", errExist.Name), tplAuthEdit, form)
 		} else if oauth2.IsErrOpenIDConnectInitialize(err) {
+			op.Outcome("refused_oidc_discovery_failed")
+			op.Error(err)
 			ctx.Flash.Error(err.Error(), true)
 			ctx.Data["Err_DiscoveryURL"] = true
 			ctx.HTML(http.StatusOK, tplAuthEdit)
@@ -433,6 +482,12 @@ func EditAuthSourcePost(ctx *context.Context) {
 		return
 	}
 	log.Trace("Authentication changed by admin(%s): %d", ctx.Doer.Name, source.ID)
+	if stored, err := auth.GetSourceByID(ctx, source.ID); err != nil {
+		op.Error(err)
+	} else {
+		logAuthSourceStored(op, stored)
+	}
+	op.Outcome("done")
 
 	ctx.Flash.Success(ctx.Tr("admin.auths.update_success"))
 	ctx.Redirect(setting.AppSubURL + "/-/admin/auths/" + strconv.FormatInt(source.ID, 10))
@@ -440,23 +495,46 @@ func EditAuthSourcePost(ctx *context.Context) {
 
 // DeleteAuthSource response for deleting an auth source
 func DeleteAuthSource(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "delete_auth_source"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("edited_auth_source_id", ctx.PathParamInt64("authid")))
 	source, err := auth.GetSourceByID(ctx, ctx.PathParamInt64("authid"))
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("auth.GetSourceByID", err)
 		return
 	}
 
 	if err = auth_service.DeleteSource(ctx, source); err != nil {
 		if auth.IsErrSourceInUse(err) {
+			op.Outcome("refused_in_use")
 			ctx.Flash.Error(ctx.Tr("admin.auths.still_in_used"))
 		} else {
+			op.Fail(err)
 			ctx.Flash.Error(fmt.Sprintf("auth_service.DeleteSource: %v", err))
 		}
 		ctx.JSONRedirect(setting.AppSubURL + "/-/admin/auths/" + url.PathEscape(ctx.PathParam("authid")))
 		return
 	}
 	log.Trace("Authentication deleted by admin(%s): %d", ctx.Doer.Name, source.ID)
+	_, errAfter := auth.GetSourceByID(ctx, source.ID)
+	op.SetWebAttrs(attribute.Bool("auth_source_exists_after", !auth.IsErrSourceNotExist(errAfter)))
+	op.Outcome("done")
 
 	ctx.Flash.Success(ctx.Tr("admin.auths.deletion_success"))
 	ctx.JSONRedirect(setting.AppSubURL + "/-/admin/auths")
+}
+
+func logAuthSourceRequest(op *webop.Op, form forms.AuthenticationForm) {
+	op.SetWebAttrs(attribute.Int64("auth_source_type", int64(form.Type)), attribute.Bool("auth_source_active_requested", form.IsActive),
+		attribute.String("auth_source_two_factor_policy_requested", form.TwoFactorPolicy))
+}
+
+func logAuthSourceStored(op *webop.Op, stored *auth.Source) {
+	op.SetWebAttrs(attribute.Int64("auth_source_id", stored.ID), attribute.Bool("auth_source_active_after", stored.IsActive),
+		attribute.String("auth_source_two_factor_policy_after", stored.TwoFactorPolicy))
 }

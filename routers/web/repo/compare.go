@@ -35,11 +35,15 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	git_service "gitea.dev/services/git"
 	"gitea.dev/services/gitdiff"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -177,12 +181,15 @@ func (cpi *comparePageInfoType) parseCompareInfo(ctx *context.Context, comparePa
 
 	// If we're not merging from the same repo:
 	isSameRepo := baseRepo.ID == headRepo.ID
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.Int64("head_repo_id", headRepo.ID))
 	if !isSameRepo {
 		// Assert ctx.Doer has permission to read headRepo's codes
 		permHead, err := access_model.GetDoerRepoPermission(ctx, headRepo, ctx.Doer)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("head_code_access_mode", int64(permHead.UnitAccessMode(unit.TypeCode))))
 		if !permHead.CanRead(unit.TypeCode) {
 			return util.NewNotExistErrorf("") // permission: no error message for end users
 		}
@@ -502,6 +509,9 @@ func getBranchesAndTagsForRepo(ctx gocontext.Context, repo *repo_model.Repositor
 
 // CompareDiff show different from one commit to another commit
 func CompareDiff(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "compare", unit.TypeCode)
+	defer span.End()
+
 	comparePageInfo := newComparePageInfo()
 	err := comparePageInfo.parseCompareInfo(ctx, ctx.PathParam("*"))
 	if errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrInvalidArgument) {
@@ -565,11 +575,17 @@ func CompareDiff(ctx *context.Context) {
 
 // DownloadCompareDiff render a comparison's raw unified diff
 func DownloadCompareDiff(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "compare_diff", unit.TypeCode)
+	defer span.End()
+
 	downloadCompareDiffOrPatch(ctx, false)
 }
 
 // DownloadComparePatch render a comparison as a git format-patch
 func DownloadComparePatch(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "compare_patch", unit.TypeCode)
+	defer span.End()
+
 	downloadCompareDiffOrPatch(ctx, true)
 }
 
@@ -699,6 +715,9 @@ func attachHiddenCommentIDs(section *gitdiff.DiffSection, lineComments map[int64
 
 // ExcerptBlob render blob excerpt contents
 func ExcerptBlob(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "blob_excerpt", unit.TypeCode, unit.TypeWiki)
+	defer span.End()
+
 	commitID := ctx.PathParam("sha")
 	opts := gitdiff.BlobExcerptOptions{
 		LastLeft:      ctx.FormInt("last_left"),

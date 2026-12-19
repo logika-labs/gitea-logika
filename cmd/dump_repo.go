@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -21,6 +22,8 @@ import (
 	"gitea.dev/services/migrations"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newDumpRepositoryCommand() *cli.Command {
@@ -81,7 +84,17 @@ wiki, issues, labels, releases, release_assets, milestones, pull_requests, comme
 	}
 }
 
-func runDumpRepository(ctx context.Context, cmd *cli.Command) error {
+func runDumpRepository(ctx context.Context, cmd *cli.Command) (err error) {
+	cloneHost := ""
+	if u, err := url.Parse(cmd.String("clone_addr")); err == nil {
+		cloneHost = strings.ToLower(u.Hostname())
+	}
+	ctx, span := tracer.Start(ctx, "dump_repo", trace.WithAttributes(
+		attribute.String("clone_addr_host", cloneHost),
+		attribute.String("migration_service_requested", cmd.String("git_service")),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
 	setupConsoleLogger(log.INFO, log.CanColorStderr, os.Stderr)
 
 	setting.DisableLoggerInit()
@@ -119,9 +132,11 @@ func runDumpRepository(ctx context.Context, cmd *cli.Command) error {
 		serviceStr = "gitea"
 	}
 	if serviceStr == "" {
+		outcome = "refused_invalid_flags"
 		return errors.New("git_service missed or clone_addr cannot be recognized")
 	}
 	serviceType = convert.ToGitServiceType(serviceStr)
+	span.SetAttributes(attribute.String("migration_service", serviceType.Name()))
 
 	opts := base.MigrateOptions{
 		GitServiceType: serviceType,
@@ -164,6 +179,7 @@ func runDumpRepository(ctx context.Context, cmd *cli.Command) error {
 			case "pull_requests":
 				opts.PullRequests = true
 			default:
+				outcome = "refused_invalid_flags"
 				return errors.New("invalid unit: " + unit)
 			}
 		}
@@ -176,9 +192,11 @@ func runDumpRepository(ctx context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("unable to stat repo_dir %q: %w", repoDir, err)
 	} else if exists {
 		if isDir, _ := util.IsDir(repoDir); !isDir {
+			outcome = "refused_repo_dir_not_empty"
 			return fmt.Errorf("repo_dir %q already exists but it's not a directory", repoDir)
 		}
 		if dir, _ := os.ReadDir(repoDir); len(dir) > 0 {
+			outcome = "refused_repo_dir_not_empty"
 			return fmt.Errorf("repo_dir %q is not empty", repoDir)
 		}
 	}
@@ -189,6 +207,7 @@ func runDumpRepository(ctx context.Context, cmd *cli.Command) error {
 		cmd.String("owner_name"),
 		opts,
 	); err != nil {
+		endSpan(span, "", err)
 		log.Fatal("Failed to dump repository: %v", err)
 		return err
 	}

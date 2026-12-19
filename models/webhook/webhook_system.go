@@ -10,6 +10,8 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/optional"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -77,7 +79,10 @@ func GetSystemWebhooks(ctx context.Context, isActive optional.Option[bool]) ([]*
 }
 
 // DeleteDefaultSystemWebhook deletes an admin-configured default or system webhook (where Org and Repo ID both 0)
-func DeleteDefaultSystemWebhook(ctx context.Context, id int64) error {
+func DeleteDefaultSystemWebhook(ctx context.Context, id int64) (err error) {
+	ctx, span := tracer.Start(ctx, "webhook_delete", trace.WithAttributes(attribute.Int64("hook_id", id)))
+	outcome := "failed"
+	defer func() { endSpan(span, err, outcome) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		count, err := db.GetEngine(ctx).
 			Where("repo_id=? AND owner_id=?", 0, 0).
@@ -85,11 +90,15 @@ func DeleteDefaultSystemWebhook(ctx context.Context, id int64) error {
 		if err != nil {
 			return err
 		} else if count == 0 {
+			outcome = "refused_not_found"
 			return ErrWebhookNotExist{ID: id}
 		}
 
-		_, err = db.DeleteByBean(ctx, &HookTask{HookID: id})
-		return err
+		if _, err = db.DeleteByBean(ctx, &HookTask{HookID: id}); err != nil {
+			return err
+		}
+		outcome = "deleted"
+		return logHookTasksRemaining(ctx, span, id)
 	})
 }
 

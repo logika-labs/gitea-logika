@@ -9,15 +9,19 @@ import (
 	"strings"
 
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	attachment_service "gitea.dev/services/attachment"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func checkReleaseMatchRepo(ctx *context.APIContext, releaseID int64) bool {
@@ -34,11 +38,16 @@ func checkReleaseMatchRepo(ctx *context.APIContext, releaseID int64) bool {
 		ctx.APIErrorNotFound()
 		return false
 	}
-	if release.IsDraft && !canAccessReleaseDraft(ctx) {
+	logRelease(ctx, release, "")
+	if release.IsDraft && !logReleaseDraftAccess(ctx, canAccessReleaseDraft(ctx)) {
 		ctx.APIErrorNotFound()
 		return false
 	}
 	return true
+}
+
+func logReleaseAttachment(span *utils.APISpan, attach *repo_model.Attachment) {
+	span.LogAPIAttrs(attribute.Int64("attachment_id", attach.ID), attribute.Int64("attachment_release_id", attach.ReleaseID))
 }
 
 // GetReleaseAttachment gets a single attachment of the release
@@ -76,6 +85,8 @@ func GetReleaseAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Attachment"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetReleaseAttachment"))
+	defer span.End()
 
 	releaseID := ctx.PathParamInt64("id")
 	if !checkReleaseMatchRepo(ctx, releaseID) {
@@ -130,6 +141,8 @@ func ListReleaseAttachments(ctx *context.APIContext) {
 	//     "$ref": "#/responses/AttachmentList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListReleaseAttachments"))
+	defer span.End()
 
 	releaseID := ctx.PathParamInt64("id")
 	release, err := repo_model.GetReleaseByID(ctx, releaseID)
@@ -202,9 +215,14 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "413":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_repo_create_release_attachment")
+	defer span.End()
 
+	span.LogAPIAttrs(attribute.Bool("attachments_enabled", setting.Attachment.Enabled),
+		attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeReleases))))
 	// Check if attachments are enabled
 	if !setting.Attachment.Enabled {
+		span.Outcome("refused_attachments_disabled")
 		ctx.APIErrorNotFound("attachment is not enabled")
 		return
 	}
@@ -231,12 +249,16 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
 			filename = name
 		}
 		uploaderFile = attachment_service.NewLimitedUploaderKnownSize(file, header.Size)
+		span.LogAPIAttrs(attribute.Int64("file_size_declared", header.Size))
 	} else {
 		filename = ctx.FormString("name")
 		uploaderFile = attachment_service.NewLimitedUploaderMaxBytesReader(ctx.Req.Body, ctx.Resp)
+		span.LogAPIAttrs(attribute.Int64("file_size_declared", -1))
 	}
 
+	span.LogAPIAttrs(attribute.String("attachment_name_requested", filename))
 	if filename == "" {
+		span.Outcome("refused_no_name")
 		ctx.APIError(http.StatusBadRequest, "Could not determine name of attachment.")
 		return
 	}
@@ -250,17 +272,26 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
 	})
 	if err != nil {
 		if upload.IsErrFileTypeForbidden(err) {
+			span.Outcome("refused_file_type")
 			ctx.APIError(http.StatusBadRequest, err.Error())
 			return
 		}
 
 		if errors.Is(err, util.ErrContentTooLarge) {
+			span.Outcome("refused_too_large")
 			ctx.APIError(http.StatusRequestEntityTooLarge, err.Error())
 			return
 		}
 
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, err := repo_model.GetAttachmentByID(ctx, attach.ID); err != nil {
+		span.Fail(err)
+	} else {
+		logReleaseAttachment(span, stored)
+		span.LogAPIAttrs(attribute.Int64("attachment_repo_id", stored.RepoID), attribute.Int64("attachment_uploader_id", stored.UploaderID),
+			attribute.Int64("stored_size", stored.Size), attribute.String("attachment_name_after", stored.Name))
 	}
 
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attach))
@@ -309,8 +340,12 @@ func EditReleaseAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_release_attachment")
+	defer span.End()
 
 	form := web.GetForm[*api.EditAttachmentOptions](ctx)
+	span.LogAPIAttrs(attribute.String("attachment_name_requested", form.Name),
+		attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeReleases))))
 
 	// Check if release exists an load release
 	releaseID := ctx.PathParamInt64("id")
@@ -328,11 +363,14 @@ func EditReleaseAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logReleaseAttachment(span, attach)
 	if attach.ReleaseID != releaseID {
 		log.Info("User requested attachment is not in release, release_id %v, attachment_id: %v", releaseID, attachID)
+		span.Outcome("refused_attachment_not_in_release")
 		ctx.APIErrorNotFound()
 		return
 	}
+	span.LogAPIAttrs(attribute.String("attachment_name_before", attach.Name))
 	// FIXME Should prove the existence of the given repo, but results in unnecessary database requests
 	if form.Name != "" {
 		attach.Name = form.Name
@@ -340,11 +378,17 @@ func EditReleaseAttachment(ctx *context.APIContext) {
 
 	if err := attachment_service.UpdateAttachment(ctx, setting.Repository.Release.AllowedTypes, attach); err != nil {
 		if upload.IsErrFileTypeForbidden(err) {
+			span.Outcome("refused_file_type")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, err := repo_model.GetAttachmentByID(ctx, attachID); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.String("attachment_name_after", stored.Name), attribute.Int64("attachment_release_id_after", stored.ReleaseID))
 	}
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attach))
 }
@@ -384,6 +428,8 @@ func DeleteReleaseAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_release_attachment")
+	defer span.End()
 
 	// Check if release exists an load release
 	releaseID := ctx.PathParamInt64("id")
@@ -401,8 +447,11 @@ func DeleteReleaseAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logReleaseAttachment(span, attach)
+	span.LogAPIAttrs(attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeReleases))))
 	if attach.ReleaseID != releaseID {
 		log.Info("User requested attachment is not in release, release_id %v, attachment_id: %v", releaseID, attachID)
+		span.Outcome("refused_attachment_not_in_release")
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -410,6 +459,11 @@ func DeleteReleaseAttachment(ctx *context.APIContext) {
 	if err := repo_model.DeleteAttachment(ctx, attach, true); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if _, err := repo_model.GetAttachmentByID(ctx, attachID); err == nil || repo_model.IsErrAttachmentNotExist(err) {
+		span.LogAPIAttrs(attribute.Bool("attachment_exists_after", err == nil))
+	} else {
+		span.Fail(err)
 	}
 	ctx.Status(http.StatusNoContent)
 }

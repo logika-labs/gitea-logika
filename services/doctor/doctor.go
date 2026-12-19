@@ -15,7 +15,32 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/doctor")
+
+func checkCounts(objects, found, fixed, fixFailed int) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.Int64("doctor_objects", int64(objects)),
+		attribute.Int64("doctor_found", int64(found)),
+		attribute.Int64("doctor_fixed", int64(fixed)),
+		attribute.Int64("doctor_fix_failed", int64(fixFailed)),
+	}
+}
+
+func endDoctorSpan(span trace.Span, outcome string, err error) {
+	span.SetAttributes(attribute.String("outcome", outcome))
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+}
 
 // Check represents a Doctor check
 type Check struct {
@@ -106,13 +131,21 @@ func RunChecks(ctx context.Context, colorize, autofix bool, checks []*Check) err
 			storageIsInit = true
 		}
 		logger.Info("\n[%d] %s", i+1, check.Title)
-		if err := check.Run(ctx, loggerStep, autofix); err != nil {
+		checkCtx, span := tracer.Start(ctx, "doctor_check", trace.WithAttributes(
+			attribute.String("doctor_check_name", check.Name),
+			attribute.Bool("doctor_fix", autofix),
+			attribute.Bool("doctor_abort_if_failed", check.AbortIfFailed),
+		))
+		if err := check.Run(checkCtx, loggerStep, autofix); err != nil {
 			if check.AbortIfFailed {
+				endDoctorSpan(span, "aborted", err)
 				logger.Critical("FAIL")
 				return err
 			}
+			endDoctorSpan(span, "failed", err)
 			logger.Error("ERROR")
 		} else {
+			endDoctorSpan(span, "ok", nil)
 			logger.Info("OK")
 		}
 	}

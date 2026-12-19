@@ -15,11 +15,13 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // getStarredRepos returns the repos that the user with the specified userID has
 // starred
-func getStarredRepos(ctx *context.APIContext, user *user_model.User, private bool) ([]*api.Repository, error) {
+func getStarredRepos(ctx *context.APIContext, user *user_model.User, private bool) (_ []*api.Repository, err error) {
 	opts := &repo_model.StarredReposOptions{
 		ListOptions:    utils.GetListOptions(ctx),
 		StarrerID:      user.ID,
@@ -37,6 +39,12 @@ func getStarredRepos(ctx *context.APIContext, user *user_model.User, private boo
 	}
 
 	repos := make([]*api.Repository, 0, len(starredRepos))
+	defer func() {
+		if err == nil {
+			utils.LogCurrentAPIAttrs(ctx, append(listAttrs(ctx, user.ID, opts.PageSize, len(repos), int64(user.NumStars), 0, countPrivateRepos(repos)),
+				attribute.Bool("list_private_requested", private))...)
+		}
+	}()
 	for _, starred := range starredRepos {
 		permission, err := access_model.GetIndividualUserRepoPermission(ctx, starred, user)
 		if err != nil {
@@ -78,6 +86,8 @@ func GetStarredRepos(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.GetStarredRepos"))
+	defer span.End()
 
 	private := ctx.ContextUser.ID == ctx.Doer.ID
 	repos, err := getStarredRepos(ctx, ctx.ContextUser, private)
@@ -112,6 +122,8 @@ func GetMyStarredRepos(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepositoryList"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.GetMyStarredRepos"))
+	defer span.End()
 
 	repos, err := getStarredRepos(ctx, ctx.Doer, true)
 	if err != nil {
@@ -147,6 +159,8 @@ func IsStarring(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.IsStarring"))
+	defer span.End()
 
 	if repo_model.IsStaring(ctx, ctx.Doer.ID, ctx.Repo.Repository.ID) {
 		ctx.Status(http.StatusNoContent)
@@ -178,6 +192,10 @@ func Star(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_star")
+	defer span.End()
+	span.LogAPIAttrs(attribute.Bool("actor_blocked_by_owner", user_model.IsUserBlockedBy(ctx, ctx.Doer, ctx.Repo.Repository.OwnerID)))
+	defer logStarState(ctx, span)
 
 	err := repo_model.StarRepo(ctx, ctx.Doer, ctx.Repo.Repository, true)
 	if err != nil {
@@ -214,6 +232,9 @@ func Unstar(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_user_unstar")
+	defer span.End()
+	defer logStarState(ctx, span)
 
 	err := repo_model.StarRepo(ctx, ctx.Doer, ctx.Repo.Repository, false)
 	if err != nil {
@@ -221,4 +242,20 @@ func Unstar(ctx *context.APIContext) {
 		return
 	}
 	ctx.Status(http.StatusNoContent)
+}
+
+// countPrivateRepos counts the private repositories a list answers.
+func countPrivateRepos(repos []*api.Repository) int {
+	n := 0
+	for _, r := range repos {
+		if r.Private {
+			n++
+		}
+	}
+	return n
+}
+
+// logStarState reads whether the actor stars the repository after the change.
+func logStarState(ctx *context.APIContext, span *utils.APISpan) {
+	span.LogAPIAttrs(attribute.Bool("starred_after", repo_model.IsStaring(ctx, ctx.Doer.ID, ctx.Repo.Repository.ID)))
 }

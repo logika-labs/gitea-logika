@@ -9,6 +9,8 @@ import (
 	deploykey_model "gitea.dev/models/deploykey"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 var _ Method = &DeployToken{}
@@ -33,6 +35,7 @@ func (d *DeployToken) Verify(req *http.Request, _ http.ResponseWriter, store Dat
 	key, err := deploykey_model.VerifyDeployKeyToken(req.Context(), authToken)
 	if err != nil {
 		if deploykey_model.IsErrDeployKeyNotExist(err) {
+			noteAuth(store, attribute.String("auth_refusal", "deploy_token_not_found"))
 			return nil, nil //nolint:nilnil // not a deploy token, let the other methods try
 		}
 		return nil, err
@@ -43,5 +46,6 @@ func (d *DeployToken) Verify(req *http.Request, _ http.ResponseWriter, store Dat
 	}
 
 	store.GetData()["LoginMethod"] = DeployTokenMethodName
+	noteAuth(store, attribute.String("credential_kind", "deploy_key"), attribute.Int64("deploy_key_id", key.ID))
 	return user_model.NewDeployKeyUserWithKeyID(key.ID), nil
 }

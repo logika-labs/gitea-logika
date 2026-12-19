@@ -32,6 +32,7 @@ import (
 	"gitea.dev/modules/validation"
 	"gitea.dev/modules/web"
 	repo_router "gitea.dev/routers/web/repo"
+	"gitea.dev/routers/web/repo/repotrace"
 	actions_service "gitea.dev/services/actions"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
@@ -42,6 +43,8 @@ import (
 	wiki_service "gitea.dev/services/wiki"
 
 	"xorm.io/xorm/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -61,6 +64,7 @@ type selectOption struct {
 
 func canManageRepoDangerZone(ctx *context.Context) bool {
 	if !access_model.CanDoerManageRepoDangerZone(ctx, ctx.Doer, ctx.Repo.Repository, &ctx.Repo.Permission) {
+		repotrace.CurrentRepoHandler(ctx).Refuse("danger_zone_not_allowed")
 		ctx.JSONErrorNotFound()
 		return false
 	}
@@ -147,11 +151,19 @@ func preparePullRequestSettings(ctx *context.Context) {
 
 // Settings show a repository's settings page
 func Settings(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings")
+	defer span.End()
+
 	ctx.HTML(http.StatusOK, tplSettingsOptions)
 }
 
 // SettingsPost response for changes of a repository
 func SettingsPost(ctx *context.Context) {
+	span := startOptionsWrite(ctx, ctx.FormString("action"))
+	defer span.End()
+	if ctx.FormString("action") != "update" {
+		span.IgnoreFormErrors() // the form binds every action's fields, only update reads its validation
+	}
 	ctx.Data["ForcePrivate"] = setting.Repository.ForcePrivate
 	ctx.Data["MirrorsEnabled"] = setting.Mirror.Enabled
 	ctx.Data["DisableNewPullMirrors"] = setting.Mirror.DisableNewPull
@@ -206,6 +218,7 @@ func SettingsPost(ctx *context.Context) {
 	case "visibility":
 		handleSettingsPostVisibility(ctx)
 	default:
+		span.Refuse("unknown_action")
 		ctx.NotFound(nil)
 	}
 }
@@ -213,6 +226,13 @@ func SettingsPost(ctx *context.Context) {
 func handleSettingsPostUpdate(ctx *context.Context) {
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
+	span := repotrace.CurrentRepoHandler(ctx)
+	span.Span.SetAttributes(
+		attribute.String("repo_name_before", repo.Name),
+		attribute.String("repo_name_requested", form.RepoName),
+		attribute.Bool("repo_template_before", repo.IsTemplate),
+		attribute.Bool("repo_template_requested", form.Template),
+	)
 	if ctx.HasError() {
 		ctx.HTML(http.StatusOK, tplSettingsOptions)
 		return
@@ -227,6 +247,7 @@ func handleSettingsPostUpdate(ctx *context.Context) {
 			ctx.Repo.GitRepo = nil
 		}
 		if err := repo_service.ChangeRepositoryName(ctx, ctx.Doer, repo, newRepoName); err != nil {
+			span.Refuse("name_not_allowed")
 			ctx.Data["Err_RepoName"] = true
 			var errNameReserved db.ErrNameReserved
 			var errNamePatternNotAllowed db.ErrNamePatternNotAllowed
@@ -268,6 +289,11 @@ func handleSettingsPostUpdate(ctx *context.Context) {
 		ctx.ServerError("UpdateRepository", err)
 		return
 	}
+	if stored, err := repo_model.GetRepositoryByID(ctx, repo.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(attribute.String("repo_name_after", stored.Name), attribute.Bool("repo_template_after", stored.IsTemplate))
+	}
 	log.Trace("Repository basic settings updated: %s/%s", ctx.Repo.Owner.Name, repo.Name)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
@@ -277,7 +303,9 @@ func handleSettingsPostUpdate(ctx *context.Context) {
 func handleSettingsPostMirror(ctx *context.Context) {
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
+	span := repotrace.CurrentRepoHandler(ctx)
 	if !setting.Mirror.Enabled || !repo.IsMirror || repo.IsArchived {
+		span.Refuse("mirror_not_applicable")
 		ctx.NotFound(nil)
 		return
 	}
@@ -296,7 +324,9 @@ func handleSettingsPostMirror(ctx *context.Context) {
 	ctx.Data["Err_RepoName"] = nil
 
 	interval, err := time.ParseDuration(form.Interval)
+	logMirrorInterval(span, form.Interval, interval, err)
 	if err != nil || (interval != 0 && interval < setting.Mirror.MinInterval) {
+		span.Refuse("invalid_interval")
 		ctx.Data["Err_Interval"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("repo.mirror_interval_invalid"), tplSettingsOptions, &form)
 		return
@@ -356,6 +386,7 @@ func handleSettingsPostMirror(ctx *context.Context) {
 	if len(form.LFSEndpoint) > 0 {
 		ep := lfs.DetermineEndpoint("", form.LFSEndpoint)
 		if ep == nil {
+			repotrace.CurrentRepoHandler(ctx).Refuse("invalid_lfs_endpoint")
 			ctx.Data["Err_LFSEndpoint"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("repo.migrate.invalid_lfs_endpoint"), tplSettingsOptions, &form)
 			return
@@ -374,7 +405,11 @@ func handleSettingsPostMirror(ctx *context.Context) {
 		ctx.ServerError("UpdateMirror", err)
 		return
 	}
-
+	if stored, err := repo_model.GetMirrorByRepoID(ctx, repo.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(attribute.Int64("mirror_interval_seconds_after", int64(stored.Interval.Seconds())))
+	}
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
 	ctx.Redirect(repo.Link() + "/settings")
 }
@@ -382,6 +417,7 @@ func handleSettingsPostMirror(ctx *context.Context) {
 func handleSettingsPostMirrorSync(ctx *context.Context) {
 	repo := ctx.Repo.Repository
 	if !setting.Mirror.Enabled || !repo.IsMirror || repo.IsArchived {
+		repotrace.CurrentRepoHandler(ctx).Refuse("mirror_not_applicable")
 		ctx.NotFound(nil)
 		return
 	}
@@ -397,11 +433,12 @@ func handleSettingsPostPushMirrorSync(ctx *context.Context) {
 	repo := ctx.Repo.Repository
 
 	if !setting.Mirror.Enabled {
+		repotrace.CurrentRepoHandler(ctx).Refuse("mirror_not_applicable")
 		ctx.NotFound(nil)
 		return
 	}
 
-	m, _, _ := repo_model.GetPushMirrorByIDAndRepoID(ctx, form.PushMirrorID, repo.ID)
+	m := findPushMirror(ctx, form.PushMirrorID)
 	if m == nil {
 		ctx.NotFound(nil)
 		return
@@ -417,7 +454,9 @@ func handleSettingsPostPushMirrorUpdate(ctx *context.Context) {
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
 
+	span := repotrace.CurrentRepoHandler(ctx)
 	if !setting.Mirror.Enabled || repo.IsArchived {
+		span.Refuse("mirror_not_applicable")
 		ctx.NotFound(nil)
 		return
 	}
@@ -427,12 +466,14 @@ func handleSettingsPostPushMirrorUpdate(ctx *context.Context) {
 	ctx.Data["Err_RepoName"] = nil
 
 	interval, err := time.ParseDuration(form.PushMirrorInterval)
+	logMirrorInterval(span, form.PushMirrorInterval, interval, err)
 	if err != nil || (interval != 0 && interval < setting.Mirror.MinInterval) {
+		span.Refuse("invalid_interval")
 		ctx.RenderWithErrDeprecated(ctx.Tr("repo.mirror_interval_invalid"), tplSettingsOptions, &forms.RepoSettingForm{})
 		return
 	}
 
-	m, _, _ := repo_model.GetPushMirrorByIDAndRepoID(ctx, form.PushMirrorID, repo.ID)
+	m := findPushMirror(ctx, form.PushMirrorID)
 	if m == nil {
 		ctx.NotFound(nil)
 		return
@@ -442,6 +483,11 @@ func handleSettingsPostPushMirrorUpdate(ctx *context.Context) {
 	if err := repo_model.UpdatePushMirrorInterval(ctx, m); err != nil {
 		ctx.ServerError("UpdatePushMirrorInterval", err)
 		return
+	}
+	if stored, _, err := repo_model.GetPushMirrorByIDAndRepoID(ctx, m.ID, repo.ID); err != nil || stored == nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(attribute.Int64("mirror_interval_seconds_after", int64(stored.Interval.Seconds())))
 	}
 	// Background why we are adding it to Queue
 	// If we observed its implementation in the context of `push-mirror-sync` where it
@@ -460,6 +506,7 @@ func handleSettingsPostPushMirrorRemove(ctx *context.Context) {
 	repo := ctx.Repo.Repository
 
 	if !setting.Mirror.Enabled || repo.IsArchived {
+		repotrace.CurrentRepoHandler(ctx).Refuse("mirror_not_applicable")
 		ctx.NotFound(nil)
 		return
 	}
@@ -468,7 +515,7 @@ func handleSettingsPostPushMirrorRemove(ctx *context.Context) {
 	// as an error on the UI for this action
 	ctx.Data["Err_RepoName"] = nil
 
-	m, _, _ := repo_model.GetPushMirrorByIDAndRepoID(ctx, form.PushMirrorID, repo.ID)
+	m := findPushMirror(ctx, form.PushMirrorID)
 	if m == nil {
 		ctx.NotFound(nil)
 		return
@@ -484,6 +531,9 @@ func handleSettingsPostPushMirrorRemove(ctx *context.Context) {
 		return
 	}
 
+	left, _, _ := repo_model.GetPushMirrorByIDAndRepoID(ctx, m.ID, repo.ID)
+	repotrace.CurrentRepoHandler(ctx).Span.SetAttributes(attribute.Bool("push_mirror_exists_after", left != nil))
+
 	audit.Record(ctx, audit_model.RepositoryMirrorPushRemove, repo, "mirror_id", m.ID, "remote_address", m.RemoteAddress)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
@@ -494,7 +544,10 @@ func handleSettingsPostPushMirrorAdd(ctx *context.Context) {
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
 
+	span := repotrace.CurrentRepoHandler(ctx)
+	span.Span.SetAttributes(attribute.Bool("push_mirrors_disabled", setting.Mirror.DisableNewPush))
 	if setting.Mirror.DisableNewPush || repo.IsArchived {
+		span.Refuse("mirror_not_applicable")
 		ctx.NotFound(nil)
 		return
 	}
@@ -504,7 +557,9 @@ func handleSettingsPostPushMirrorAdd(ctx *context.Context) {
 	ctx.Data["Err_RepoName"] = nil
 
 	interval, err := time.ParseDuration(form.PushMirrorInterval)
+	logMirrorInterval(span, form.PushMirrorInterval, interval, err)
 	if err != nil || (interval != 0 && interval < setting.Mirror.MinInterval) {
+		span.Refuse("invalid_interval")
 		ctx.Data["Err_PushMirrorInterval"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("repo.mirror_interval_invalid"), tplSettingsOptions, &form)
 		return
@@ -550,6 +605,16 @@ func handleSettingsPostPushMirrorAdd(ctx *context.Context) {
 		return
 	}
 
+	if stored, _, err := repo_model.GetPushMirrorByIDAndRepoID(ctx, m.ID, repo.ID); err != nil || stored == nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(
+			attribute.Int64("push_mirror_id", stored.ID),
+			attribute.Int64("push_mirror_repo_id", stored.RepoID),
+			attribute.Int64("mirror_interval_seconds_after", int64(stored.Interval.Seconds())),
+		)
+	}
+
 	audit.Record(ctx, audit_model.RepositoryMirrorPushAdd, repo, "mirror_id", m.ID, "remote_address", m.RemoteAddress)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
@@ -570,6 +635,7 @@ func newRepoUnit(repo *repo_model.Repository, unitType unit_model.Type, config c
 func handleSettingsPostAdvanced(ctx *context.Context) {
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
+	span := repotrace.CurrentRepoHandler(ctx)
 	var repoChanged bool
 	var units []repo_model.RepoUnit
 	var deleteUnitTypes []unit_model.Type
@@ -587,6 +653,7 @@ func handleSettingsPostAdvanced(ctx *context.Context) {
 
 	if form.EnableWiki && form.EnableExternalWiki && !unit_model.TypeExternalWiki.UnitGlobalDisabled() {
 		if !validation.IsValidURL(form.ExternalWikiURL) {
+			span.Refuse("invalid_unit_config")
 			ctx.JSONError(ctx.Tr("repo.settings.external_wiki_url_error"))
 			return
 		}
@@ -609,6 +676,7 @@ func handleSettingsPostAdvanced(ctx *context.Context) {
 
 	if form.DefaultWikiBranch != "" {
 		if err := wiki_service.ChangeDefaultWikiBranch(ctx, repo, form.DefaultWikiBranch); err != nil {
+			span.Fail(err)
 			log.Error("ChangeDefaultWikiBranch failed, err: %v", err)
 			ctx.Flash.Warning(ctx.Tr("repo.settings.failed_to_change_default_wiki_branch")) // skip the error, continue, and reload page
 		}
@@ -616,14 +684,17 @@ func handleSettingsPostAdvanced(ctx *context.Context) {
 
 	if form.EnableExternalTracker && !unit_model.TypeExternalTracker.UnitGlobalDisabled() {
 		if (!form.EnableInternalTracker || form.ExternalTrackerURL != "") && !validation.IsValidURL(form.ExternalTrackerURL) {
+			span.Refuse("invalid_unit_config")
 			ctx.JSONError(ctx.Tr("repo.settings.external_tracker_url_error"))
 			return
 		}
 		if form.TrackerURLFormat != "" && !validation.IsValidExternalTrackerURLFormat(form.TrackerURLFormat) {
+			span.Refuse("invalid_unit_config")
 			ctx.JSONError(ctx.Tr("repo.settings.tracker_url_format_error"))
 			return
 		}
 		if form.EnableInternalTracker && (form.TrackerIssueStyle == "" || form.TrackerIssueStyle == markup.IssueNameStyleNumeric) {
+			span.Refuse("invalid_unit_config")
 			ctx.JSONError(ctx.Tr("repo.settings.tracker_issue_style_desc"))
 			return
 		}
@@ -687,6 +758,7 @@ func handleSettingsPostAdvanced(ctx *context.Context) {
 			DefaultTargetBranch:           strings.TrimSpace(form.DefaultTargetBranch),
 		}
 		if err := prConfig.ValidateUpdateSettings(); err != nil {
+			span.Refuse("invalid_unit_config")
 			ctx.JSONErrorAuto(err)
 			return
 		}
@@ -695,7 +767,12 @@ func handleSettingsPostAdvanced(ctx *context.Context) {
 		deleteUnitTypes = append(deleteUnitTypes, unit_model.TypePullRequests)
 	}
 
+	span.Span.SetAttributes(
+		attribute.Int64("units_enabled_requested", int64(len(units))),
+		attribute.Int64("units_disabled_requested", int64(len(deleteUnitTypes))),
+	)
 	if len(units) == 0 {
+		span.Refuse("no_unit")
 		ctx.JSONError(ctx.Tr("repo.settings.update_settings_no_unit"))
 		return
 	}
@@ -704,6 +781,7 @@ func handleSettingsPostAdvanced(ctx *context.Context) {
 		ctx.ServerError("UpdateRepositoryUnits", err)
 		return
 	}
+	logUnitsStored(ctx, span, units, deleteUnitTypes)
 	if repoChanged {
 		if err := repo_service.UpdateRepository(ctx, repo, false); err != nil {
 			ctx.ServerError("UpdateRepository", err)
@@ -719,6 +797,8 @@ func handleSettingsPostSigning(ctx *context.Context) {
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
 	trustModel := repo_model.ToTrustModel(form.TrustModel)
+	span := repotrace.CurrentRepoHandler(ctx)
+	span.Span.SetAttributes(attribute.String("trust_model_requested", form.TrustModel))
 	if trustModel != repo.TrustModel {
 		repo.TrustModel = trustModel
 		if err := repo_model.UpdateRepositoryColsNoAutoTime(ctx, repo, "trust_model"); err != nil {
@@ -730,19 +810,26 @@ func handleSettingsPostSigning(ctx *context.Context) {
 
 		log.Trace("Repository signing settings updated: %s/%s", ctx.Repo.Owner.Name, repo.Name)
 	}
-
+	if stored, err := repo_model.GetRepositoryByID(ctx, repo.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(attribute.String("trust_model_after", stored.TrustModel.String()))
+	}
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
 	ctx.Redirect(ctx.Repo.RepoLink + "/settings")
 }
 
 func handleSettingsPostAdmin(ctx *context.Context) {
+	span := repotrace.CurrentRepoHandler(ctx)
 	if !ctx.Doer.IsAdmin {
+		span.Refuse("not_site_admin")
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	repo := ctx.Repo.Repository
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
+	span.Span.SetAttributes(attribute.Bool("repo_fsck_enabled_requested", form.EnableHealthCheck))
 	if repo.IsFsckEnabled != form.EnableHealthCheck {
 		repo.IsFsckEnabled = form.EnableHealthCheck
 		if err := repo_model.UpdateRepositoryColsNoAutoTime(ctx, repo, "is_fsck_enabled"); err != nil {
@@ -751,7 +838,11 @@ func handleSettingsPostAdmin(ctx *context.Context) {
 		}
 		log.Trace("Repository admin settings updated: %s/%s", ctx.Repo.Owner.Name, repo.Name)
 	}
-
+	if stored, err := repo_model.GetRepositoryByID(ctx, repo.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(attribute.Bool("repo_fsck_enabled_after", stored.IsFsckEnabled))
+	}
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
 	ctx.Redirect(ctx.Repo.RepoLink + "/settings")
 }
@@ -759,7 +850,10 @@ func handleSettingsPostAdmin(ctx *context.Context) {
 func handleSettingsPostAdminIndex(ctx *context.Context) {
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
+	span := repotrace.CurrentRepoHandler(ctx)
+	span.Span.SetAttributes(attribute.String("reindex_type", form.RequestReindexType))
 	if !ctx.Doer.IsAdmin {
+		span.Refuse("not_site_admin")
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
@@ -772,11 +866,13 @@ func handleSettingsPostAdminIndex(ctx *context.Context) {
 		}
 	case "code":
 		if !setting.Indexer.RepoIndexerEnabled {
+			span.Refuse("indexer_disabled")
 			ctx.HTTPError(http.StatusForbidden)
 			return
 		}
 		code.UpdateRepoIndexer(ctx.Repo.Repository)
 	default:
+		span.Refuse("unknown_reindex_type")
 		ctx.NotFound(nil)
 		return
 	}
@@ -794,12 +890,13 @@ func handleSettingsPostConvert(ctx *context.Context) {
 
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
-	if repo.FullName() != form.RepoName {
+	if !confirmRepoName(ctx, repo, form.RepoName) {
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
 
 	if !repo.IsMirror {
+		repotrace.CurrentRepoHandler(ctx).Refuse("not_mirror")
 		ctx.JSONErrorNotFound()
 		return
 	}
@@ -815,6 +912,7 @@ func handleSettingsPostConvert(ctx *context.Context) {
 
 	audit.Record(ctx, audit_model.RepositoryConvertMirror, repo)
 
+	logRepoStored(ctx)
 	log.Trace("Repository converted from mirror to regular: %s", repo.FullName())
 	ctx.Flash.Success(ctx.Tr("repo.settings.convert_succeed"))
 	ctx.JSONRedirect(repo.Link())
@@ -831,17 +929,24 @@ func handleSettingsPostConvertFork(ctx *context.Context) {
 		ctx.ServerError("Convert Fork", err)
 		return
 	}
-	if repo.FullName() != form.RepoName {
+	if !confirmRepoName(ctx, repo, form.RepoName) {
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
 
 	if !repo.IsFork {
+		repotrace.CurrentRepoHandler(ctx).Refuse("not_fork")
 		ctx.JSONErrorNotFound()
 		return
 	}
 
+	repotrace.CurrentRepoHandler(ctx).Span.SetAttributes(
+		attribute.Bool("fork_without_limit", setting.Repository.AllowForkWithoutMaximumLimit),
+		attribute.Int64("owner_repo_limit", int64(ctx.Repo.Owner.MaxCreationLimit())),
+		attribute.Int64("owner_num_repos_before", int64(ctx.Repo.Owner.NumRepos)),
+	)
 	if !ctx.Doer.CanForkRepoIn(ctx.Repo.Owner) {
+		repotrace.CurrentRepoHandler(ctx).Refuse("repo_limit_reached")
 		maxCreationLimit := ctx.Repo.Owner.MaxCreationLimit()
 		msg := ctx.TrN(maxCreationLimit, "repo.form.reach_limit_of_creation_1", "repo.form.reach_limit_of_creation_n", maxCreationLimit)
 		ctx.Flash.Error(msg)
@@ -855,6 +960,7 @@ func handleSettingsPostConvertFork(ctx *context.Context) {
 		return
 	}
 
+	logRepoStored(ctx)
 	log.Trace("Repository converted from fork to regular: %s", repo.FullName())
 	ctx.Flash.Success(ctx.Tr("repo.settings.convert_fork_succeed"))
 	ctx.JSONRedirect(repo.Link())
@@ -867,14 +973,16 @@ func handleSettingsPostTransfer(ctx *context.Context) {
 
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
-	if repo.FullName() != form.RepoName {
+	if !confirmRepoName(ctx, repo, form.RepoName) {
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
 
+	span := repotrace.CurrentRepoHandler(ctx)
 	newOwner, err := user_model.GetUserByName(ctx, ctx.FormString("new_owner_name"))
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			span.Refuse("new_owner_not_found")
 			ctx.JSONError(ctx.Tr("form.enterred_invalid_owner_name"))
 			return
 		}
@@ -882,9 +990,17 @@ func handleSettingsPostTransfer(ctx *context.Context) {
 		return
 	}
 
+	span.Span.SetAttributes(
+		attribute.Int64("new_owner_id", newOwner.ID),
+		attribute.Bool("new_owner_is_org", newOwner.IsOrganization()),
+		attribute.String("new_owner_visibility", newOwner.Visibility.String()),
+	)
 	if newOwner.Type == user_model.UserTypeOrganization {
-		if !ctx.Doer.IsAdmin && newOwner.Visibility == structs.VisibleTypePrivate && !organization.OrgFromUser(newOwner).HasMemberWithUserID(ctx, ctx.Doer.ID) {
+		isMember := organization.OrgFromUser(newOwner).HasMemberWithUserID(ctx, ctx.Doer.ID)
+		span.Span.SetAttributes(attribute.Bool("actor_is_new_owner_member", isMember))
+		if !ctx.Doer.IsAdmin && newOwner.Visibility == structs.VisibleTypePrivate && !isMember {
 			// The user shouldn't know about this organization
+			span.Refuse("new_owner_hidden")
 			ctx.JSONError(ctx.Tr("form.enterred_invalid_owner_name"))
 			return
 		}
@@ -898,6 +1014,7 @@ func handleSettingsPostTransfer(ctx *context.Context) {
 
 	oldFullname := repo.FullName()
 	if err := repo_service.StartRepositoryTransfer(ctx, ctx.Doer, newOwner, repo, nil); err != nil {
+		span.Refuse("transfer_not_possible")
 		if repo_model.IsErrRepoAlreadyExist(err) {
 			ctx.JSONError(ctx.Tr("repo.settings.new_owner_has_same_repo"))
 		} else if repo_model.IsErrRepoTransferInProgress(err) {
@@ -910,9 +1027,9 @@ func handleSettingsPostTransfer(ctx *context.Context) {
 		} else {
 			ctx.ServerError("TransferOwnership", err)
 		}
-
 		return
 	}
+	logRepoStored(ctx)
 
 	if ctx.Repo.Repository.Status == repo_model.RepositoryPendingTransfer {
 		log.Trace("Repository transfer process was started: %s/%s -> %s", ctx.Repo.Owner.Name, repo.Name, newOwner)
@@ -933,6 +1050,7 @@ func handleSettingsPostCancelTransfer(ctx *context.Context) {
 	repoTransfer, err := repo_model.GetPendingRepositoryTransfer(ctx, ctx.Repo.Repository)
 	if err != nil {
 		if repo_model.IsErrNoPendingTransfer(err) {
+			repotrace.CurrentRepoHandler(ctx).Refuse("no_pending_transfer")
 			ctx.Flash.Error("repo.settings.transfer_abort_invalid")
 			ctx.Redirect(repo.Link() + "/settings")
 		} else {
@@ -946,6 +1064,7 @@ func handleSettingsPostCancelTransfer(ctx *context.Context) {
 		return
 	}
 
+	logRepoStored(ctx)
 	log.Trace("Repository transfer process was cancelled: %s/%s ", ctx.Repo.Owner.Name, repo.Name)
 	ctx.Flash.Success(ctx.Tr("repo.settings.transfer_abort_success", repoTransfer.Recipient.Name))
 	ctx.Redirect(repo.Link() + "/settings")
@@ -958,7 +1077,7 @@ func handleSettingsPostDelete(ctx *context.Context) {
 
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
-	if repo.FullName() != form.RepoName {
+	if !confirmRepoName(ctx, repo, form.RepoName) {
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
@@ -972,6 +1091,7 @@ func handleSettingsPostDelete(ctx *context.Context) {
 		ctx.ServerError("DeleteRepository", err)
 		return
 	}
+	logRepoStored(ctx)
 	log.Trace("Repository deleted: %s/%s", ctx.Repo.Owner.Name, repo.Name)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.deletion_success"))
@@ -984,13 +1104,14 @@ func handleSettingsPostDeleteWiki(ctx *context.Context) {
 	}
 	form := web.GetForm[*forms.RepoSettingForm](ctx)
 	repo := ctx.Repo.Repository
-	if repo.FullName() != form.RepoName {
+	if !confirmRepoName(ctx, repo, form.RepoName) {
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
 
 	err := wiki_service.DeleteWiki(ctx, repo)
 	if err != nil {
+		repotrace.CurrentRepoHandler(ctx).Fail(err)
 		log.Error("Delete Wiki: %v", err.Error())
 	}
 	log.Trace("Repository wiki deleted: %s/%s", ctx.Repo.Owner.Name, repo.Name)
@@ -1006,18 +1127,21 @@ func handleSettingsPostArchive(ctx *context.Context) {
 
 	repo := ctx.Repo.Repository
 	if repo.IsMirror {
+		repotrace.CurrentRepoHandler(ctx).Refuse("mirror")
 		ctx.Flash.Error(ctx.Tr("repo.settings.archive.error_ismirror"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings")
 		return
 	}
 
 	if err := repo_model.SetArchiveRepoState(ctx, repo, true); err != nil {
+		repotrace.CurrentRepoHandler(ctx).Fail(err)
 		log.Error("Tried to archive a repo: %s", err)
 		ctx.Flash.Error(ctx.Tr("repo.settings.archive.error"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings")
 		return
 	}
 
+	logRepoStored(ctx)
 	if err := actions_service.CleanRepoScheduleTasks(ctx, repo); err != nil {
 		log.Error("CleanRepoScheduleTasks for archived repo %s/%s: %v", ctx.Repo.Owner.Name, repo.Name, err)
 	}
@@ -1040,12 +1164,14 @@ func handleSettingsPostUnarchive(ctx *context.Context) {
 
 	repo := ctx.Repo.Repository
 	if err := repo_model.SetArchiveRepoState(ctx, repo, false); err != nil {
+		repotrace.CurrentRepoHandler(ctx).Fail(err)
 		log.Error("Tried to unarchive a repo: %s", err)
 		ctx.Flash.Error(ctx.Tr("repo.settings.unarchive.error"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings")
 		return
 	}
 
+	logRepoStored(ctx)
 	if ctx.Repo.Repository.UnitEnabled(ctx, unit_model.TypeActions) {
 		if err := actions_service.DetectAndHandleSchedules(ctx, repo); err != nil {
 			log.Error("DetectAndHandleSchedules for un-archived repo %s/%s: %v", ctx.Repo.Owner.Name, repo.Name, err)
@@ -1069,35 +1195,42 @@ func handleSettingsPostVisibility(ctx *context.Context) {
 	}
 
 	repo := ctx.Repo.Repository
+	span := repotrace.CurrentRepoHandler(ctx)
 	if repo.IsFork {
+		span.Refuse("fork")
 		ctx.JSONError(ctx.Tr("repo.settings.visibility.fork_error"))
 		return
 	}
 
 	private := ctx.FormOptionalBool("private").ValueOrDefault(true) // default to true for privacy & safety
+	span.Span.SetAttributes(attribute.Bool("repo_private_requested", private), attribute.Bool("force_private", setting.Repository.ForcePrivate))
 
 	// when ForcePrivate enabled, you could change public repo to private, only site admin users can change private to public
 	if !private && setting.Repository.ForcePrivate && !ctx.Doer.IsAdmin {
+		span.Refuse("force_private")
 		ctx.JSONError(ctx.Tr("form.repository_force_private"))
 		return
 	}
-	if private && repo.FullName() != ctx.FormString("confirm_repo_name") {
+	if private && !confirmRepoName(ctx, repo, ctx.FormString("confirm_repo_name")) {
 		ctx.JSONError(ctx.Tr("form.enterred_invalid_repo_name"))
 		return
 	}
 
 	err := repo_service.MakeRepoPrivate(ctx, repo, private)
 	if err != nil {
+		span.Fail(err)
 		log.Error("Tried to change the visibility of the repo: %s", err)
 		ctx.JSONError(ctx.Tr("repo.settings.visibility.error"))
 		return
 	}
 
+	logRepoStored(ctx)
 	ctx.Flash.Success(ctx.Tr("repo.settings.visibility.success"))
 	ctx.JSONRedirect(ctx.Repo.RepoLink + "/settings")
 }
 
 func handleSettingRemoteAddrError(ctx *context.Context, err error, form *forms.RepoSettingForm) {
+	repotrace.CurrentRepoHandler(ctx).Refuse("invalid_address")
 	if addrErr, ok := err.(*git.ErrInvalidCloneAddr); ok {
 		switch {
 		case addrErr.IsProtocolInvalid:

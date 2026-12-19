@@ -28,6 +28,8 @@ func TestHasOwnerPackages(t *testing.T) {
 
 	p, err := packages_model.TryInsertPackage(t.Context(), &packages_model.Package{
 		OwnerID:   owner.ID,
+		Type:      packages_model.TypeGeneric,
+		Name:      "package",
 		LowerName: "package",
 	})
 	assert.NotNil(t, p)
@@ -40,6 +42,7 @@ func TestHasOwnerPackages(t *testing.T) {
 
 	pv, err := packages_model.GetOrInsertVersion(t.Context(), &packages_model.PackageVersion{
 		PackageID:    p.ID,
+		Version:      "internal",
 		LowerVersion: "internal",
 		IsInternal:   true,
 	})
@@ -53,6 +56,7 @@ func TestHasOwnerPackages(t *testing.T) {
 
 	pv, err = packages_model.GetOrInsertVersion(t.Context(), &packages_model.PackageVersion{
 		PackageID:    p.ID,
+		Version:      "normal",
 		LowerVersion: "normal",
 		IsInternal:   false,
 	})

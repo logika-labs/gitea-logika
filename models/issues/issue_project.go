@@ -10,6 +10,9 @@ import (
 	project_model "gitea.dev/models/project"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // LoadProjects loads all projects the issue is assigned to
@@ -67,8 +70,16 @@ func LoadProjectIssueColumnMap(ctx context.Context, projectID, defaultColumnID i
 // and removes projects that are currently assigned but not in newProjectIDs.
 // If newProjectIDs is empty, all projects are removed from the issue.
 // When adding an issue to a project, it is placed in the project's default column.
-func IssueAssignOrRemoveProject(ctx context.Context, issue *Issue, doer *user_model.User, newProjectIDs []int64) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func IssueAssignOrRemoveProject(ctx context.Context, issue *Issue, doer *user_model.User, newProjectIDs []int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_projects_change", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64Slice("issue_project_ids_requested", newProjectIDs),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
 		if err := issue.LoadRepo(ctx); err != nil {
 			return err
 		}
@@ -77,8 +88,32 @@ func IssueAssignOrRemoveProject(ctx context.Context, issue *Issue, doer *user_mo
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64Slice("issue_project_ids_before", oldProjectIDs))
+		var added []int64
+		defer func() {
+			if err != nil {
+				return
+			}
+			var after []int64
+			if err = db.GetEngine(ctx).Table("project_issue").Where("issue_id = ?", issue.ID).Cols("project_id").Find(&after); err != nil {
+				return
+			}
+			var noColumn int64
+			if len(added) > 0 {
+				if noColumn, err = db.GetEngine(ctx).Table("project_issue").Where("issue_id = ? AND project_board_id = 0", issue.ID).In("project_id", added).Count(); err != nil {
+					return
+				}
+			}
+			span.SetAttributes(
+				attribute.Int64Slice("issue_project_ids_after", after),
+				attribute.Int64("projects_after_not_requested", countMissing(after, newProjectIDs)),
+				attribute.Int64("projects_requested_missing_after", countMissing(newProjectIDs, after)),
+				attribute.Int64("project_issues_without_column_after", noColumn),
+			)
+		}()
 
 		projectsToAdd, projectsToRemove := util.DiffSlice(oldProjectIDs, newProjectIDs)
+		added = projectsToAdd
 		issue.isProjectsLoaded = false
 		issue.Projects = nil
 
@@ -109,9 +144,18 @@ func IssueAssignOrRemoveProject(ctx context.Context, issue *Issue, doer *user_mo
 			for _, projectID := range projectsToAdd {
 				newProject, ok := projectMap[projectID]
 				if !ok {
+					outcome = "refused_project_not_exist"
 					return util.NewNotExistErrorf("project %d not found", projectID)
 				}
 				if !newProject.CanBeAccessedByOwnerRepo(issue.Repo.OwnerID, issue.Repo) {
+					span.SetAttributes(
+						attribute.Int64("project_id", newProject.ID),
+						attribute.Int64("project_owner_id", newProject.OwnerID),
+						attribute.Int64("project_repo_id", newProject.RepoID),
+						attribute.Int64("repo_id", issue.RepoID),
+						attribute.Int64("owner_id", issue.Repo.OwnerID),
+					)
+					outcome = "refused_project_not_accessible"
 					return util.NewPermissionDeniedErrorf("issue %d can't be accessed by project %d", issue.ID, newProject.ID)
 				}
 

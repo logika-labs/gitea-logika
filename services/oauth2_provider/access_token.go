@@ -22,7 +22,13 @@ import (
 	"gitea.dev/modules/util"
 
 	"github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/oauth2_provider")
 
 // AccessTokenErrorCode represents an error code specified in RFC 6749
 // https://datatracker.ietf.org/doc/html/rfc6749#section-5.2
@@ -127,15 +133,43 @@ func NewJwtRegisteredClaimsFromUser(clientID string, grantUserID int64, exp *jwt
 	}
 }
 
-func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, serverKey, clientKey JWTSigningKey) (*AccessTokenResponse, *AccessTokenError) {
+func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, serverKey, clientKey JWTSigningKey) (_ *AccessTokenResponse, tokenErr *AccessTokenError) {
+	ctx, span := tracer.Start(ctx, "oauth2_token_issue", trace.WithAttributes(
+		attribute.Int64("oauth2_grant_id", grant.ID),
+		attribute.Int64("user_id", grant.UserID),
+		attribute.Int64("oauth2_app_id", grant.ApplicationID),
+		attribute.String("oauth2_grant_scope", grant.Scope),
+		attribute.Int64("oauth2_grant_counter_before", grant.Counter),
+		attribute.Bool("invalidate_refresh_tokens", setting.OAuth2.InvalidateRefreshTokens),
+		attribute.Int64("request_unix", int64(timeutil.TimeStampNow())),
+	))
+	outcome := "failed"
+	var cause error
+	defer func() {
+		if tokenErr != nil {
+			span.SetAttributes(attribute.String("oauth2_error_code", string(tokenErr.ErrorCode)))
+			if cause == nil && outcome == "failed" {
+				cause = tokenErr
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if cause != nil {
+			span.RecordError(cause)
+			span.SetStatus(codes.Error, cause.Error())
+		}
+		span.End()
+	}()
+
 	user, err := user_model.GetValidDoerUserByID(ctx, grant.UserID)
 	if errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrPermissionDenied) {
+		outcome = "refused_user_not_allowed"
 		return nil, &AccessTokenError{
 			ErrorCode:        AccessTokenErrorCodeInvalidGrant,
 			ErrorDescription: "user is not allowed to sign in",
 		}
 	} else if err != nil {
 		log.Error("Error loading user: %v", err)
+		cause = err
 		return nil, &AccessTokenError{
 			ErrorCode:        AccessTokenErrorCodeInvalidRequest,
 			ErrorDescription: "server error",
@@ -144,6 +178,11 @@ func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, server
 
 	if setting.OAuth2.InvalidateRefreshTokens {
 		if err := grant.IncreaseCounter(ctx); err != nil {
+			if errors.Is(err, auth.ErrOAuth2GrantStaleCounter) {
+				outcome = "refused_stale_counter"
+			} else {
+				cause = err
+			}
 			return nil, &AccessTokenError{
 				ErrorCode:        AccessTokenErrorCodeInvalidGrant,
 				ErrorDescription: "cannot increase the grant counter",
@@ -161,6 +200,7 @@ func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, server
 	}
 	signedAccessToken, err := accessToken.SignToken(serverKey)
 	if err != nil {
+		cause = err
 		return nil, &AccessTokenError{
 			ErrorCode:        AccessTokenErrorCodeInvalidRequest,
 			ErrorDescription: "cannot sign token",
@@ -179,6 +219,7 @@ func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, server
 	}
 	signedRefreshToken, err := refreshToken.SignToken(serverKey)
 	if err != nil {
+		cause = err
 		return nil, &AccessTokenError{
 			ErrorCode:        AccessTokenErrorCodeInvalidRequest,
 			ErrorDescription: "cannot sign token",
@@ -190,6 +231,7 @@ func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, server
 	if grant.ScopeContains("openid") {
 		app, err := auth.GetOAuth2ApplicationByID(ctx, grant.ApplicationID)
 		if err != nil {
+			cause = err
 			return nil, &AccessTokenError{
 				ErrorCode:        AccessTokenErrorCodeInvalidRequest,
 				ErrorDescription: "cannot find application",
@@ -222,16 +264,19 @@ func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, server
 			groups, err := GetOAuthGroupsForUser(ctx, user, onlyPublicGroups)
 			if err != nil {
 				log.Error("Error getting groups: %v", err)
+				cause = err
 				return nil, &AccessTokenError{
 					ErrorCode:        AccessTokenErrorCodeInvalidRequest,
 					ErrorDescription: "server error",
 				}
 			}
 			idToken.Groups = groups
+			span.SetAttributes(attribute.Bool("groups_public_only", onlyPublicGroups), attribute.Int64("groups_count", int64(len(groups))))
 		}
 
 		signedIDToken, err = idToken.SignToken(clientKey)
 		if err != nil {
+			cause = err
 			return nil, &AccessTokenError{
 				ErrorCode:        AccessTokenErrorCodeInvalidRequest,
 				ErrorDescription: "cannot sign token",
@@ -239,6 +284,13 @@ func NewAccessTokenResponse(ctx context.Context, grant *auth.OAuth2Grant, server
 		}
 	}
 
+	outcome = "issued"
+	span.SetAttributes(
+		attribute.Int64("access_token_expires_unix", accessToken.ExpiresAt.Unix()),
+		attribute.Int64("refresh_token_expires_unix", refreshToken.ExpiresAt.Unix()),
+		attribute.Int64("refresh_token_counter", refreshToken.Counter),
+		attribute.Bool("id_token_issued", signedIDToken != ""),
+	)
 	return &AccessTokenResponse{
 		AccessToken:  signedAccessToken,
 		TokenType:    TokenTypeBearer,

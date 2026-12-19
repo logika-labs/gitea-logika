@@ -13,7 +13,10 @@ import (
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Returns a list of all License templates
@@ -26,6 +29,9 @@ func ListLicenseTemplates(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/LicenseTemplateList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.ListLicenseTemplates"))
+	defer span.End()
+
 	response := make([]api.LicensesTemplateListEntry, len(repo_module.Licenses))
 	for i, license := range repo_module.Licenses {
 		response[i] = api.LicensesTemplateListEntry{
@@ -54,6 +60,9 @@ func GetLicenseTemplateInfo(ctx *context.APIContext) {
 	//     "$ref": "#/responses/LicenseTemplateInfo"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.GetLicenseTemplateInfo"))
+	defer span.End()
+
 	name := util.PathJoinRelX(ctx.PathParam("name"))
 
 	text, err := options.License(name)

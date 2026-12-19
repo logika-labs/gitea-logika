@@ -7,9 +7,12 @@ import (
 	"net/http"
 
 	actions_model "gitea.dev/models/actions"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/routers/common"
 	actions_service "gitea.dev/services/actions"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func DownloadActionsRunJobLogs(ctx *context.APIContext) {
@@ -41,6 +44,8 @@ func DownloadActionsRunJobLogs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.DownloadActionsRunJobLogs"))
+	defer span.End()
 
 	jobID := ctx.PathParamInt64("job_id")
 	curJob, err := actions_model.GetRunJobByRepoAndID(ctx, ctx.Repo.Repository.ID, jobID)
@@ -87,8 +92,10 @@ func CancelWorkflowRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "409":
 	//     "$ref": "#/responses/conflict"
+	span := utils.StartAPISpan(ctx, "api_repo_cancel_workflow_run")
+	defer span.End()
 
-	cancelWorkflowRun(ctx, false)
+	cancelWorkflowRun(ctx, span, false)
 }
 
 func ForceCancelWorkflowRun(ctx *context.APIContext) {
@@ -128,18 +135,24 @@ func ForceCancelWorkflowRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "409":
 	//     "$ref": "#/responses/conflict"
+	span := utils.StartAPISpan(ctx, "api_repo_force_cancel_workflow_run")
+	defer span.End()
 
-	cancelWorkflowRun(ctx, true)
+	cancelWorkflowRun(ctx, span, true)
 }
 
-func cancelWorkflowRun(ctx *context.APIContext, force bool) {
+func cancelWorkflowRun(ctx *context.APIContext, span *utils.APISpan, force bool) {
 	run, jobs := getCurrentRepoActionRunJobsByID(ctx)
 	if ctx.Written() {
 		return
 	}
+	logRunFound(span, run)
+	span.LogAPIAttrs(attribute.Int64("jobs_given", int64(len(jobs))))
+	defer logRunAfter(ctx, span, run.ID)
 
 	// Cancelling a finished run would change nothing, so report a conflict instead of a false success.
 	if run.Status.IsDone() {
+		span.Outcome("refused_run_done")
 		ctx.APIError(http.StatusConflict, "run is already completed")
 		return
 	}
@@ -190,19 +203,25 @@ func ApproveWorkflowRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "409":
 	//     "$ref": "#/responses/conflict"
+	span := utils.StartAPISpan(ctx, "api_repo_approve_workflow_run")
+	defer span.End()
 
 	run := getCurrentRepoActionRunByID(ctx)
 	if ctx.Written() {
 		return
 	}
+	logRunFound(span, run)
+	defer logRunAfter(ctx, span, run.ID)
 
 	if !run.IsAwaitingApproval() {
 		// Approving twice is idempotent, but a run that never awaited approval gets 409 rather
 		// than GitHub's 403, which would be indistinguishable from a permission denial.
 		if run.ApprovedBy == 0 {
+			span.Outcome("refused_not_awaiting_approval")
 			ctx.APIError(http.StatusConflict, "run is not waiting for approval")
 			return
 		}
+		span.Outcome("skipped_already_approved")
 		respondRepoActionWorkflowRun(ctx, run)
 		return
 	}
@@ -242,6 +261,8 @@ func GetWorkflowRunLogs(ctx *context.APIContext) {
 	//     description: Logs archive
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetWorkflowRunLogs"))
+	defer span.End()
 
 	run := getCurrentRepoActionRunByID(ctx)
 	if ctx.Written() {

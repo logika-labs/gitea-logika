@@ -38,8 +38,11 @@ func (c *FilesystemClient) objectPath(oid string) (string, error) {
 }
 
 // Download reads the specific LFS object from the target path
-func (c *FilesystemClient) Download(ctx context.Context, _ string, objects []Pointer, callback DownloadCallback) error {
+func (c *FilesystemClient) Download(ctx context.Context, _ string, objects []Pointer, callback DownloadCallback) (err error) {
+	_, op := startClientOperation(ctx, "file", "download", len(objects))
+	defer func() { op.end(err) }()
 	for _, object := range objects {
+		op.returned++
 		p := Pointer{object.Oid, object.Size}
 
 		objectPath, err := c.objectPath(p.Oid)
@@ -59,8 +62,11 @@ func (c *FilesystemClient) Download(ctx context.Context, _ string, objects []Poi
 }
 
 // Upload writes the specific LFS object to the target path
-func (c *FilesystemClient) Upload(ctx context.Context, objects []Pointer, callback UploadCallback) error {
+func (c *FilesystemClient) Upload(ctx context.Context, objects []Pointer, callback UploadCallback) (err error) {
+	_, op := startClientOperation(ctx, "file", "upload", len(objects))
+	defer func() { op.end(err) }()
 	for _, object := range objects {
+		op.returned++
 		p := Pointer{object.Oid, object.Size}
 
 		objectPath, err := c.objectPath(p.Oid)

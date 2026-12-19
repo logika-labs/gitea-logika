@@ -11,6 +11,8 @@ import (
 	"gitea.dev/modules/setting"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newRestoreRepositoryCommand() *cli.Command {
@@ -50,12 +52,18 @@ wiki, issues, labels, releases, release_assets, milestones, pull_requests, comme
 	}
 }
 
-func runRestoreRepository(ctx context.Context, c *cli.Command) error {
+func runRestoreRepository(ctx context.Context, c *cli.Command) (err error) {
 	setting.MustInstalled()
 	var units []string
 	if s := c.String("units"); s != "" {
 		units = strings.Split(s, ",")
 	}
+	ctx, span := tracer.Start(ctx, "restore_repo", trace.WithAttributes(
+		attribute.StringSlice("restore_units", units),
+		attribute.Bool("restore_validation", c.Bool("validation")),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
 	extra := private.RestoreRepo(
 		ctx,
 		c.String("repo_dir"),
@@ -64,5 +72,8 @@ func runRestoreRepository(ctx context.Context, c *cli.Command) error {
 		units,
 		c.Bool("validation"),
 	)
+	if extra.HasError() {
+		outcome = refusedByServer(span, extra)
+	}
 	return handleCliResponseExtra(extra)
 }

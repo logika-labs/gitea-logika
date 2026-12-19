@@ -19,6 +19,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -27,6 +29,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 }
 
 func EnumeratePackageVersions(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeGo).End()
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeGo, ctx.PathParam("name"))
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -49,6 +52,7 @@ func EnumeratePackageVersions(ctx *context.Context) {
 }
 
 func PackageVersionMetadata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeGo).End()
 	pv, err := resolvePackage(ctx, ctx.Package.Owner.ID, ctx.PathParam("name"), ctx.PathParam("version"))
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
@@ -69,6 +73,7 @@ func PackageVersionMetadata(ctx *context.Context) {
 }
 
 func PackageVersionGoModContent(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeGo).End()
 	pv, err := resolvePackage(ctx, ctx.Package.Owner.ID, ctx.PathParam("name"), ctx.PathParam("version"))
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
@@ -89,6 +94,7 @@ func PackageVersionGoModContent(ctx *context.Context) {
 }
 
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeGo).End()
 	pv, err := resolvePackage(ctx, ctx.Package.Owner.ID, ctx.PathParam("name"), ctx.PathParam("version"))
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
@@ -135,6 +141,7 @@ func resolvePackage(ctx *context.Context, ownerID int64, name, version string) (
 		if err != nil {
 			return nil, err
 		}
+		helper.LogPackageLookup(ctx, ownerID, 0, name, "", len(pvs))
 
 		if len(pvs) != 1 {
 			return nil, packages_model.ErrPackageNotExist
@@ -153,6 +160,7 @@ func resolvePackage(ctx *context.Context, ownerID int64, name, version string) (
 }
 
 func UploadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeGo).End()
 	upload, needToClose, err := ctx.UploadStream()
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -168,6 +176,7 @@ func UploadPackage(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pck, err := goproxy_module.ParsePackage(buf, buf.Size())
 	if err != nil {

@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/references"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -38,6 +40,13 @@ func findOldCrossReferences(ctx context.Context, issueID, commentID int64) ([]*C
 		And("`ref_issue_id` = ?", issueID).
 		And("`ref_comment_id` = ?", commentID).
 		Find(&active)
+}
+
+func countActiveCrossReferences(ctx context.Context, issueID, commentID int64) (int64, error) {
+	return db.GetEngine(ctx).Table("comment").Where("`ref_action` IN (?, ?, ?)", references.XRefActionNone, references.XRefActionCloses, references.XRefActionReopens).
+		And("`ref_issue_id` = ?", issueID).
+		And("`ref_comment_id` = ?", commentID).
+		Count()
 }
 
 func neuterCrossReferences(ctx context.Context, issueID, commentID int64) error {
@@ -74,16 +83,45 @@ func (issue *Issue) AddCrossReferences(stdCtx context.Context, doer *user_model.
 	return issue.createCrossReferences(stdCtx, ctx, issue.Title, issue.Content)
 }
 
-func (issue *Issue) createCrossReferences(stdCtx context.Context, ctx *crossReferencesContext, plaincontent, mdcontent string) error {
+func (issue *Issue) createCrossReferences(stdCtx context.Context, ctx *crossReferencesContext, plaincontent, mdcontent string) (err error) {
+	var commentID int64
+	if ctx.OrigComment != nil {
+		commentID = ctx.OrigComment.ID
+	}
+	stdCtx, span := tracer.Start(stdCtx, "issue_xrefs_sync", trace.WithAttributes(
+		attribute.Int64("issue_id", ctx.OrigIssue.ID),
+		attribute.Int64("comment_id", commentID),
+		attribute.Int64("actor_id", actorID(ctx.Doer)),
+		attribute.Bool("xref_remove_old", ctx.RemoveOld),
+	))
+	defer func() { endSpan(span, err, "done") }()
+
 	xreflist, err := ctx.OrigIssue.getCrossReferences(stdCtx, ctx, plaincontent, mdcontent)
 	if err != nil {
 		return err
 	}
-	if ctx.RemoveOld {
-		var commentID int64
-		if ctx.OrigComment != nil {
-			commentID = ctx.OrigComment.ID
+	span.SetAttributes(attribute.Int64("xrefs_resolved", int64(len(xreflist))))
+	activeBefore, err := countActiveCrossReferences(stdCtx, ctx.OrigIssue.ID, commentID)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("xrefs_active_before", activeBefore))
+	var kept, neutered int64
+	defer func() {
+		if err != nil {
+			return
 		}
+		var activeAfter int64
+		if activeAfter, err = countActiveCrossReferences(stdCtx, ctx.OrigIssue.ID, commentID); err == nil {
+			span.SetAttributes(
+				attribute.Int64("xrefs_kept", kept),
+				attribute.Int64("xrefs_neutered", neutered),
+				attribute.Int64("xrefs_created", int64(len(xreflist))),
+				attribute.Int64("xrefs_active_after", activeAfter),
+			)
+		}
+	}()
+	if ctx.RemoveOld {
 		active, err := findOldCrossReferences(stdCtx, ctx.OrigIssue.ID, commentID)
 		if err != nil {
 			return err
@@ -102,6 +140,7 @@ func (issue *Issue) createCrossReferences(stdCtx context.Context, ctx *crossRefe
 				ids = append(ids, c.ID)
 			}
 		}
+		kept, neutered = int64(len(active)-len(ids)), int64(len(ids))
 		if len(ids) > 0 {
 			if err = neuterCrossReferencesIDs(stdCtx, ids); err != nil {
 				return err
@@ -135,31 +174,15 @@ func (issue *Issue) createCrossReferences(stdCtx context.Context, ctx *crossRefe
 func (issue *Issue) getCrossReferences(stdCtx context.Context, ctx *crossReferencesContext, plaincontent, mdcontent string) ([]*crossReference, error) {
 	xreflist := make([]*crossReference, 0, 5)
 	var (
-		refRepo   *repo_model.Repository
 		refIssue  *Issue
 		refAction references.XRefAction
 		err       error
 	)
 
 	allrefs := append(references.FindAllIssueReferences(plaincontent), references.FindAllIssueReferencesMarkdown(mdcontent)...)
+	trace.SpanFromContext(stdCtx).SetAttributes(attribute.Int64("xref_refs_found", int64(len(allrefs))))
 	for _, ref := range allrefs {
-		if ref.Owner == "" && ref.Name == "" {
-			// Issues in the same repository
-			if err := ctx.OrigIssue.LoadRepo(stdCtx); err != nil {
-				return nil, err
-			}
-			refRepo = ctx.OrigIssue.Repo
-		} else {
-			// Issues in other repositories
-			refRepo, err = repo_model.GetRepositoryByOwnerAndName(stdCtx, ref.Owner, ref.Name)
-			if err != nil {
-				if repo_model.IsErrRepoNotExist(err) {
-					continue
-				}
-				return nil, err
-			}
-		}
-		if refIssue, refAction, err = ctx.OrigIssue.verifyReferencedIssue(stdCtx, ctx, refRepo, ref); err != nil {
+		if refIssue, refAction, err = ctx.OrigIssue.resolveCrossReference(stdCtx, ctx, ref); err != nil {
 			return nil, err
 		}
 		if refIssue != nil {
@@ -171,6 +194,51 @@ func (issue *Issue) getCrossReferences(stdCtx context.Context, ctx *crossReferen
 	}
 
 	return xreflist, nil
+}
+
+// resolveCrossReference finds the issue one reference in a text points at, and the action it may take on it.
+func (issue *Issue) resolveCrossReference(stdCtx context.Context, ctx *crossReferencesContext, ref references.IssueReference) (refIssue *Issue, refAction references.XRefAction, err error) {
+	stdCtx, span := tracer.Start(stdCtx, "issue_xref_resolve", trace.WithAttributes(
+		attribute.Int64("issue_id", ctx.OrigIssue.ID),
+		attribute.Int64("repo_id", ctx.OrigIssue.RepoID),
+		attribute.Bool("issue_is_pull", ctx.OrigIssue.IsPull),
+		attribute.Int64("actor_id", actorID(ctx.Doer)),
+		attribute.Bool("xref_from_comment", ctx.OrigComment != nil),
+		attribute.Bool("xref_names_repo", ref.Owner != "" || ref.Name != ""),
+		attribute.Int64("xref_index", ref.Index),
+		attribute.String("xref_action_requested", ref.Action.String()),
+	))
+	outcome := "done"
+	defer func() {
+		if err == nil && refIssue == nil && outcome == "done" {
+			outcome = "skipped_not_referenceable"
+		}
+		if refIssue != nil {
+			span.SetAttributes(attribute.String("xref_action_granted", refAction.String()))
+		}
+		endSpan(span, err, outcome)
+	}()
+
+	var refRepo *repo_model.Repository
+	if ref.Owner == "" && ref.Name == "" {
+		// Issues in the same repository
+		if err := ctx.OrigIssue.LoadRepo(stdCtx); err != nil {
+			return nil, references.XRefActionNone, err
+		}
+		refRepo = ctx.OrigIssue.Repo
+	} else {
+		// Issues in other repositories
+		refRepo, err = repo_model.GetRepositoryByOwnerAndName(stdCtx, ref.Owner, ref.Name)
+		if err != nil {
+			if repo_model.IsErrRepoNotExist(err) {
+				outcome = "skipped_repo_not_found"
+				return nil, references.XRefActionNone, nil
+			}
+			return nil, references.XRefActionNone, err
+		}
+	}
+	span.SetAttributes(attribute.Int64("xref_repo_id", refRepo.ID))
+	return ctx.OrigIssue.verifyReferencedIssue(stdCtx, ctx, refRepo, ref)
 }
 
 func (issue *Issue) updateCrossReferenceList(list []*crossReference, xref *crossReference) []*crossReference {
@@ -192,6 +260,7 @@ func (issue *Issue) updateCrossReferenceList(list []*crossReference, xref *cross
 func (issue *Issue) verifyReferencedIssue(stdCtx context.Context, ctx *crossReferencesContext, repo *repo_model.Repository,
 	ref references.IssueReference,
 ) (*Issue, references.XRefAction, error) {
+	span := trace.SpanFromContext(stdCtx)
 	refAction := ref.Action
 	refIssue, has, err := db.Get[Issue](stdCtx, builder.Eq{"repo_id": repo.ID, "`index`": ref.Index})
 	if err != nil {
@@ -202,6 +271,12 @@ func (issue *Issue) verifyReferencedIssue(stdCtx context.Context, ctx *crossRefe
 	if err := refIssue.LoadRepo(stdCtx); err != nil {
 		return nil, references.XRefActionNone, err
 	}
+	span.SetAttributes(
+		attribute.Int64("xref_issue_id", refIssue.ID),
+		attribute.Bool("xref_issue_is_pull", refIssue.IsPull),
+		attribute.Bool("xref_marked_pull", ref.IsPull),
+		attribute.Bool("actor_is_xref_poster", actorID(ctx.Doer) == refIssue.PosterID),
+	)
 
 	// Close/reopen actions can only be set from pull requests, reopen only to issues
 	if !issue.IsPull || (refIssue.IsPull && refAction == references.XRefActionReopens) {
@@ -209,8 +284,12 @@ func (issue *Issue) verifyReferencedIssue(stdCtx context.Context, ctx *crossRefe
 	}
 
 	// With an external tracker, pull requests are referenced as "!N"
-	if refAction != references.XRefActionNone && !ref.IsPull && refIssue.IsPull && refIssue.Repo.UnitEnabled(stdCtx, unit.TypeExternalTracker) {
-		refAction = references.XRefActionNone
+	if refAction != references.XRefActionNone && !ref.IsPull && refIssue.IsPull {
+		externalTracker := refIssue.Repo.UnitEnabled(stdCtx, unit.TypeExternalTracker)
+		span.SetAttributes(attribute.Bool("xref_repo_external_tracker", externalTracker))
+		if externalTracker {
+			refAction = references.XRefActionNone
+		}
 	}
 
 	// Check doer permissions; set action to None if the doer can't change the destination
@@ -219,10 +298,15 @@ func (issue *Issue) verifyReferencedIssue(stdCtx context.Context, ctx *crossRefe
 		if err != nil {
 			return nil, references.XRefActionNone, err
 		}
+		span.SetAttributes(
+			attribute.Bool("actor_can_read_xref", perm.CanReadIssuesOrPulls(refIssue.IsPull)),
+			attribute.Bool("actor_can_write_xref", perm.CanWriteIssuesOrPulls(refIssue.IsPull)),
+		)
 		if !perm.CanReadIssuesOrPulls(refIssue.IsPull) {
 			return nil, references.XRefActionNone, nil
 		}
 		if user_model.IsUserBlockedBy(stdCtx, ctx.Doer, refIssue.PosterID, refIssue.Repo.OwnerID) {
+			span.SetAttributes(attribute.Bool("actor_blocked_by_xref_owner", true))
 			return nil, references.XRefActionNone, nil
 		}
 
@@ -338,7 +422,14 @@ func (c *Comment) RefIssueIdent(ctx context.Context) string {
 //                                  \/     \/   |__|           \/     \/
 
 // ResolveCrossReferences will return the list of references to close/reopen by this PR
-func (pr *PullRequest) ResolveCrossReferences(ctx context.Context) ([]*Comment, error) {
+func (pr *PullRequest) ResolveCrossReferences(ctx context.Context) (_ []*Comment, err error) {
+	ctx, span := tracer.Start(ctx, "pull_xref_resolve", trace.WithAttributes(
+		attribute.Int64("issue_id", pr.Issue.ID),
+		attribute.Int64("repo_id", pr.Issue.RepoID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	unfiltered := make([]*Comment, 0, 5)
 	if err := db.GetEngine(ctx).
 		Where("ref_repo_id = ? AND ref_issue_id = ?", pr.Issue.RepoID, pr.Issue.ID).
@@ -364,5 +455,15 @@ func (pr *PullRequest) ResolveCrossReferences(ctx context.Context) ([]*Comment, 
 		}
 	}
 
+	var issuesReferenced int64
+	if _, err = db.GetEngine(ctx).SQL("SELECT count(DISTINCT issue_id) FROM comment WHERE ref_repo_id = ? AND ref_issue_id = ? AND ref_action IN (?, ?)",
+		pr.Issue.RepoID, pr.Issue.ID, references.XRefActionCloses, references.XRefActionReopens).Get(&issuesReferenced); err != nil {
+		return nil, err
+	}
+	span.SetAttributes(
+		attribute.Int64("xref_comments_found", int64(len(unfiltered))),
+		attribute.Int64("xref_issues_resolved", int64(len(refs))),
+		attribute.Int64("xref_issues_referenced", issuesReferenced),
+	)
 	return refs, nil
 }

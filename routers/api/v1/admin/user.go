@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 
 	asymkey_model "gitea.dev/models/asymkey"
 	audit_model "gitea.dev/models/audit"
@@ -23,6 +25,7 @@ import (
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/user"
 	"gitea.dev/routers/api/v1/utils"
@@ -32,6 +35,8 @@ import (
 	"gitea.dev/services/convert"
 	"gitea.dev/services/mailer"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func parseAuthSource(ctx *context.APIContext, u *user_model.User, sourceID int64) {
@@ -42,6 +47,7 @@ func parseAuthSource(ctx *context.APIContext, u *user_model.User, sourceID int64
 	source, err := auth.GetSourceByID(ctx, sourceID)
 	if err != nil {
 		if auth.IsErrSourceNotExist(err) {
+			utils.CurrentAPISpan(ctx).Outcome("refused_auth_source_not_found")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
@@ -78,6 +84,8 @@ func CreateUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_create_user")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateUserOption](ctx)
 
@@ -92,20 +100,29 @@ func CreateUser(ctx *context.APIContext) {
 	}
 	if form.MustChangePassword != nil {
 		u.MustChangePassword = *form.MustChangePassword
+		span.LogAPIAttrs(attribute.Bool("must_change_password_requested", *form.MustChangePassword))
 	}
+	if form.Restricted != nil {
+		span.LogAPIAttrs(attribute.Bool("restricted_requested", *form.Restricted))
+	}
+	span.LogAPIAttrs(attribute.Int64("password_length", int64(len(form.Password))), attribute.Int64("password_min_length", int64(setting.MinPasswordLength)),
+		attribute.String("user_visibility_requested", string(form.Visibility)), attribute.Int64("auth_source_id_requested", form.SourceID))
 
 	parseAuthSource(ctx, u, form.SourceID)
 	if ctx.Written() {
 		return
 	}
 
+	span.LogAPIAttrs(attribute.Bool("login_type_plain", u.LoginType == auth.Plain))
 	if u.LoginType == auth.Plain {
 		if len(form.Password) < setting.MinPasswordLength {
+			span.Outcome("refused_password_too_short")
 			ctx.APIError(http.StatusBadRequest, "PasswordIsRequired")
 			return
 		}
 
 		if !password.IsComplexEnough(form.Password) {
+			span.Outcome("refused_password_complexity")
 			ctx.APIError(http.StatusBadRequest, "PasswordComplexity")
 			return
 		}
@@ -113,7 +130,9 @@ func CreateUser(ctx *context.APIContext) {
 		if err := password.IsPwned(ctx, form.Password); err != nil {
 			if password.IsErrIsPwnedRequest(err) {
 				log.Error(err.Error())
+				span.Fail(err) // the breach check itself failed, yet the client is told its password is pwned
 			}
+			span.Outcome("refused_password_pwned")
 			ctx.APIError(http.StatusBadRequest, "PasswordPwned")
 			return
 		}
@@ -147,6 +166,9 @@ func CreateUser(ctx *context.APIContext) {
 	}
 
 	audit.Record(ctx, audit_model.UserCreate, u)
+	if stored := logUserAfter(ctx, span, u.ID); stored != nil {
+		span.LogAPIAttrs(attribute.Int64("user_login_source_after", stored.LoginSource))
+	}
 
 	log.Trace("Account created by admin (%s): %s", ctx.Doer.Name, u.Name)
 
@@ -187,8 +209,27 @@ func EditUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_edit_user")
+	defer span.End()
 
 	form := web.GetForm[*api.EditUserOption](ctx)
+	before := ctx.ContextUser
+	span.LogAPIAttrs(attribute.Int64("user_id", before.ID), attribute.Bool("user_is_admin_before", before.IsAdmin), attribute.Bool("user_is_active_before", before.IsActive),
+		attribute.Bool("restricted_before", before.IsRestricted), attribute.Bool("prohibit_login_before", before.ProhibitLogin),
+		attribute.Bool("must_change_password_before", before.MustChangePassword), attribute.String("user_visibility_before", before.Visibility.String()))
+	for k, v := range map[string]*bool{"user_is_admin_requested": form.Admin, "user_is_active_requested": form.Active, "restricted_requested": form.Restricted,
+		"prohibit_login_requested": form.ProhibitLogin, "must_change_password_requested": form.MustChangePassword} {
+		if v != nil {
+			span.LogAPIAttrs(attribute.Bool(k, *v))
+		}
+	}
+	if form.Visibility != "" {
+		span.LogAPIAttrs(attribute.String("user_visibility_requested", string(form.Visibility)))
+	}
+	span.LogAPIAttrs(attribute.String("user_type_before", before.Type.DisplayName()))
+	if form.Type != "" {
+		span.LogAPIAttrs(attribute.String("user_type_requested", util.Iif(form.Type == api.UserTypeStringUser || form.Type == api.UserTypeStringBot, string(form.Type), "other")))
+	}
 
 	var userType optional.Option[user_model.UserType]
 	if form.Type != "" && form.Type != convert.UserTypeToString(ctx.ContextUser.Type) {
@@ -250,6 +291,7 @@ func EditUser(ctx *context.APIContext) {
 
 	if err := user_service.UpdateUser(ctx, ctx.ContextUser, opts); err != nil {
 		if user_model.IsErrDeleteLastAdminUser(err) {
+			span.Outcome("refused_last_admin")
 			ctx.APIError(http.StatusBadRequest, err.Error())
 		} else {
 			ctx.APIErrorAuto(err)
@@ -258,6 +300,7 @@ func EditUser(ctx *context.APIContext) {
 	}
 
 	log.Trace("Account profile updated by admin (%s): %s", ctx.Doer.Name, ctx.ContextUser.Name)
+	logUserAfter(ctx, span, ctx.ContextUser.ID)
 
 	ctx.JSON(http.StatusOK, convert.ToUser(ctx, ctx.ContextUser, ctx.Doer))
 }
@@ -288,14 +331,20 @@ func DeleteUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_delete_user")
+	defer span.End()
 
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Int64("user_type", int64(ctx.ContextUser.Type)),
+		attribute.Bool("user_is_admin_before", ctx.ContextUser.IsAdmin), attribute.Bool("purge_requested", ctx.FormBool("purge")))
 	if ctx.ContextUser.IsOrganization() {
+		span.Outcome("refused_target_is_org")
 		ctx.APIError(http.StatusUnprocessableEntity, "target is an organization but not user")
 		return
 	}
 
 	// admin should not delete themself
 	if ctx.ContextUser.ID == ctx.Doer.ID {
+		span.Outcome("refused_self")
 		ctx.APIError(http.StatusUnprocessableEntity, "you cannot delete yourself")
 		return
 	}
@@ -312,6 +361,11 @@ func DeleteUser(ctx *context.APIContext) {
 		return
 	}
 	log.Trace("Account deleted by admin(%s): %s", ctx.Doer.Name, ctx.ContextUser.Name)
+	_, err := user_model.GetUserByID(ctx, ctx.ContextUser.ID)
+	if err != nil && !user_model.IsErrUserNotExist(err) {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Bool("user_exists_after", err == nil))
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -342,6 +396,8 @@ func CreatePublicKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_create_public_key")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateKeyOption](ctx)
 
@@ -374,11 +430,20 @@ func DeleteUserPublicKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_admin_delete_user_public_key")
+	defer span.End()
 
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Int64("key_id", ctx.PathParamInt64("id")))
+	if key, err := asymkey_model.GetPublicKeyByID(ctx, ctx.PathParamInt64("id")); err == nil {
+		span.LogAPIAttrs(attribute.Int64("key_owner_id", key.OwnerID))
+	} else if !asymkey_model.IsErrKeyNotExist(err) {
+		span.Fail(err)
+	}
 	if err := asymkey_service.DeletePublicKey(ctx, ctx.ContextUser, ctx.PathParamInt64("id")); err != nil {
 		if asymkey_model.IsErrKeyNotExist(err) {
 			ctx.APIErrorNotFound()
 		} else if asymkey_model.IsErrKeyAccessDenied(err) {
+			span.Outcome("refused_key_of_other_user")
 			ctx.APIError(http.StatusForbidden, "You do not have access to this key")
 		} else {
 			ctx.APIErrorInternal(err)
@@ -386,6 +451,11 @@ func DeleteUserPublicKey(ctx *context.APIContext) {
 		return
 	}
 	log.Trace("Key deleted by admin(%s): %s", ctx.Doer.Name, ctx.ContextUser.Name)
+	if _, err := asymkey_model.GetPublicKeyByID(ctx, ctx.PathParamInt64("id")); err != nil && !asymkey_model.IsErrKeyNotExist(err) {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("key_exists_after", err == nil))
+	}
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -462,6 +532,8 @@ func SearchUsers(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.SearchUsers"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -513,6 +585,7 @@ func SearchUsers(ctx *context.APIContext) {
 		return
 	}
 
+	logAdminUserSearch(ctx, listOptions, users, maxResults, &searchOpts)
 	results := make([]*api.User, len(users))
 	for i := range users {
 		results[i] = convert.ToUser(ctx, users[i], ctx.Doer)
@@ -548,13 +621,18 @@ func RenameUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_rename_user")
+	defer span.End()
 
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Int64("user_type", int64(ctx.ContextUser.Type)))
 	if ctx.ContextUser.IsOrganization() {
+		span.Outcome("refused_target_is_org")
 		ctx.APIError(http.StatusUnprocessableEntity, "target is an organization but not user")
 		return
 	}
 
 	newName := web.GetForm[*api.RenameUserOption](ctx).NewName
+	span.LogAPIAttrs(attribute.Bool("user_name_requested_equals_before", strings.EqualFold(newName, ctx.ContextUser.Name)))
 
 	// Check if username has been changed
 	if err := user_service.RenameUser(ctx, ctx.ContextUser, newName, ctx.Doer); err != nil {
@@ -565,5 +643,50 @@ func RenameUser(ctx *context.APIContext) {
 		}
 		return
 	}
+	if stored, err := user_model.GetUserByID(ctx, ctx.ContextUser.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("user_name_matches_requested_after", stored.LowerName == strings.ToLower(newName)))
+	}
 	ctx.Status(http.StatusNoContent)
+}
+
+// logUserAfter reads the account back as stored after the change.
+func logUserAfter(ctx *context.APIContext, span *utils.APISpan, userID int64) *user_model.User {
+	u, err := user_model.GetUserByID(ctx, userID)
+	if err != nil {
+		span.Fail(err)
+		return nil
+	}
+	span.LogAPIAttrs(attribute.Int64("user_id", u.ID), attribute.Bool("user_is_admin_after", u.IsAdmin), attribute.Bool("user_is_active_after", u.IsActive),
+		attribute.Bool("restricted_after", u.IsRestricted), attribute.Bool("prohibit_login_after", u.ProhibitLogin),
+		attribute.Bool("must_change_password_after", u.MustChangePassword), attribute.String("user_visibility_after", u.Visibility.String()),
+		attribute.Int64("user_type", int64(u.Type)))
+	return u
+}
+
+// logAdminUserSearch logs the filters given beside how many listed accounts don't fit them, judged row by row.
+func logAdminUserSearch(ctx *context.APIContext, listOptions db.ListOptions, users []*user_model.User, total int64, opts *user_model.SearchUserOptions) {
+	var filters []string
+	for _, name := range []string{"login_name", "source_id", "q", "visibility", "is_active", "is_admin", "is_restricted", "is_2fa_enabled", "is_prohibit_login", "sort"} {
+		if ctx.FormString(name) != "" {
+			filters = append(filters, name)
+		}
+	}
+	outside := 0
+	for _, u := range users {
+		fits := slices.Contains(user_model.AdminListedUserTypes, u.Type) &&
+			(opts.LoginName == "" || u.LoginName == opts.LoginName) &&
+			(opts.SourceID == 0 || u.LoginSource == opts.SourceID) &&
+			(len(opts.Visible) == 0 || slices.Contains(opts.Visible, u.Visibility)) &&
+			(!opts.IsActive.Has() || u.IsActive == opts.IsActive.Value()) &&
+			(!opts.IsAdmin.Has() || u.IsAdmin == opts.IsAdmin.Value()) &&
+			(!opts.IsRestricted.Has() || u.IsRestricted == opts.IsRestricted.Value()) &&
+			(!opts.IsProhibitLogin.Has() || u.ProhibitLogin == opts.IsProhibitLogin.Value())
+		if !fits {
+			outside++
+		}
+	}
+	utils.LogListed(ctx, "admin.SearchUsers", listOptions, len(users), total,
+		attribute.StringSlice("list_filters", filters), attribute.Int64("listed_outside_filter", int64(outside)))
 }

@@ -4,6 +4,8 @@
 package hash
 
 import (
+	"errors"
+
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -27,7 +29,19 @@ func (hasher *BcryptHasher) HashWithSaltBytes(password string, salt []byte) stri
 }
 
 func (hasher *BcryptHasher) VerifyPassword(password, hashedPassword, salt string) bool {
-	return bcrypt.CompareHashAndPassword([]byte(hashedPassword), []byte(password)) == nil
+	matched, _ := hasher.verifyPasswordWithError(password, hashedPassword, salt)
+	return matched
+}
+
+func (hasher *BcryptHasher) verifyPasswordWithError(password, hashedPassword, _ string) (bool, error) {
+	err := bcrypt.CompareHashAndPassword([]byte(hashedPassword), []byte(password))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+		return false, nil
+	}
+	return false, err
 }
 
 // NewBcryptHasher is a factory method to create an BcryptHasher

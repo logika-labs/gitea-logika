@@ -4,7 +4,9 @@
 package utils
 
 import (
+	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -20,6 +22,10 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	webhook_service "gitea.dev/services/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ListOwnerHooks lists the webhooks of the provided owner
@@ -35,6 +41,14 @@ func ListOwnerHooks(ctx *context.APIContext, owner *user_model.User) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+
+	foreign := 0
+	for _, hook := range hooks {
+		if hook.OwnerID != owner.ID || hook.RepoID != 0 {
+			foreign++
+		}
+	}
+	LogListed(ctx, "ListOwnerHooks", opts.ListOptions, len(hooks), count, attribute.Int64("listed_foreign", int64(foreign)))
 
 	apiHooks := make([]*api.Hook, len(hooks))
 	for i, hook := range hooks {
@@ -60,6 +74,7 @@ func GetOwnerHook(ctx *context.APIContext, ownerID, hookID int64) (*webhook.Webh
 		}
 		return nil, err
 	}
+	LogHook(ctx, w, "")
 	return w, nil
 }
 
@@ -75,31 +90,32 @@ func GetRepoHook(ctx *context.APIContext, repoID, hookID int64) (*webhook.Webhoo
 		}
 		return nil, err
 	}
+	LogHook(ctx, w, "")
 	return w, nil
 }
 
 // checkCreateHookOption check if a CreateHookOption form is valid. If invalid,
-// write the appropriate error to `ctx`. Return whether the form is valid
-func checkCreateHookOption(ctx *context.APIContext, form *api.CreateHookOption) bool {
+// write the appropriate error to `ctx`. Return the refusal, "" when the form is valid
+func checkCreateHookOption(ctx *context.APIContext, form *api.CreateHookOption) string {
 	if !webhook_service.IsValidHookTaskType(form.Type) {
 		ctx.APIError(http.StatusUnprocessableEntity, "Invalid hook type: "+form.Type)
-		return false
+		return "refused_invalid_type"
 	}
 	for _, name := range []string{"url", "content_type"} {
 		if _, ok := form.Config[name]; !ok {
 			ctx.APIError(http.StatusUnprocessableEntity, "Missing config option: "+name)
-			return false
+			return "refused_missing_config"
 		}
 	}
 	if !webhook.IsValidHookContentType(form.Config["content_type"]) {
 		ctx.APIError(http.StatusUnprocessableEntity, "Invalid content type")
-		return false
+		return "refused_invalid_content_type"
 	}
 	if !validation.IsValidURL(form.Config["url"]) {
 		ctx.APIError(http.StatusUnprocessableEntity, "Invalid url")
-		return false
+		return "refused_invalid_url"
 	}
-	return true
+	return ""
 }
 
 // AddSystemHook add a system hook
@@ -202,19 +218,29 @@ func updateHookEvents(events []string) webhook_module.HookEvents {
 
 // addHook add the hook specified by `form`, `ownerID` and `repoID`. If there is
 // an error, write to `ctx` accordingly. Return (webhook, ok)
-func addHook(ctx *context.APIContext, form *api.CreateHookOption, ownerID, repoID int64) (*webhook.Webhook, bool) {
+func addHook(ctx *context.APIContext, form *api.CreateHookOption, ownerID, repoID int64) (_ *webhook.Webhook, ok bool) {
+	hw := startHookWrite(ctx, "create", form.Events,
+		attribute.Int64("hook_owner_id_requested", ownerID),
+		attribute.Int64("hook_repo_id_requested", repoID),
+		attribute.String("hook_type", form.Type),
+		attribute.String("hook_content_type_requested", form.Config["content_type"]),
+		attribute.String("hook_url_scheme", urlScheme(form.Config["url"])),
+		attribute.Bool("hook_is_active_requested", form.Active))
+	defer func() { hw.end(ctx) }()
 	var isSystemWebhook bool
-	if !checkCreateHookOption(ctx, form) {
+	if hw.refusal = checkCreateHookOption(ctx, form); hw.refusal != "" {
 		return nil, false
 	}
 
 	if form.Config["is_system_webhook"] != "" {
 		sw, err := strconv.ParseBool(form.Config["is_system_webhook"])
 		if err != nil {
+			hw.refusal = "refused_invalid_system_flag"
 			ctx.APIError(http.StatusUnprocessableEntity, "Invalid is_system_webhook value")
 			return nil, false
 		}
 		isSystemWebhook = sw
+		hw.span.SetAttributes(attribute.Bool("hook_is_system_requested", sw))
 	}
 	w := &webhook.Webhook{
 		OwnerID:         ownerID,
@@ -241,12 +267,14 @@ func addHook(ctx *context.APIContext, form *api.CreateHookOption, ownerID, repoI
 	if w.Type == webhook_module.SLACK {
 		channel, ok := form.Config["channel"]
 		if !ok {
+			hw.refusal = "refused_missing_config"
 			ctx.APIError(http.StatusUnprocessableEntity, "Missing config option: channel")
 			return nil, false
 		}
 		channel = strings.TrimSpace(channel)
 
 		if !webhook_service.IsValidSlackChannel(channel) {
+			hw.refusal = "refused_invalid_channel"
 			ctx.APIError(http.StatusBadRequest, "Invalid slack channel name")
 			return nil, false
 		}
@@ -271,6 +299,9 @@ func addHook(ctx *context.APIContext, form *api.CreateHookOption, ownerID, repoI
 		ctx.APIErrorInternal(err)
 		return nil, false
 	}
+	hw.hookID = w.ID
+	LogHook(ctx, w, "_after")
+	LogCurrentAPIAttrs(ctx, attribute.Bool("hook_is_active_requested", form.Active))
 	return w, true
 }
 
@@ -281,6 +312,7 @@ func EditSystemHook(ctx *context.APIContext, form *api.EditHookOption, hookID in
 		ctx.APIErrorInternal(err)
 		return
 	}
+	LogHook(ctx, hook, "")
 	if !editHook(ctx, form, hook) {
 		return
 	}
@@ -290,6 +322,7 @@ func EditSystemHook(ctx *context.APIContext, form *api.EditHookOption, hookID in
 		ctx.APIErrorInternal(err)
 		return
 	}
+	LogHook(ctx, updated, "_after")
 	h, err := webhook_service.ToHook(setting.AppURL+"/-/admin", updated)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -312,6 +345,7 @@ func EditOwnerHook(ctx *context.APIContext, owner *user_model.User, form *api.Ed
 	if err != nil {
 		return
 	}
+	LogHook(ctx, updated, "_after")
 	apiHook, ok := toAPIHook(ctx, owner.HomeLink(), updated)
 	if !ok {
 		return
@@ -334,6 +368,7 @@ func EditRepoHook(ctx *context.APIContext, form *api.EditHookOption, hookID int6
 	if err != nil {
 		return
 	}
+	LogHook(ctx, updated, "_after")
 	apiHook, ok := toAPIHook(ctx, repo.RepoLink, updated)
 	if !ok {
 		return
@@ -343,17 +378,33 @@ func EditRepoHook(ctx *context.APIContext, form *api.EditHookOption, hookID int6
 
 // editHook edit the webhook `w` according to `form`. If an error occurs, write
 // to `ctx` accordingly and return the error. Return whether successful
-func editHook(ctx *context.APIContext, form *api.EditHookOption, w *webhook.Webhook) bool {
+func editHook(ctx *context.APIContext, form *api.EditHookOption, w *webhook.Webhook) (ok bool) {
+	hw := startHookWrite(ctx, "edit", form.Events,
+		attribute.Int64("hook_id", w.ID),
+		attribute.Int64("hook_owner_id", w.OwnerID),
+		attribute.Int64("hook_repo_id", w.RepoID),
+		attribute.Bool("hook_is_active", w.IsActive),
+		attribute.StringSlice("hook_events_before", w.EventsArray()),
+		attribute.String("hook_type", w.Type))
+	hw.hookID = w.ID
+	defer func() { hw.end(ctx) }()
+	if form.Active != nil {
+		hw.span.SetAttributes(attribute.Bool("hook_is_active_requested", *form.Active))
+	}
 	if form.Config != nil {
 		if url, ok := form.Config["url"]; ok {
+			hw.span.SetAttributes(attribute.String("hook_url_scheme", urlScheme(url)))
 			if !validation.IsValidURL(url) {
+				hw.refusal = "refused_invalid_url"
 				ctx.APIError(http.StatusUnprocessableEntity, "Invalid url")
 				return false
 			}
 			w.URL = url
 		}
 		if ct, ok := form.Config["content_type"]; ok {
+			hw.span.SetAttributes(attribute.String("hook_content_type_requested", ct))
 			if !webhook.IsValidHookContentType(ct) {
+				hw.refusal = "refused_invalid_content_type"
 				ctx.APIError(http.StatusUnprocessableEntity, "Invalid content type")
 				return false
 			}
@@ -396,6 +447,7 @@ func editHook(ctx *context.APIContext, form *api.EditHookOption, w *webhook.Webh
 	}
 
 	if form.Active != nil {
+		LogCurrentAPIAttrs(ctx, attribute.Bool("hook_is_active_requested", *form.Active))
 		w.IsActive = *form.Active
 	}
 
@@ -426,4 +478,66 @@ func DeleteOwnerHook(ctx *context.APIContext, owner *user_model.User, hookID int
 	}
 	audit.RecordScoped(ctx, owner, nil, audit.WebhookRemove, "webhook", hook.URL)
 	ctx.Status(http.StatusNoContent)
+}
+
+func LogHook(ctx *context.APIContext, w *webhook.Webhook, suffix string) {
+	LogCurrentAPIAttrs(ctx,
+		attribute.Int64("hook_id", w.ID),
+		attribute.Int64("hook_owner_id"+suffix, w.OwnerID),
+		attribute.Int64("hook_repo_id"+suffix, w.RepoID),
+		attribute.Bool("hook_is_active"+suffix, w.IsActive),
+	)
+}
+
+// hookWrite is one webhook create or edit, closed with what was stored.
+type hookWrite struct {
+	span    trace.Span
+	hookID  int64
+	refusal string
+}
+
+func startHookWrite(ctx *context.APIContext, op string, events []string, attrs ...attribute.KeyValue) *hookWrite {
+	requested := make([]string, len(events))
+	for i, e := range events {
+		requested[i] = strings.ToLower(e)
+	}
+	attrs = append(attrs, attribute.String("hook_write_op", op), attribute.StringSlice("hook_events_requested", requested))
+	_, span := tracer.Start(ctx, "api_hook_write", trace.WithAttributes(attrs...))
+	return &hookWrite{span: span}
+}
+
+func (hw *hookWrite) end(ctx *context.APIContext) {
+	defer hw.span.End()
+	status := ctx.Resp.WrittenStatus()
+	switch {
+	case hw.refusal != "":
+		hw.span.SetAttributes(attribute.String("outcome", hw.refusal))
+		return
+	case status >= 400:
+		hw.span.SetAttributes(attribute.String("outcome", "failed"))
+		hw.span.SetStatus(codes.Error, fmt.Sprintf("answered HTTP %d", status))
+		return
+	}
+	stored, err := webhook.GetWebhookByID(ctx, hw.hookID)
+	if err != nil {
+		hw.span.SetAttributes(attribute.String("outcome", "failed"))
+		hw.span.RecordError(err)
+		hw.span.SetStatus(codes.Error, err.Error())
+		return
+	}
+	hw.span.SetAttributes(attribute.String("outcome", "done"),
+		attribute.Int64("hook_id", stored.ID),
+		attribute.Int64("hook_owner_id_after", stored.OwnerID),
+		attribute.Int64("hook_repo_id_after", stored.RepoID),
+		attribute.Bool("hook_is_active_after", stored.IsActive),
+		attribute.Bool("hook_is_system_after", stored.IsSystemWebhook),
+		attribute.StringSlice("hook_events_after", stored.EventsArray()))
+}
+
+func urlScheme(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme)
 }

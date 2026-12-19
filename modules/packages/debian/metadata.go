@@ -7,19 +7,26 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/mail"
 	"regexp"
 	"strings"
 	"sync"
 
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 	"gitea.dev/modules/zstd"
 
 	"github.com/blakesmith/ar"
 	"github.com/ulikunitz/xz"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/debian")
 
 const (
 	PropertyDistribution               = "debian.distribution"
@@ -87,9 +94,22 @@ func IsValidDistributionOrComponent(s string) bool {
 	return GlobalVars().symbolPattern.MatchString(s)
 }
 
-// ParsePackage parses the Debian package file
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "debian")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r)
+}
+
+// doParsePackage parses the Debian package file
 // https://manpages.debian.org/bullseye/dpkg-dev/deb.5.en.html
-func ParsePackage(r io.Reader) (*Package, error) {
+func doParsePackage(r io.Reader) (*Package, error) {
 	arr := ar.NewReader(r)
 
 	for {

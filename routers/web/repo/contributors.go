@@ -7,7 +7,9 @@ import (
 	"errors"
 	"net/http"
 
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	contributors_service "gitea.dev/services/repository"
 )
@@ -18,6 +20,9 @@ const (
 
 // Contributors render the page to show repository contributors graph
 func Contributors(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "contributors", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.activity.navbar.contributors")
 	ctx.Data["PageIsActivity"] = true
 	ctx.Data["PageIsContributors"] = true
@@ -26,6 +31,9 @@ func Contributors(ctx *context.Context) {
 
 // ContributorsData renders JSON of contributors along with their weekly commit statistics
 func ContributorsData(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "contributors_data", unit.TypeCode)
+	defer span.End()
+
 	if contributorStats, err := contributors_service.GetContributorStats(ctx, ctx.Cache, ctx.Repo.Repository, ctx.Repo.Repository.DefaultBranch); err != nil {
 		if errors.Is(err, contributors_service.ErrAwaitGeneration) {
 			ctx.Status(http.StatusAccepted)

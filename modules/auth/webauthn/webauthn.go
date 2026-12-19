@@ -15,7 +15,13 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/auth/webauthn")
 
 // WebAuthn represents the global WebAuthn instance
 var WebAuthn *webauthn.WebAuthn
@@ -76,10 +82,27 @@ func (u *user) WebAuthnDisplayName() string {
 }
 
 // WebAuthnCredentials implements the webauthn.User interface
-func (u *user) WebAuthnCredentials() []webauthn.Credential {
+func (u *user) WebAuthnCredentials() (creds []webauthn.Credential) {
+	var stored int
+	var err error
+	_, span := tracer.Start(u.ctx, "webauthn_credentials_load", trace.WithAttributes(attribute.Int64("user_id", u.User.ID)))
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("webauthn_credentials_stored", int64(stored)),
+			attribute.Int64("webauthn_credentials_given", int64(len(creds))),
+			attribute.String("outcome", util.Iif(err == nil, "loaded", "failed")),
+		)
+		if err != nil {
+			// the library then sees no credentials and refuses the user's key as if it were unknown
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	dbCreds, err := auth.GetWebAuthnCredentialsByUID(u.ctx, u.User.ID)
 	if err != nil {
 		return nil
 	}
+	stored = len(dbCreds)
 	return dbCreds.ToCredentials(u.defaultAuthFlags)
 }

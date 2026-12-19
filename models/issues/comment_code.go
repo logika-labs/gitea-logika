@@ -12,6 +12,8 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/markup/markdown"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -48,11 +50,18 @@ func fetchCodeCommentsByReview(ctx context.Context, issue *Issue, currentUser *u
 	return pathToLineToComment, nil
 }
 
-func findCodeComments(ctx context.Context, opts FindCommentsOptions, issue *Issue, currentUser *user_model.User, review *Review, showOutdatedComments bool) ([]*Comment, error) {
+func findCodeComments(ctx context.Context, opts FindCommentsOptions, issue *Issue, currentUser *user_model.User, review *Review, showOutdatedComments bool) (_ []*Comment, err error) {
 	var comments CommentList
 	if review == nil {
 		review = &Review{ID: 0}
 	}
+	ctx, span := tracer.Start(ctx, "code_comments_fetch", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(currentUser)),
+		attribute.Int64("review_id", review.ID),
+		attribute.Bool("code_comments_outdated_requested", showOutdatedComments),
+	))
+	defer func() { endSpan(span, err, "done") }()
 	conds := opts.ToConds()
 
 	if !showOutdatedComments && review.ID == 0 {
@@ -100,8 +109,18 @@ func findCodeComments(ctx context.Context, opts FindCommentsOptions, issue *Issu
 			return nil, err
 		}
 	}
+	span.SetAttributes(attribute.Int64("code_comments_reviews_found", int64(len(reviews))))
 
+	span.SetAttributes(attribute.Int64("code_comments_found", int64(len(comments))))
 	n := 0
+	var pendingOfOthersShown, invalidatedShown int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("code_comments_shown", int64(n)),
+			attribute.Int64("code_comments_pending_of_others_shown", pendingOfOthersShown),
+			attribute.Int64("code_comments_invalidated_shown", invalidatedShown),
+		)
+	}()
 	for _, comment := range comments {
 		if re, ok := reviews[comment.ReviewID]; ok && re != nil {
 			// If the review is pending only the author can see the comments (except if the review is set)
@@ -111,6 +130,12 @@ func findCodeComments(ctx context.Context, opts FindCommentsOptions, issue *Issu
 			}
 			comment.Review = re
 			comment.Issue = issue
+			if re.Type == ReviewTypePending && re.ReviewerID != actorID(currentUser) {
+				pendingOfOthersShown++
+			}
+		}
+		if comment.Invalidated {
+			invalidatedShown++
 		}
 		comments[n] = comment
 		n++

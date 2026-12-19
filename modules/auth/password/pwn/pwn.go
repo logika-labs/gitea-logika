@@ -16,6 +16,9 @@ import (
 
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -70,11 +73,16 @@ func (c *Client) CheckPassword(ctx context.Context, pw string, padding bool) (in
 		return -1, fmt.Errorf("response from HaveIBeenPwned API exceeds %d bytes", maxResponseSize)
 	}
 
+	candidates := 0
+	defer func() {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("pwned_candidates_returned", int64(candidates)))
+	}()
 	for pair := range strings.SplitSeq(string(body), "\n") {
 		parts := strings.Split(pair, ":")
 		if len(parts) != 2 {
 			continue
 		}
+		candidates++
 		if strings.EqualFold(suffix, parts[0]) {
 			count, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 			if err != nil {

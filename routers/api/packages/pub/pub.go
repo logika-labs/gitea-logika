@@ -22,6 +22,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func jsonResponse(ctx *context.Context, status int, obj any) {
@@ -77,6 +79,7 @@ func baseURL(ctx *context.Context) string {
 
 // https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md#list-all-versions-of-a-package
 func EnumeratePackageVersions(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypePub).End()
 	packageName := ctx.PathParam("id")
 
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypePub, packageName)
@@ -115,6 +118,7 @@ func EnumeratePackageVersions(ctx *context.Context) {
 
 // https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md#deprecated-inspect-a-specific-version-of-a-package
 func PackageVersionMetadata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypePub).End()
 	packageName := ctx.PathParam("id")
 	packageVersion := ctx.PathParam("version")
 
@@ -142,6 +146,7 @@ func PackageVersionMetadata(ctx *context.Context) {
 
 // https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md#publishing-packages
 func RequestUpload(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypePub).End()
 	type UploadRequest struct {
 		URL    string            `json:"url"`
 		Fields map[string]string `json:"fields"`
@@ -155,6 +160,7 @@ func RequestUpload(ctx *context.Context) {
 
 // https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md#publishing-packages
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypePub).End()
 	file, _, err := ctx.Req.FormFile("file")
 	if err != nil {
 		apiError(ctx, http.StatusBadRequest, err)
@@ -168,6 +174,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pck, err := pub_module.ParsePackage(buf)
 	if err != nil {
@@ -224,6 +231,7 @@ func UploadPackageFile(ctx *context.Context) {
 
 // https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md#publishing-packages
 func FinalizePackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypePub).End()
 	packageName := ctx.PathParam("id")
 	packageVersion := ctx.PathParam("version")
 
@@ -249,6 +257,7 @@ func FinalizePackage(ctx *context.Context) {
 
 // https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md#deprecated-download-a-specific-version-of-a-package
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypePub).End()
 	packageName := ctx.PathParam("id")
 	packageVersion := strings.TrimSuffix(ctx.PathParam("version"), ".tar.gz")
 

@@ -16,8 +16,11 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/turnstile"
+	"gitea.dev/modules/util"
 
 	"gitea.com/go-chi/captcha"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -59,28 +62,46 @@ func VerifyCaptcha(ctx *Context, tpl templates.TplName, form any) {
 		return
 	}
 
+	_, span := tracer.Start(ctx, "captcha_form_check", trace.WithAttributes(
+		attribute.String("captcha_type", setting.Service.CaptchaType),
+	))
+	outcome := "passed"
+	defer func() { endSpanByStatus(span, ctx.Base, outcome) }()
+
 	var valid bool
 	var err error
+	responseField := ""
 	switch setting.Service.CaptchaType {
 	case setting.ImageCaptcha:
 		valid = GetImageCaptcha().VerifyReq(ctx.Req)
 	case setting.ReCaptcha:
+		responseField = gRecaptchaResponseField
 		valid, err = recaptcha.Verify(ctx, ctx.Req.Form.Get(gRecaptchaResponseField))
 	case setting.HCaptcha:
+		responseField = hCaptchaResponseField
 		valid, err = hcaptcha.Verify(ctx, ctx.Req.Form.Get(hCaptchaResponseField))
 	case setting.MCaptcha:
+		responseField = mCaptchaResponseField
 		valid, err = mcaptcha.Verify(ctx, ctx.Req.Form.Get(mCaptchaResponseField))
 	case setting.CfTurnstile:
+		responseField = cfTurnstileResponseField
 		valid, err = turnstile.Verify(ctx, ctx.Req.Form.Get(cfTurnstileResponseField))
 	default:
-		ctx.ServerError("Unknown Captcha Type", fmt.Errorf("unknown Captcha Type: %s", setting.Service.CaptchaType))
+		err = fmt.Errorf("unknown Captcha Type: %s", setting.Service.CaptchaType)
+		span.RecordError(err)
+		ctx.ServerError("Unknown Captcha Type", err)
 		return
+	}
+	if responseField != "" {
+		span.SetAttributes(attribute.Int64("captcha_response_length", int64(len(ctx.Req.Form.Get(responseField)))))
 	}
 	if err != nil {
 		log.Debug("Captcha Verify failed: %v", err)
+		span.RecordError(err)
 	}
 
 	if !valid {
+		outcome = util.Iif(err != nil, "failed_provider", "refused")
 		ctx.Data["Err_Captcha"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("form.captcha_incorrect"), tpl, form)
 	}

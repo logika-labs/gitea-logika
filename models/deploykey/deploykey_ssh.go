@@ -11,11 +11,26 @@ import (
 	"gitea.dev/models/perm"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
 // AddDeployKeySSH add new deploy-key to database and authorized_keys file.
-func AddDeployKeySSH(ctx context.Context, repoID int64, name, content string, accessMode perm.AccessMode) (*DeployKey, error) {
+func AddDeployKeySSH(ctx context.Context, repoID int64, name, content string, accessMode perm.AccessMode) (key *DeployKey, err error) {
+	ctx, span := tracer.Start(ctx, "deploy_key_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("deploy_key_kind", "ssh"),
+		attribute.Int("deploy_key_mode_requested", int(accessMode)),
+		attribute.Int("deploy_key_content_length", len(content)),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("deploy_key_id", key.ID), attribute.Int64("public_key_id", key.KeyID))
+			setStoredKeyAttrs(ctx, span, key.ID)
+		}
+		endOutcome(span, createOutcome(err), err)
+	}()
 	if accessMode != perm.AccessModeRead && accessMode != perm.AccessModeWrite {
 		return nil, util.NewInvalidArgumentErrorf("invalid access mode")
 	}
@@ -24,6 +39,20 @@ func AddDeployKeySSH(ctx context.Context, repoID int64, name, content string, ac
 		if err != nil {
 			return nil, err
 		}
+		// counted apart from the key id and name checks below
+		sameKey, err := db.GetEngine(ctx).Where(builder.Eq{"repo_id": repoID, "fingerprint": pkey.Fingerprint, "key_type": KeyTypeSSH}).Count(new(DeployKey))
+		if err != nil {
+			return nil, err
+		}
+		sameName, err := db.GetEngine(ctx).Where(builder.Eq{"repo_id": repoID, "name": name}).Count(new(DeployKey))
+		if err != nil {
+			return nil, err
+		}
+		span.SetAttributes(
+			attribute.String("deploy_key_fingerprint", pkey.Fingerprint),
+			attribute.Int64("deploy_keys_same_fingerprint_before", sameKey),
+			attribute.Int64("deploy_keys_same_name_before", sameName),
+		)
 		if has, err := db.Exist[DeployKey](ctx, builder.Eq{"repo_id": repoID, "key_id": pkey.ID}); err != nil {
 			return nil, err
 		} else if has {

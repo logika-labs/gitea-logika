@@ -23,6 +23,8 @@ import (
 	"gitea.dev/services/versioned_migration"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newMigrateStorageCommand() *cli.Command {
@@ -214,7 +216,13 @@ func migrateActionsArtifacts(ctx context.Context, dstStorage storage.ObjectStora
 	})
 }
 
-func runMigrateStorage(ctx context.Context, cmd *cli.Command) error {
+func runMigrateStorage(ctx context.Context, cmd *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "storage_migrate", trace.WithAttributes(
+		attribute.String("storage_migrate_type", strings.ToLower(cmd.String("type"))),
+		attribute.String("storage_type", strings.ToLower(cmd.String("storage"))),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
 	if err := initDB(ctx); err != nil {
 		return err
 	}
@@ -225,7 +233,8 @@ func runMigrateStorage(ctx context.Context, cmd *cli.Command) error {
 	log.Info("Log path: %s", setting.Log.RootPath)
 	log.Info("Configuration file: %s", setting.CustomConf)
 
-	if err := db.InitEngineWithMigration(context.Background(), versioned_migration.Migrate); err != nil {
+	if err := db.InitEngineWithMigration(trace.ContextWithSpan(context.Background(), span), versioned_migration.Migrate); err != nil {
+		endSpan(span, "", err)
 		log.Fatal("Failed to initialize ORM engine: %v", err)
 		return err
 	}
@@ -235,13 +244,13 @@ func runMigrateStorage(ctx context.Context, cmd *cli.Command) error {
 	}
 
 	var dstStorage storage.ObjectStorage
-	var err error
 	switch strings.ToLower(cmd.String("storage")) {
 	case "":
 		fallthrough
 	case string(setting.LocalStorageType):
 		p := cmd.String("path")
 		if p == "" {
+			endSpan(span, "refused_missing_path", errors.New("path must be given when storage is local"))
 			log.Fatal("Path must be given when storage is local")
 			return nil
 		}
@@ -280,6 +289,7 @@ func runMigrateStorage(ctx context.Context, cmd *cli.Command) error {
 				},
 			})
 	default:
+		outcome = "refused_unknown_storage"
 		return fmt.Errorf("unsupported storage type: %s", cmd.String("storage"))
 	}
 	if err != nil {
@@ -306,5 +316,6 @@ func runMigrateStorage(ctx context.Context, cmd *cli.Command) error {
 		return nil
 	}
 
+	outcome = "refused_unknown_type"
 	return fmt.Errorf("unsupported storage: %s", cmd.String("type"))
 }

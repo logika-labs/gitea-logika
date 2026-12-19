@@ -19,6 +19,9 @@ import (
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func ToIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Issue) *api.Issue {
@@ -35,15 +38,19 @@ func ToAPIIssue(ctx context.Context, doer *user_model.User, issue *issues_model.
 
 func toIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, getDownloadURL func(ctx context.Context, repo *repo_model.Repository, attach *repo_model.Attachment) string) *api.Issue {
 	if err := issue.LoadPoster(ctx); err != nil {
+		log.Error("toIssue LoadPoster[%d]: %v", issue.ID, err)
 		return &api.Issue{}
 	}
 	if err := issue.LoadRepo(ctx); err != nil {
+		log.Error("toIssue LoadRepo[%d]: %v", issue.ID, err)
 		return &api.Issue{}
 	}
 	if err := issue.LoadAttachments(ctx); err != nil {
+		log.Error("toIssue LoadAttachments[%d]: %v", issue.ID, err)
 		return &api.Issue{}
 	}
 	if err := issue.LoadPinOrder(ctx); err != nil {
+		log.Error("toIssue LoadPinOrder[%d]: %v", issue.ID, err)
 		return &api.Issue{}
 	}
 
@@ -68,11 +75,13 @@ func toIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Iss
 
 	if issue.Repo != nil {
 		if err := issue.Repo.LoadOwner(ctx); err != nil {
+			log.Error("toIssue LoadOwner[%d]: %v", issue.ID, err)
 			return &api.Issue{}
 		}
 		apiIssue.URL = issue.APIURL(ctx)
 		apiIssue.HTMLURL = issue.HTMLURL(ctx)
 		if err := issue.LoadLabels(ctx); err != nil {
+			log.Error("toIssue LoadLabels[%d]: %v", issue.ID, err)
 			return &api.Issue{}
 		}
 		apiIssue.Labels = util.SliceNilAsEmpty(ToLabelList(issue.Labels, issue.Repo, issue.Repo.Owner))
@@ -89,6 +98,7 @@ func toIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Iss
 	}
 
 	if err := issue.LoadMilestone(ctx); err != nil {
+		log.Error("toIssue LoadMilestone[%d]: %v", issue.ID, err)
 		return &api.Issue{}
 	}
 	if issue.Milestone != nil {
@@ -96,6 +106,7 @@ func toIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Iss
 	}
 
 	if err := issue.LoadProjects(ctx); err != nil {
+		log.Error("toIssue LoadProjects[%d]: %v", issue.ID, err)
 		return &api.Issue{}
 	}
 	if len(issue.Projects) > 0 {
@@ -103,6 +114,7 @@ func toIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Iss
 	}
 
 	if err := issue.LoadAssignees(ctx); err != nil {
+		log.Error("toIssue LoadAssignees[%d]: %v", issue.ID, err)
 		return &api.Issue{}
 	}
 	if len(issue.Assignees) > 0 {
@@ -113,6 +125,7 @@ func toIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Iss
 	}
 	if issue.IsPull {
 		if err := issue.LoadPullRequest(ctx); err != nil {
+			log.Error("toIssue LoadPullRequest[%d]: %v", issue.ID, err)
 			return &api.Issue{}
 		}
 		if issue.PullRequest != nil {
@@ -173,7 +186,13 @@ func ToTrackedTime(ctx context.Context, doer *user_model.User, t *issues_model.T
 }
 
 // ToStopWatches convert Stopwatch list to api.StopWatches
-func ToStopWatches(ctx context.Context, doer *user_model.User, sws []*issues_model.Stopwatch) (api.StopWatches, error) {
+func ToStopWatches(ctx context.Context, doer *user_model.User, sws []*issues_model.Stopwatch) (_ api.StopWatches, err error) {
+	ctx, span := tracer.Start(ctx, "convert_issue_rows", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.String("convert_list", "stopwatches"),
+		attribute.Int("rows_in", len(sws)))...))
+	rows := rowFilterCounts{withUnits: true}
+	defer func() { rows.end(span, err) }()
+
 	result := api.StopWatches(make([]api.StopWatch, 0, len(sws)))
 
 	issueCache := make(map[int64]*issues_model.Issue)
@@ -183,7 +202,6 @@ func ToStopWatches(ctx context.Context, doer *user_model.User, sws []*issues_mod
 		issue *issues_model.Issue
 		repo  *repo_model.Repository
 		ok    bool
-		err   error
 	)
 
 	for _, sw := range sws {
@@ -197,9 +215,11 @@ func ToStopWatches(ctx context.Context, doer *user_model.User, sws []*issues_mod
 		}
 		repo, ok = repoCache[issue.RepoID]
 		if !ok {
-			repo, err = repo_model.GetRepositoryByID(ctx, issue.RepoID)
-			if err != nil {
-				log.Error("GetRepositoryByID(%d): %v", issue.RepoID, err)
+			var repoErr error
+			repo, repoErr = repo_model.GetRepositoryByID(ctx, issue.RepoID)
+			if repoErr != nil {
+				log.Error("GetRepositoryByID(%d): %v", issue.RepoID, repoErr)
+				rows.dropped(span, repoErr)
 				continue
 			}
 			repoCache[issue.RepoID] = repo
@@ -208,17 +228,22 @@ func ToStopWatches(ctx context.Context, doer *user_model.User, sws []*issues_mod
 		// ADD: Check user permissions
 		perm, ok := permCache[repo.ID]
 		if !ok {
-			perm, err = access_model.GetDoerRepoPermission(ctx, repo, doer)
-			if err != nil {
+			var permErr error
+			perm, permErr = access_model.GetDoerRepoPermission(ctx, repo, doer)
+			if permErr != nil {
+				rows.dropped(span, permErr)
 				continue
 			}
 			permCache[repo.ID] = perm
 		}
 
+		rows.consider(ctx, doer, repo, issue.IsPull)
 		if !perm.CanReadIssuesOrPulls(issue.IsPull) {
+			rows.hidden++
 			continue
 		}
 
+		rows.listed++
 		result = append(result, api.StopWatch{
 			Created:       sw.CreatedUnix.AsTime(),
 			Seconds:       sw.Seconds(),
@@ -234,22 +259,33 @@ func ToStopWatches(ctx context.Context, doer *user_model.User, sws []*issues_mod
 
 // ToTrackedTimeList converts TrackedTimeList to API format
 func ToTrackedTimeList(ctx context.Context, doer *user_model.User, tl issues_model.TrackedTimeList) api.TrackedTimeList {
+	ctx, span := tracer.Start(ctx, "convert_issue_rows", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.String("convert_list", "tracked_times"),
+		attribute.Int("rows_in", len(tl)))...))
+	rows := rowFilterCounts{withUnits: true}
+	defer func() { rows.end(span, nil) }()
+
 	result := make([]*api.TrackedTime, 0, len(tl))
 	permCache := cache.NewEphemeralCache()
 	for _, t := range tl {
 		// If the issue is not loaded, conservatively skip this entry to avoid bypassing permission checks.
 		if t.Issue == nil || t.Issue.Repo == nil {
+			rows.unloaded++
 			continue
 		}
 		perm, err := cache.GetWithEphemeralCache(ctx, permCache, "repo-perm", t.Issue.RepoID, func(ctx context.Context, repoID int64) (access_model.Permission, error) {
 			return access_model.GetDoerRepoPermission(ctx, t.Issue.Repo, doer)
 		})
 		if err != nil {
+			rows.dropped(span, err)
 			continue
 		}
+		rows.consider(ctx, doer, t.Issue.Repo, t.Issue.IsPull)
 		if !perm.CanReadIssuesOrPulls(t.Issue.IsPull) {
+			rows.hidden++
 			continue
 		}
+		rows.listed++
 		result = append(result, ToTrackedTime(ctx, doer, t))
 	}
 	return result

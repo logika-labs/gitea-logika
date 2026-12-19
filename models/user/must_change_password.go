@@ -10,10 +10,19 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
-func SetMustChangePassword(ctx context.Context, all, mustChangePassword bool, include, exclude []string) (int64, error) {
+func SetMustChangePassword(ctx context.Context, all, mustChangePassword bool, include, exclude []string) (n int64, err error) {
+	ctx, span := tracer.Start(ctx, "user_must_change_password_set", trace.WithAttributes(
+		attribute.Bool("user_must_change_password_requested", mustChangePassword),
+		attribute.Bool("users_all", all),
+		attribute.Int64("users_included", int64(len(include))),
+		attribute.Int64("users_excluded", int64(len(exclude))),
+	))
+	defer func() { endSpan(span, err) }()
 	sliceTrimSpaceDropEmpty := func(input []string) []string {
 		output := make([]string, 0, len(input))
 		for _, in := range input {
@@ -45,5 +54,21 @@ func SetMustChangePassword(ctx context.Context, all, mustChangePassword bool, in
 		cond = cond.And(builder.NotIn("lower_name", exclude))
 	}
 
-	return db.GetEngine(ctx).Where(cond).MustCols("must_change_password").Update(&User{MustChangePassword: mustChangePassword})
+	scope := builder.NewCond()
+	if !all {
+		scope = scope.And(builder.In("lower_name", include))
+	}
+	if len(exclude) > 0 {
+		scope = scope.And(builder.NotIn("lower_name", exclude))
+	}
+	n, err = db.GetEngine(ctx).Where(cond).MustCols("must_change_password").Update(&User{MustChangePassword: mustChangePassword})
+	if err != nil {
+		return n, err
+	}
+	left, err := db.GetEngine(ctx).Where(scope).And(builder.Neq{"must_change_password": mustChangePassword}).Count(new(User))
+	span.SetAttributes(
+		attribute.Int64("rows_updated", n),
+		attribute.Int64("users_in_scope_left_unchanged", left),
+	)
+	return n, err
 }

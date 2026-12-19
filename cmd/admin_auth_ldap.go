@@ -5,7 +5,6 @@ package cmd
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"gitea.dev/models/auth"
@@ -14,6 +13,7 @@ import (
 	"gitea.dev/services/auth/source/ldap"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type (
@@ -262,7 +262,7 @@ func parseLdapConfig(c *cli.Command, config *ldap.Source) error {
 	if c.IsSet("security-protocol") {
 		p, ok := findLdapSecurityProtocolByName(c.String("security-protocol"))
 		if !ok {
-			return fmt.Errorf("unknown security protocol name: %s", c.String("security-protocol"))
+			return util.NewInvalidArgumentErrorf("unknown security protocol name: %s", c.String("security-protocol"))
 		}
 		config.SecurityProtocol = p
 	}
@@ -362,9 +362,10 @@ func (a *authService) getAuthSourceOfType(ctx context.Context, id int64, authTyp
 	if err != nil {
 		return nil, err
 	}
+	setAuthSourceBefore(trace.SpanFromContext(ctx), authSource)
 
 	if authSource.Type != authType {
-		return nil, fmt.Errorf("invalid authentication type. expected: %s, actual: %s", authType.String(), authSource.Type.String())
+		return nil, util.NewInvalidArgumentErrorf("invalid authentication type. expected: %s, actual: %s", authType.String(), authSource.Type.String())
 	}
 
 	return authSource, nil
@@ -380,7 +381,9 @@ func (a *authService) getAuthSource(ctx context.Context, c *cli.Command, authTyp
 }
 
 // addLdapBindDn adds a new LDAP via Bind DN authentication source.
-func (a *authService) addLdapBindDn(ctx context.Context, c *cli.Command) error {
+func (a *authService) addLdapBindDn(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_add", trace.WithAttributes(authSourceFlagAttrs(c, auth.LDAP)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if err := argsSet(c, "name", "security-protocol", "host", "port", "user-search-base", "user-filter", "email-attribute"); err != nil {
 		return err
 	}
@@ -402,11 +405,14 @@ func (a *authService) addLdapBindDn(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 
+	setAuthSourceAfter(span, authSource)
 	return a.createAuthSource(ctx, authSource)
 }
 
 // updateLdapBindDn updates a new LDAP via Bind DN authentication source.
-func (a *authService) updateLdapBindDn(ctx context.Context, c *cli.Command) error {
+func (a *authService) updateLdapBindDn(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_update", trace.WithAttributes(authSourceFlagAttrs(c, auth.LDAP)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if err := a.initDB(ctx); err != nil {
 		return err
 	}
@@ -422,11 +428,14 @@ func (a *authService) updateLdapBindDn(ctx context.Context, c *cli.Command) erro
 		return err
 	}
 
+	setAuthSourceAfter(span, authSource)
 	return a.updateAuthSource(ctx, authSource)
 }
 
 // addLdapSimpleAuth adds a new LDAP (simple auth) authentication source.
-func (a *authService) addLdapSimpleAuth(ctx context.Context, c *cli.Command) error {
+func (a *authService) addLdapSimpleAuth(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_add", trace.WithAttributes(authSourceFlagAttrs(c, auth.DLDAP)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if err := argsSet(c, "name", "security-protocol", "host", "port", "user-dn", "user-filter", "email-attribute"); err != nil {
 		return err
 	}
@@ -449,11 +458,14 @@ func (a *authService) addLdapSimpleAuth(ctx context.Context, c *cli.Command) err
 		return err
 	}
 
+	setAuthSourceAfter(span, authSource)
 	return a.createAuthSource(ctx, authSource)
 }
 
 // updateLdapSimpleAuth updates a new LDAP (simple auth) authentication source.
-func (a *authService) updateLdapSimpleAuth(ctx context.Context, c *cli.Command) error {
+func (a *authService) updateLdapSimpleAuth(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_update", trace.WithAttributes(authSourceFlagAttrs(c, auth.DLDAP)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if err := a.initDB(ctx); err != nil {
 		return err
 	}
@@ -469,5 +481,6 @@ func (a *authService) updateLdapSimpleAuth(ctx context.Context, c *cli.Command) 
 		return err
 	}
 
+	setAuthSourceAfter(span, authSource)
 	return a.updateAuthSource(ctx, authSource)
 }

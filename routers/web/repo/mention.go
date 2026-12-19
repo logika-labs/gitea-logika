@@ -11,12 +11,16 @@ import (
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared_mention "gitea.dev/routers/web/shared/mention"
 	"gitea.dev/services/context"
 )
 
 // GetMentionsInRepo returns JSON data for mention autocomplete (assignees, participants, mentionable teams).
 func GetMentionsInRepo(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "mentions")
+	defer span.End()
+
 	c := shared_mention.NewCollector()
 
 	// Get participants if issue_index is provided

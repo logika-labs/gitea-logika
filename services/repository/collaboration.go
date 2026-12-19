@@ -17,14 +17,57 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/services/audit"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
-func AddOrUpdateCollaborator(ctx context.Context, repo *repo_model.Repository, u *user_model.User, mode perm.AccessMode) error {
+// readModeWhere reads one access mode column, -1 when no row matches
+func readModeWhere(ctx context.Context, table string, cond builder.Cond) int64 {
+	var v int64
+	has, err := db.GetEngine(ctx).Table(table).Where(cond).Cols("mode").Get(&v)
+	if err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+		return -2
+	}
+	if !has {
+		return -1
+	}
+	return v
+}
+
+func logCollaboratorAfter(ctx context.Context, span trace.Span, repoID, userID int64) {
+	span.SetAttributes(
+		attribute.Int64("collaboration_mode_after", readModeWhere(ctx, "collaboration", builder.Eq{"repo_id": repoID, "user_id": userID})),
+		attribute.Int64("user_access_mode_after", readModeWhere(ctx, "access", builder.Eq{"repo_id": repoID, "user_id": userID})),
+	)
+}
+
+func AddOrUpdateCollaborator(ctx context.Context, repo *repo_model.Repository, u *user_model.User, mode perm.AccessMode) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_collaborator_set", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("collaborator_id", u.ID),
+		attribute.Int("access_mode_requested", int(mode)),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.Int64("collaboration_mode_before", readModeWhere(ctx, "collaboration", builder.Eq{"repo_id": repo.ID, "user_id": u.ID})),
+	))
+	outcome := "failed"
+	defer func() {
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		if err == nil {
+			logCollaboratorAfter(ctx, span, repo.ID, u.ID)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	// Only allow valid access modes, read, write and admin
 	// Keep in mind: do not allow "owner" here: because "admin" user can update collaborators but not make dangerous operations.
 	// If the "admin" user updates a user to "owner", then it means that the admin user can use owner permission, which is not expected.
 	if mode < perm.AccessModeRead || mode > perm.AccessModeAdmin {
+		outcome = "refused_invalid_mode"
 		return perm.ErrInvalidAccessMode
 	}
 
@@ -33,6 +76,7 @@ func AddOrUpdateCollaborator(ctx context.Context, repo *repo_model.Repository, u
 	}
 
 	if user_model.IsUserBlockedBy(ctx, u, repo.OwnerID) || user_model.IsUserBlockedBy(ctx, repo.Owner, u.ID) {
+		outcome = "refused_blocked"
 		return user_model.ErrBlockedUser
 	}
 
@@ -74,10 +118,13 @@ func AddOrUpdateCollaborator(ctx context.Context, repo *repo_model.Repository, u
 		return err
 	}
 
+	outcome = "unchanged"
 	switch {
 	case added:
+		outcome = "added"
 		audit.Record(ctx, audit_model.RepositoryCollaboratorAdd, repo, "collaborator", u.Name, "access_mode", mode.ToString())
 	case updated:
+		outcome = "updated"
 		audit.Record(ctx, audit_model.RepositoryCollaboratorAccess, repo, "collaborator", u.Name, "access_mode", mode.ToString())
 	}
 
@@ -96,7 +143,23 @@ func deleteCollaborationByMode(ctx context.Context, repo *repo_model.Repository,
 }
 
 func deleteCollaboration(ctx context.Context, repo *repo_model.Repository, collaborator *user_model.User, collaboration *repo_model.Collaboration) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_collaborator_remove", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("collaborator_id", collaborator.ID),
+		attribute.Int("access_mode_filter", int(collaboration.Mode)),
+		attribute.Int64("collaboration_mode_before", readModeWhere(ctx, "collaboration", builder.Eq{"repo_id": repo.ID, "user_id": collaborator.ID})),
+	))
 	deleted := false
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		} else {
+			logCollaboratorAfter(ctx, span, repo.ID, collaborator.ID)
+			span.SetAttributes(attribute.Int64("assignments_left", countRows(ctx, "issue_assignees", "assignee_id = ? AND issue_id IN (SELECT id FROM issue WHERE repo_id = ?)", collaborator.ID, repo.ID)))
+		}
+		span.SetAttributes(attribute.Bool("collaboration_deleted", deleted))
+		span.End()
+	}()
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		if n, err := db.GetEngine(ctx).Delete(collaboration); err != nil {
 			return err
@@ -130,9 +193,12 @@ func deleteCollaboration(ctx context.Context, repo *repo_model.Repository, colla
 }
 
 func ReconsiderRepoIssuesAssignee(ctx context.Context, repo *repo_model.Repository, user *user_model.User) error {
-	if canAssigned, err := access_model.CanBeAssigned(ctx, user, repo); err != nil || canAssigned {
+	canAssigned, err := access_model.CanBeAssigned(ctx, user, repo)
+	if err != nil || canAssigned {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("collaborator_can_be_assigned", canAssigned))
 		return err
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("collaborator_can_be_assigned", false))
 
 	if _, err := db.GetEngine(ctx).Where(builder.Eq{"assignee_id": user.ID}).
 		In("issue_id", builder.Select("id").From("issue").Where(builder.Eq{"repo_id": repo.ID})).

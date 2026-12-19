@@ -12,6 +12,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func responseAPIUsers(ctx *context.APIContext, users []*user_model.User) {
@@ -29,6 +31,7 @@ func listUserFollowers(ctx *context.APIContext, u *user_model.User) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogCurrentAPIAttrs(ctx, listAttrs(ctx, u.ID, listOptions.PageSize, len(users), count, 0, countHiddenUsers(ctx, users))...)
 
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
@@ -54,6 +57,8 @@ func ListMyFollowers(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/UserList"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListMyFollowers"))
+	defer span.End()
 
 	listUserFollowers(ctx, ctx.Doer)
 }
@@ -84,6 +89,8 @@ func ListFollowers(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListFollowers"))
+	defer span.End()
 
 	listUserFollowers(ctx, ctx.ContextUser)
 }
@@ -95,6 +102,7 @@ func listUserFollowing(ctx *context.APIContext, u *user_model.User) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogCurrentAPIAttrs(ctx, listAttrs(ctx, u.ID, listOptions.PageSize, len(users), count, 0, countHiddenUsers(ctx, users))...)
 
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
@@ -120,6 +128,8 @@ func ListMyFollowing(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/UserList"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListMyFollowing"))
+	defer span.End()
 
 	listUserFollowing(ctx, ctx.Doer)
 }
@@ -150,11 +160,14 @@ func ListFollowing(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListFollowing"))
+	defer span.End()
 
 	listUserFollowing(ctx, ctx.ContextUser)
 }
 
 func checkUserFollowing(ctx *context.APIContext, u *user_model.User, followID int64) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("follower_id", u.ID), attribute.Int64("user_id", followID))
 	if user_model.IsFollowing(ctx, u.ID, followID) {
 		ctx.Status(http.StatusNoContent)
 	} else {
@@ -178,6 +191,8 @@ func CheckMyFollowing(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.CheckMyFollowing"))
+	defer span.End()
 
 	checkUserFollowing(ctx, ctx.Doer, ctx.ContextUser.ID)
 }
@@ -203,6 +218,8 @@ func CheckFollowing(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.CheckFollowing"))
+	defer span.End()
 
 	target := GetUserByPathParam(ctx, "target") // FIXME: it is not right to call this function, it should load the "target" directly
 	if ctx.Written() {
@@ -228,6 +245,10 @@ func Follow(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_follow")
+	defer span.End()
+	logFollowState(ctx, span, false)
+	defer logFollowState(ctx, span, true)
 
 	if err := user_model.FollowUser(ctx, ctx.Doer, ctx.ContextUser); err != nil {
 		ctx.APIErrorAuto(err)
@@ -251,10 +272,41 @@ func Unfollow(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_unfollow")
+	defer span.End()
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID))
+	defer logFollowState(ctx, span, true)
 
 	if err := user_model.UnfollowUser(ctx, ctx.Doer.ID, ctx.ContextUser.ID); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
 	ctx.Status(http.StatusNoContent)
+}
+
+// countHiddenUsers counts listed accounts an anonymous viewer could not see: those not public.
+func countHiddenUsers(ctx *context.APIContext, users []*user_model.User) int {
+	n := 0
+	for _, u := range users {
+		if u.Visibility != api.VisibleTypePublic && (ctx.Doer == nil || u.ID != ctx.Doer.ID) {
+			n++
+		}
+	}
+	return n
+}
+
+// logFollowState reads whether the actor follows the user and whether either blocks the other, as stored.
+func logFollowState(ctx *context.APIContext, span *utils.APISpan, after bool) {
+	following := user_model.IsFollowing(ctx, ctx.Doer.ID, ctx.ContextUser.ID)
+	if after {
+		span.LogAPIAttrs(attribute.Bool("follow_exists_after", following))
+		return
+	}
+	blocked := user_model.IsUserBlockedBy(ctx, ctx.Doer, ctx.ContextUser.ID) || user_model.IsUserBlockedBy(ctx, ctx.ContextUser, ctx.Doer.ID)
+	span.LogAPIAttrs(
+		attribute.Int64("user_id", ctx.ContextUser.ID),
+		attribute.Int64("user_type", int64(ctx.ContextUser.Type)),
+		attribute.Bool("follow_exists_before", following),
+		attribute.Bool("block_between_users", blocked),
+	)
 }

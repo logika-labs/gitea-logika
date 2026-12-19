@@ -22,6 +22,8 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/auth/source/sspi"
 	gitea_context "gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -79,6 +81,7 @@ func (s *SSPI) Verify(req *http.Request, w http.ResponseWriter, store DataStore,
 	userInfo, outToken, err := sspiAuth.Authenticate(req, w)
 	if err != nil {
 		log.Warn("Authentication failed with error: %v\n", err)
+		noteAuth(store, attribute.String("auth_refusal", "sspi_negotiation_failed"))
 		sspiAuth.AppendAuthenticateHeader(w, outToken)
 
 		// Include the user login page in the 401 response to allow the user
@@ -112,15 +115,18 @@ func (s *SSPI) Verify(req *http.Request, w http.ResponseWriter, store DataStore,
 		}
 		if !cfg.AutoCreateUsers {
 			log.Error("User '%s' not found", username)
+			noteAuth(store, attribute.String("auth_refusal", "sspi_user_not_found"))
 			return nil, nil //nolint:nilnil // the auth method is not applicable
 		}
 		user, err = s.newUser(req.Context(), username, cfg)
+		noteAuth(store, attribute.Bool("user_created", err == nil))
 		if err != nil {
 			log.Error("CreateUser: %v", err)
 			return nil, err
 		}
 	} else if !user.IsIndividual() {
 		log.Trace("SSPI Authorization: user %q is not an individual, ignoring", username)
+		noteAuth(store, attribute.String("auth_refusal", "user_not_individual"))
 		return nil, nil //nolint:nilnil // the auth method is not applicable
 	}
 
@@ -129,6 +135,7 @@ func (s *SSPI) Verify(req *http.Request, w http.ResponseWriter, store DataStore,
 	}
 
 	log.Trace("SSPI Authorization: Logged in user %-v", user)
+	noteAuth(store, attribute.String("credential_kind", "sspi"))
 	return user, nil
 }
 

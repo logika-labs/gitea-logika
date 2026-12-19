@@ -25,6 +25,9 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/services/context/upload"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrInvalidTagName represents a "InvalidTagName" kind of error.
@@ -77,9 +80,12 @@ func createTag(ctx context.Context, gitRepo *git.Repository, rel *repo_model.Rel
 	}
 
 	var created bool
+	span := trace.SpanFromContext(ctx)
 	// Only actual create when a release is published.
 	if !rel.IsDraft {
-		if !git.IsTagExist(ctx, rel.Repo, rel.TagName) {
+		tagExisted := git.IsTagExist(ctx, rel.Repo, rel.TagName)
+		span.SetAttributes(attribute.Bool("tag_existed", tagExisted))
+		if !tagExisted {
 			if err := rel.LoadAttributes(ctx); err != nil {
 				log.Error("LoadAttributes: %v", err)
 				return false, err
@@ -94,6 +100,7 @@ func createTag(ctx context.Context, gitRepo *git.Repository, rel *repo_model.Rel
 			if err != nil {
 				return false, err
 			}
+			span.SetAttributes(attribute.Int("protected_tag_rules", len(protectedTags)), attribute.Bool("actor_can_control_tag", isAllowed))
 			if !isAllowed {
 				return false, ErrProtectedTagName{
 					TagName: rel.TagName,
@@ -150,6 +157,7 @@ func createTag(ctx context.Context, gitRepo *git.Repository, rel *repo_model.Rel
 		}
 
 		rel.Sha1 = commit.ID.String()
+		span.SetAttributes(attribute.String("tag_commit_sha", rel.Sha1), attribute.Bool("tag_created", created))
 		rel.CreatedUnix = timeutil.TimeStamp(commit.Committer.When.Unix()) // dated by its commit, so an old commit does not become the latest release
 		rel.NumCommits, err = git.CommitsCountOfCommit(ctx, rel.Repo, commit.ID.String())
 		if err != nil {
@@ -169,7 +177,21 @@ func createTag(ctx context.Context, gitRepo *git.Repository, rel *repo_model.Rel
 }
 
 // CreateRelease creates a new release of repository.
-func CreateRelease(ctx context.Context, gitRepo *git.Repository, rel *repo_model.Release, attachmentUUIDs []string, msg string) error {
+func CreateRelease(ctx context.Context, gitRepo *git.Repository, rel *repo_model.Release, attachmentUUIDs []string, msg string) (err error) {
+	ctx, span := tracer.Start(ctx, "release_create", trace.WithAttributes(
+		attribute.Int64("repo_id", rel.RepoID),
+		attribute.Int64("actor_id", rel.PublisherID),
+		attribute.String("tag_name", rel.TagName),
+		attribute.Bool("is_draft", rel.IsDraft),
+		attribute.Bool("is_prerelease", rel.IsPrerelease),
+		attribute.Int("attachments_requested", len(attachmentUUIDs)),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("attachments_linked_after", countRows(ctx, "attachment", "release_id = ?", rel.ID)))
+		}
+		endReleaseSpan(ctx, span, rel.Repo, rel.RepoID, rel.TagName, err)
+	}()
 	has, err := repo_model.IsReleaseExist(ctx, rel.RepoID, rel.TagName)
 	if err != nil {
 		return err
@@ -220,7 +242,15 @@ func (err ErrTagAlreadyExists) Unwrap() error {
 }
 
 // CreateNewTag creates a new repository tag
-func CreateNewTag(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, commit, tagName, msg string) error {
+func CreateNewTag(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, commit, tagName, msg string) (err error) {
+	ctx, span := tracer.Start(ctx, "tag_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.String("tag_name", tagName),
+		attribute.String("tag_target_requested", commit),
+		attribute.Bool("annotated", msg != ""),
+	))
+	defer func() { endReleaseSpan(ctx, span, repo, repo.ID, tagName, err) }()
 	has, err := repo_model.IsReleaseExist(ctx, repo.ID, tagName)
 	if err != nil {
 		return err
@@ -261,7 +291,32 @@ func CreateNewTag(ctx context.Context, doer *user_model.User, repo *repo_model.R
 // editAttachments accept a map of attachment uuid to new attachment name which will be updated with attachments.
 func UpdateRelease(ctx context.Context, doer *user_model.User, gitRepo *git.Repository, rel *repo_model.Release,
 	addAttachmentUUIDs, delAttachmentUUIDs []string, editAttachments map[string]string,
-) error {
+) (err error) {
+	ctx, span := tracer.Start(ctx, "release_update", trace.WithAttributes(
+		attribute.Int64("repo_id", rel.RepoID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("release_id", rel.ID),
+		attribute.String("tag_name", rel.TagName),
+		attribute.Bool("is_draft", rel.IsDraft),
+		attribute.Int("attachments_added_requested", len(addAttachmentUUIDs)),
+		attribute.Int("attachments_deleted_requested", len(delAttachmentUUIDs)),
+		attribute.Int("attachments_renamed_requested", len(editAttachments)),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Bool("is_draft_after", readBool(ctx, rel.ID, "is_draft")),
+				attribute.Int64("published_unix_after", readInt(ctx, rel.ID, "published_unix")),
+				attribute.Int64("attachments_deleted_left", countAttachmentsLeft(ctx, rel.ID, delAttachmentUUIDs)),
+			)
+		}
+		if err != nil && errors.Is(err, util.ErrPermissionDenied) {
+			span.SetAttributes(attribute.String("outcome", "refused_foreign_attachment"))
+			span.End()
+			return
+		}
+		endReleaseSpan(ctx, span, rel.Repo, rel.RepoID, rel.TagName, err)
+	}()
 	if rel.ID == 0 {
 		return errors.New("UpdateRelease only accepts an exist release")
 	}
@@ -276,6 +331,7 @@ func UpdateRelease(ctx context.Context, doer *user_model.User, gitRepo *git.Repo
 		return err
 	}
 	isConvertedFromTag := oldRelease.IsTag && !rel.IsTag
+	span.SetAttributes(attribute.Bool("was_draft_before", oldRelease.IsDraft), attribute.Bool("was_tag_before", oldRelease.IsTag), attribute.Bool("is_tag", rel.IsTag))
 	// a zero PublishedUnix means "draft", so withdrawing a release has to clear it again
 	if rel.IsDraft {
 		rel.PublishedUnix = 0
@@ -358,7 +414,25 @@ func UpdateRelease(ctx context.Context, doer *user_model.User, gitRepo *git.Repo
 }
 
 // DeleteReleaseByID deletes a release and corresponding Git tag by given ID.
-func DeleteReleaseByID(ctx context.Context, repo *repo_model.Repository, rel *repo_model.Release, doer *user_model.User, delTag bool) error {
+func DeleteReleaseByID(ctx context.Context, repo *repo_model.Repository, rel *repo_model.Release, doer *user_model.User, delTag bool) (err error) {
+	ctx, span := tracer.Start(ctx, "release_delete", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("release_id", rel.ID),
+		attribute.String("tag_name", rel.TagName),
+		attribute.Bool("delete_tag", delTag),
+		attribute.Int64("attachments_before", countRows(ctx, "attachment", "release_id = ?", rel.ID)),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("release_rows_after", countRows(ctx, "`release`", "id = ?", rel.ID)),
+				attribute.Bool("is_tag_after", readBool(ctx, rel.ID, "is_tag")),
+				attribute.Int64("attachments_left", countRows(ctx, "attachment", "release_id = ?", rel.ID)),
+			)
+		}
+		endReleaseSpan(ctx, span, repo, repo.ID, rel.TagName, err)
+	}()
 	if delTag {
 		protectedTags, err := git_model.GetProtectedTags(ctx, rel.RepoID)
 		if err != nil {
@@ -368,6 +442,7 @@ func DeleteReleaseByID(ctx context.Context, repo *repo_model.Repository, rel *re
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int("protected_tag_rules", len(protectedTags)), attribute.Bool("actor_can_control_tag", isAllowed))
 		if !isAllowed {
 			return ErrProtectedTagName{
 				TagName: rel.TagName,
@@ -415,6 +490,7 @@ func DeleteReleaseByID(ctx context.Context, repo *repo_model.Repository, rel *re
 		attachment := rel.Attachments[i]
 		if err := storage.Attachments.Delete(attachment.RelativePath()); err != nil {
 			log.Error("Delete attachment %s of release %s failed: %v", attachment.UUID, rel.ID, err)
+			failSpan(span, err)
 		}
 	}
 

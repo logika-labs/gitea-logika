@@ -5,14 +5,18 @@
 package repo
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
+	"slices"
+	"strings"
 
 	audit_model "gitea.dev/models/audit"
 	"gitea.dev/models/db"
 	git_model "gitea.dev/models/git"
 	"gitea.dev/models/organization"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/optional"
@@ -27,6 +31,8 @@ import (
 	pull_service "gitea.dev/services/pull"
 	release_service "gitea.dev/services/release"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetBranch get a branch of a repository
@@ -57,6 +63,8 @@ func GetBranch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Branch"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetBranch"))
+	defer span.End()
 
 	branchName := ctx.PathParam("*")
 
@@ -122,17 +130,25 @@ func DeleteBranch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_branch")
+	defer span.End()
+	logRepoGitGate(span, ctx.Repo.Repository)
+
 	if ctx.Repo.Repository.IsEmpty {
+		span.Outcome("refused_repo_empty")
 		ctx.APIError(http.StatusNotFound, "Git Repository is empty.")
 		return
 	}
 
 	if ctx.Repo.Repository.IsMirror {
+		span.Outcome("refused_repo_mirror")
 		ctx.APIError(http.StatusForbidden, "Git Repository is a mirror.")
 		return
 	}
 
 	branchName := ctx.PathParam("*")
+	span.LogAPIAttrs(attribute.String("branch_name", branchName), attribute.String("default_branch", ctx.Repo.Repository.DefaultBranch),
+		attribute.String("default_target_branch", ctx.Repo.Repository.MustGetUnit(ctx, unit.TypePullRequests).PullRequestsConfig().DefaultTargetBranch))
 
 	// check whether branches of this repository has been synced
 	totalNumOfBranches, err := db.Count[git_model.Branch](ctx, git_model.FindBranchOptions{
@@ -151,13 +167,30 @@ func DeleteBranch(ctx *context.APIContext) {
 		}
 	}
 
-	if err := repo_service.DeleteBranch(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.GitRepo, branchName); err != nil {
+	existed, err := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, branchName)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	isProtected, err := git_model.IsBranchProtected(ctx, ctx.Repo.Repository.ID, branchName)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("branch_existed", existed), attribute.Bool("branch_is_protected", isProtected))
+
+	err = repo_service.DeleteBranch(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.GitRepo, branchName)
+	span.LogAPIAttrs(attribute.Bool("git_branch_exists_after", git.IsBranchExist(ctx, ctx.Repo.Repository, branchName)))
+	if err != nil {
 		switch {
 		case git.IsErrBranchNotExist(err):
+			span.Outcome("refused_branch_missing")
 			ctx.APIErrorNotFound()
 		case errors.Is(err, repo_service.ErrBranchIsDefault):
+			span.Outcome("refused_default_branch")
 			ctx.APIError(http.StatusForbidden, "can not delete default or pull request target branch")
 		case errors.Is(err, git_model.ErrBranchIsProtected):
+			span.Outcome("refused_protected")
 			ctx.APIError(http.StatusForbidden, "branch protected")
 		default:
 			ctx.APIErrorInternal(err)
@@ -203,18 +236,24 @@ func CreateBranch(ctx *context.APIContext) {
 	//     description: The branch with the same name already exists.
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_branch")
+	defer span.End()
+	logRepoGitGate(span, ctx.Repo.Repository)
 
 	if ctx.Repo.Repository.IsEmpty {
+		span.Outcome("refused_repo_empty")
 		ctx.APIError(http.StatusNotFound, "Git Repository is empty.")
 		return
 	}
 
 	if ctx.Repo.Repository.IsMirror {
+		span.Outcome("refused_repo_mirror")
 		ctx.APIError(http.StatusForbidden, "Git Repository is a mirror.")
 		return
 	}
 
 	opt := web.GetForm[*api.CreateBranchRepoOption](ctx)
+	span.LogAPIAttrs(attribute.String("branch_name", opt.BranchName), attribute.String("source_commit_requested", cmp.Or(opt.OldRefName, opt.OldBranchName))) //nolint:staticcheck // deprecated field
 
 	var oldCommit *git.Commit
 	var err error
@@ -233,6 +272,7 @@ func CreateBranch(ctx *context.APIContext) {
 				return
 			}
 		} else {
+			span.Outcome("refused_source_missing")
 			ctx.APIError(http.StatusNotFound, "The old branch does not exist")
 			return
 		}
@@ -243,6 +283,12 @@ func CreateBranch(ctx *context.APIContext) {
 			return
 		}
 	}
+	existed, err := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, opt.BranchName)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.String("source_commit_sha", oldCommit.ID.String()), attribute.Bool("branch_existed", existed))
 
 	err = repo_service.CreateNewBranchFromCommit(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.GitRepo, oldCommit.ID.String(), opt.BranchName)
 	if err != nil {
@@ -251,6 +297,7 @@ func CreateBranch(ctx *context.APIContext) {
 		} else if release_service.IsErrTagAlreadyExists(err) {
 			ctx.APIError(http.StatusConflict, "The branch with the same tag already exists.")
 		} else if git_model.IsErrBranchAlreadyExists(err) || git.IsErrPushOutOfDate(err) {
+			span.Outcome("refused_branch_exists")
 			ctx.APIError(http.StatusConflict, "The branch already exists.")
 		} else if git_model.IsErrBranchNameConflict(err) {
 			ctx.APIError(http.StatusConflict, "The branch with the same name already exists.")
@@ -265,6 +312,7 @@ func CreateBranch(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.String("branch_commit_sha_after", commit.ID.String()))
 
 	branchProtection, err := git_model.GetFirstMatchProtectedBranchRule(ctx, ctx.Repo.Repository.ID, opt.BranchName)
 	if err != nil {
@@ -314,12 +362,16 @@ func ListBranches(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/BranchList"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListBranches"))
+	defer span.End()
 
 	var totalNumOfBranches int64
 	var apiBranches []*api.Branch
+	otherRepo := 0
 
 	listOptions := utils.GetListOptions(ctx)
 	keyword := ctx.FormString("q")
+	span.LogAPIAttrs(attribute.Bool("repo_is_empty", ctx.Repo.Repository.IsEmpty))
 
 	if !ctx.Repo.Repository.IsEmpty {
 		if ctx.Repo.GitRepo == nil {
@@ -333,6 +385,8 @@ func ListBranches(ctx *context.APIContext) {
 			IsDeletedBranch: optional.Some(false),
 			Keyword:         keyword,
 		}
+		logListPage(ctx, span, branchOpts.ListOptions)
+		span.LogAPIAttrs(attribute.Int64("search_keyword_length", int64(len(branchOpts.Keyword))))
 		var err error
 		totalNumOfBranches, err = db.Count[git_model.Branch](ctx, branchOpts)
 		if err != nil {
@@ -358,9 +412,17 @@ func ListBranches(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		if _, gitBranches, err := ctx.Repo.GitRepo.GetBranchNames(ctx, 0, 1); err != nil {
+			span.Fail(err)
+		} else {
+			span.LogAPIAttrs(attribute.Int64("list_matching_counted", int64(gitBranches)))
+		}
 
 		apiBranches = make([]*api.Branch, 0, len(branches))
 		for i := range branches {
+			if branches[i].RepoID != ctx.Repo.Repository.ID || !strings.Contains(strings.ToLower(branches[i].Name), strings.ToLower(keyword)) {
+				otherRepo++
+			}
 			c, err := ctx.Repo.GitRepo.GetBranchCommit(ctx, branches[i].Name)
 			if err != nil {
 				// Skip if this branch doesn't exist anymore.
@@ -382,6 +444,7 @@ func ListBranches(ctx *context.APIContext) {
 		}
 	}
 
+	logListResult(span, len(apiBranches), totalNumOfBranches, otherRepo)
 	ctx.SetLinkHeader(totalNumOfBranches, listOptions.PageSize)
 	ctx.SetTotalCountHeader(totalNumOfBranches)
 	ctx.JSON(http.StatusOK, apiBranches)
@@ -427,27 +490,49 @@ func UpdateBranch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/conflict"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_update_branch")
+	defer span.End()
 
 	opt := web.GetForm[*api.UpdateBranchRepoOption](ctx)
 
 	branchName := ctx.PathParam("*")
 	repo := ctx.Repo.Repository
+	logRepoGitGate(span, repo)
+	span.LogAPIAttrs(attribute.String("branch_name", branchName), attribute.Bool("force_requested", opt.Force))
 
 	if repo.IsEmpty {
+		span.Outcome("refused_repo_empty")
 		ctx.APIError(http.StatusNotFound, "Git Repository is empty.")
 		return
 	}
 
 	if repo.IsMirror {
+		span.Outcome("refused_repo_mirror")
 		ctx.APIError(http.StatusForbidden, "Git Repository is a mirror.")
 		return
 	}
 
+	if id, err := ctx.Repo.GitRepo.ConvertToGitID(ctx, opt.NewCommitID); err == nil {
+		span.LogAPIAttrs(attribute.String("commit_id_requested", id.String()))
+	}
+	if opt.OldCommitID != "" {
+		if id, err := ctx.Repo.GitRepo.ConvertToGitID(ctx, opt.OldCommitID); err == nil {
+			span.LogAPIAttrs(attribute.String("expected_old_commit_sha", id.String()))
+		}
+	}
+	if before, err := git.GetBranchCommitID(ctx, repo, branchName); err == nil {
+		span.LogAPIAttrs(attribute.String("branch_sha_before", before))
+	}
 	// permission check has been done in api.go
-	if err := repo_service.UpdateBranch(ctx, repo, ctx.Repo.GitRepo, ctx.Doer, branchName, opt.NewCommitID, opt.OldCommitID, opt.Force); err != nil {
+	err := repo_service.UpdateBranch(ctx, repo, ctx.Repo.GitRepo, ctx.Doer, branchName, opt.NewCommitID, opt.OldCommitID, opt.Force)
+	if after, errAfter := git.GetBranchCommitID(ctx, repo, branchName); errAfter == nil {
+		span.LogAPIAttrs(attribute.String("branch_sha_after", after))
+	}
+	if err != nil {
 		var errPushRejected *git.ErrPushRejected
 		switch {
 		case git_model.IsErrBranchNotExist(err):
+			span.Outcome("refused_branch_missing")
 			ctx.APIErrorNotFound()
 		case errors.Is(err, util.ErrInvalidArgument):
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
@@ -500,21 +585,40 @@ func RenameBranch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_rename_branch")
+	defer span.End()
 
 	opt := web.GetForm[*api.RenameBranchRepoOption](ctx)
 
 	oldName := ctx.PathParam("*")
 	repo := ctx.Repo.Repository
+	logRepoGitGate(span, repo)
+	span.LogAPIAttrs(attribute.String("branch_from", oldName), attribute.String("branch_to", opt.Name), attribute.String("default_branch_before", repo.DefaultBranch))
 
 	if repo.IsEmpty {
+		span.Outcome("refused_repo_empty")
 		ctx.APIError(http.StatusNotFound, "Git Repository is empty.")
 		return
 	}
 
 	if repo.IsMirror {
+		span.Outcome("refused_repo_mirror")
 		ctx.APIError(http.StatusForbidden, "Git Repository is a mirror.")
 		return
 	}
+
+	fromExisted, err := git_model.IsBranchExist(ctx, repo.ID, oldName)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	toExisted, err := git_model.IsBranchExist(ctx, repo.ID, opt.Name)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("branch_existed", fromExisted), attribute.Bool("branch_to_existed", toExisted))
+	defer logRenameBranchAfter(ctx, span, oldName, opt.Name)
 
 	msg, err := repo_service.RenameBranch(ctx, repo, ctx.Doer, oldName, opt.Name)
 	if err != nil {
@@ -529,10 +633,12 @@ func RenameBranch(ctx *context.APIContext) {
 		return
 	}
 	if msg == "target_exist" {
+		span.Outcome("refused_target_exists")
 		ctx.APIError(http.StatusUnprocessableEntity, "Cannot rename a branch using the same name or rename to a branch that already exists.")
 		return
 	}
 	if msg == "from_not_exist" {
+		span.Outcome("refused_branch_missing")
 		ctx.APIError(http.StatusNotFound, "Branch doesn't exist.")
 		return
 	}
@@ -568,6 +674,8 @@ func GetBranchProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/BranchProtection"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetBranchProtection"))
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	bpName := ctx.PathParam("*")
@@ -605,6 +713,8 @@ func ListBranchProtections(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/BranchProtectionList"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListBranchProtections"))
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	bps, err := git_model.FindRepoProtectedBranchRules(ctx, repo.ID)
@@ -612,10 +722,20 @@ func ListBranchProtections(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if counted, err := db.GetEngine(ctx).Where("repo_id = ?", repo.ID).Count(new(git_model.ProtectedBranch)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("list_matching_counted", counted))
+	}
+	otherRepo := 0
 	apiBps := make([]*api.BranchProtection, len(bps))
 	for i := range bps {
+		if bps[i].RepoID != repo.ID {
+			otherRepo++
+		}
 		apiBps[i] = convert.ToBranchProtection(ctx, bps[i], repo)
 	}
+	logListResult(span, len(bps), int64(len(bps)), otherRepo)
 
 	ctx.JSON(http.StatusOK, apiBps)
 }
@@ -655,6 +775,8 @@ func CreateBranchProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_branch_protection")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateBranchProtectionOption](ctx)
 	repo := ctx.Repo.Repository
@@ -681,6 +803,8 @@ func CreateBranchProtection(ctx *context.APIContext) {
 	if form.RequiredApprovals > 0 {
 		requiredApprovals = form.RequiredApprovals
 	}
+	span.LogAPIAttrs(attribute.String("protection_rule_requested", ruleName), attribute.Bool("can_push_requested", form.EnablePush),
+		attribute.Int64("required_approvals_requested", form.RequiredApprovals))
 
 	whitelistUsers, err := user_model.GetUserIDsByNames(ctx, form.PushWhitelistUsernames, false)
 	if err != nil {
@@ -836,6 +960,7 @@ func CreateBranchProtection(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logProtectionAfter(span, bp)
 
 	ctx.JSON(http.StatusCreated, convert.ToBranchProtection(ctx, bp, repo))
 }
@@ -878,6 +1003,9 @@ func EditBranchProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_branch_protection")
+	defer span.End()
+
 	form := web.GetForm[*api.EditBranchProtectionOption](ctx)
 	repo := ctx.Repo.Repository
 	bpName := ctx.PathParam("*")
@@ -891,6 +1019,14 @@ func EditBranchProtection(ctx *context.APIContext) {
 		return
 	}
 
+	span.LogAPIAttrs(attribute.String("protection_rule_requested", bpName), attribute.Bool("can_push_before", protectBranch.CanPush),
+		attribute.Int64("required_approvals_before", protectBranch.RequiredApprovals))
+	if form.EnablePush != nil {
+		span.LogAPIAttrs(attribute.Bool("can_push_requested", *form.EnablePush))
+	}
+	if form.RequiredApprovals != nil {
+		span.LogAPIAttrs(attribute.Int64("required_approvals_requested", *form.RequiredApprovals))
+	}
 	if form.EnablePush != nil {
 		if !*form.EnablePush {
 			protectBranch.CanPush = false
@@ -1210,6 +1346,7 @@ func EditBranchProtection(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logProtectionAfter(span, bp)
 
 	ctx.JSON(http.StatusOK, convert.ToBranchProtection(ctx, bp, repo))
 }
@@ -1242,6 +1379,8 @@ func DeleteBranchProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_branch_protection")
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	bpName := ctx.PathParam("*")
@@ -1259,6 +1398,11 @@ func DeleteBranchProtection(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	left, err := git_model.GetProtectedBranchRuleByName(ctx, repo.ID, bpName)
+	if err != nil {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Bool("protection_exists_after", left != nil))
 	audit.Record(ctx, audit_model.RepositoryBranchProtectionRemove, ctx.Repo.Repository, "rule", bp.RuleName)
 
 	ctx.Status(http.StatusNoContent)
@@ -1297,13 +1441,18 @@ func UpdateBranchProtectionPriories(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_update_branch_protection_priories")
+	defer span.End()
+
 	form := web.GetForm[*api.UpdateBranchProtectionPriories](ctx)
 	repo := ctx.Repo.Repository
 
+	span.LogAPIAttrs(attribute.String("protection_ids_requested", joinIDs(form.IDs)))
 	if err := git_model.UpdateProtectBranchPriorities(ctx, repo, form.IDs); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logProtectionOrderAfter(ctx, span, form.IDs)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -1338,8 +1487,19 @@ func MergeUpstream(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "409":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_repo_merge_upstream")
+	defer span.End()
+
 	form := web.GetForm[*api.MergeUpstreamRequest](ctx)
+	span.LogAPIAttrs(attribute.String("branch_name", form.Branch), attribute.Bool("ff_only", form.FfOnly), attribute.Bool("repo_is_fork", ctx.Repo.Repository.IsFork))
+	if before, err := git.GetBranchCommitID(ctx, ctx.Repo.Repository, form.Branch); err == nil {
+		span.LogAPIAttrs(attribute.String("branch_sha_before", before))
+	}
 	mergeStyle, err := repo_service.MergeUpstream(ctx, ctx.Doer, ctx.Repo.Repository, form.Branch, form.FfOnly)
+	if after, errAfter := git.GetBranchCommitID(ctx, ctx.Repo.Repository, form.Branch); errAfter == nil {
+		span.LogAPIAttrs(attribute.String("branch_sha_after", after))
+	}
+	span.LogAPIAttrs(attribute.String("merge_upstream_style", mergeStyle))
 	if err != nil {
 		if errors.Is(err, util.ErrInvalidArgument) {
 			ctx.APIError(http.StatusBadRequest, err.Error())
@@ -1358,4 +1518,53 @@ func MergeUpstream(ctx *context.APIContext) {
 		return
 	}
 	ctx.JSON(http.StatusOK, &api.MergeUpstreamResponse{MergeStyle: mergeStyle})
+}
+
+// logProtectionAfter logs the protection rule as stored after the write.
+func logProtectionAfter(span *utils.APISpan, bp *git_model.ProtectedBranch) {
+	span.LogAPIAttrs(attribute.String("protection_rule_after", bp.RuleName), attribute.Int64("protection_repo_id_after", bp.RepoID),
+		attribute.Bool("can_push_after", bp.CanPush), attribute.Int64("required_approvals_after", bp.RequiredApprovals))
+}
+
+// logRenameBranchAfter counts both names' active branches and reads the default branch back after a rename.
+func logRenameBranchAfter(ctx *context.APIContext, span *utils.APISpan, from, to string) {
+	fromAfter, err := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, from)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	toAfter, err := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, to)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	repo, err := repo_model.GetRepositoryByID(ctx, ctx.Repo.Repository.ID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("branch_from_active_after", util.Iif[int64](fromAfter, 1, 0)), attribute.Int64("branch_to_active_after", util.Iif[int64](toAfter, 1, 0)),
+		attribute.String("default_branch_after", repo.DefaultBranch))
+}
+
+// logProtectionOrderAfter reads the requested rules back from the database: of those in this repository, the ids in stored priority order.
+func logProtectionOrderAfter(ctx *context.APIContext, span *utils.APISpan, requested []int64) {
+	rules, err := git_model.FindRepoProtectedBranchRules(ctx, ctx.Repo.Repository.ID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	priority := make(map[int64]int64, len(rules))
+	for _, r := range rules {
+		priority[r.ID] = r.Priority
+	}
+	inRepo := make([]int64, 0, len(requested))
+	for _, id := range requested {
+		if _, ok := priority[id]; ok {
+			inRepo = append(inRepo, id)
+		}
+	}
+	stored := slices.Clone(inRepo)
+	slices.SortStableFunc(stored, func(a, b int64) int { return cmp.Compare(priority[a], priority[b]) })
+	span.LogAPIAttrs(attribute.String("protection_ids_in_repo", joinIDs(inRepo)), attribute.String("protection_order_after", joinIDs(stored)))
 }

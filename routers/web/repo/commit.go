@@ -17,6 +17,7 @@ import (
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/models/renderhelper"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/base"
 	"gitea.dev/modules/container"
@@ -28,6 +29,7 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/context"
 	git_service "gitea.dev/services/git"
@@ -45,6 +47,9 @@ const (
 
 // RefCommits render commits page
 func RefCommits(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "commits", unit.TypeCode)
+	defer span.End()
+
 	switch {
 	case len(ctx.Repo.TreePath) == 0:
 		Commits(ctx)
@@ -104,6 +109,9 @@ func Commits(ctx *context.Context) {
 
 // Graph render commit graph - show commits from all branches.
 func Graph(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "commit_graph", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.commit_graph")
 	ctx.Data["PageIsCommits"] = true
 	ctx.Data["PageIsViewCode"] = true
@@ -177,6 +185,9 @@ func Graph(ctx *context.Context) {
 
 // SearchCommits render commits filtered by keyword
 func SearchCommits(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "commit_search", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["PageIsCommits"] = true
 	ctx.Data["PageIsViewCode"] = true
 
@@ -209,6 +220,9 @@ func SearchCommits(ctx *context.Context) {
 
 // FileHistory show a file's reversions
 func FileHistory(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "file_history", unit.TypeCode)
+	defer span.End()
+
 	if ctx.Repo.TreePath == "" {
 		Commits(ctx)
 		return
@@ -275,6 +289,9 @@ func LoadBranchesAndTags(ctx *context.Context) {
 
 // Diff show different from current commit to previous commit
 func Diff(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "commit", unit.TypeCode, unit.TypeWiki)
+	defer span.End()
+
 	ctx.Data["PageIsDiff"] = true
 
 	userName := ctx.Repo.Owner.Name
@@ -428,6 +445,9 @@ func Diff(ctx *context.Context) {
 
 // RawDiff dumps diff results of repository in given commit ID to io.Writer
 func RawDiff(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "commit_raw", unit.TypeCode, unit.TypeWiki)
+	defer span.End()
+
 	var gitRepo *git.Repository
 	if ctx.Data["PageIsWiki"] != nil {
 		wikiRepo, err := git.OpenRepository(ctx, ctx.Repo.Repository.WikiStorageRepo())

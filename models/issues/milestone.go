@@ -16,6 +16,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -107,16 +109,45 @@ func (m *Milestone) State() api.StateType {
 
 // NewMilestone creates new milestone of repository.
 func NewMilestone(ctx context.Context, m *Milestone) (err error) {
+	ctx, span := tracer.Start(ctx, "milestone_record_create", trace.WithAttributes(
+		attribute.Int64("repo_id", m.RepoID),
+		attribute.String("milestone_create_mode", "new"),
+		attribute.Int64("milestones_requested", 1),
+		attribute.Int64("milestones_closed_requested", int64(util.Iif(m.IsClosed, 1, 0))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		if err = setRepoMilestoneNums(ctx, span, m.RepoID, false); err != nil {
+			return err
+		}
 		m.Name = strings.TrimSpace(m.Name)
 
 		if err = db.Insert(ctx, m); err != nil {
 			return err
 		}
 
-		_, err = db.Exec(ctx, "UPDATE `repository` SET num_milestones = num_milestones + 1 WHERE id = ?", m.RepoID)
-		return err
+		if _, err = db.Exec(ctx, "UPDATE `repository` SET num_milestones = num_milestones + 1 WHERE id = ?", m.RepoID); err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("milestone_id", m.ID))
+		return setRepoMilestoneNums(ctx, span, m.RepoID, true)
 	})
+}
+
+// setRepoMilestoneNums logs the repository's stored milestone counters before or after a write.
+func setRepoMilestoneNums(ctx context.Context, span trace.Span, repoID int64, after bool) error {
+	nums, err := readInt64Cols(ctx, "repository", repoID, "num_milestones", "num_closed_milestones")
+	if err != nil {
+		return err
+	}
+	if after {
+		span.SetAttributes(attribute.Int64("repo_num_milestones_after", nums[0]), attribute.Int64("repo_num_closed_milestones_after", nums[1]))
+	} else {
+		span.SetAttributes(attribute.Int64("repo_num_milestones_before", nums[0]), attribute.Int64("repo_num_closed_milestones_before", nums[1]))
+	}
+	return nil
 }
 
 // HasMilestoneByRepoID returns if the milestone exists in the repository.
@@ -150,8 +181,29 @@ func GetMilestoneByRepoIDANDName(ctx context.Context, repoID int64, name string)
 }
 
 // UpdateMilestone updates information of given milestone.
-func UpdateMilestone(ctx context.Context, m *Milestone, oldIsClosed bool) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func UpdateMilestone(ctx context.Context, m *Milestone, oldIsClosed bool) (err error) {
+	ctx, span := tracer.Start(ctx, "milestone_record_update", trace.WithAttributes(
+		attribute.Int64("milestone_id", m.ID),
+		attribute.Int64("repo_id", m.RepoID),
+		attribute.Bool("milestone_closed_requested", m.IsClosed),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		var storedClosed bool
+		if _, err := db.GetEngine(ctx).Table("milestone").Where("id = ?", m.ID).Cols("is_closed").Get(&storedClosed); err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Bool("milestone_closed_before", storedClosed))
+		if err := setRepoMilestoneNums(ctx, span, m.RepoID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setRepoMilestoneNums(ctx, span, m.RepoID, true)
+			}
+		}()
 		if m.IsClosed && !oldIsClosed {
 			m.ClosedDateUnix = timeutil.TimeStampNow()
 		}
@@ -180,9 +232,47 @@ func updateMilestone(ctx context.Context, m *Milestone) error {
 }
 
 // UpdateMilestoneCounters calculates NumIssues, NumClosesIssues and Completeness
-func UpdateMilestoneCounters(ctx context.Context, id int64) error {
+func UpdateMilestoneCounters(ctx context.Context, id int64) (err error) {
+	ctx, span := tracer.Start(ctx, "milestone_counters_update", trace.WithAttributes(attribute.Int64("milestone_id", id)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if id <= 0 {
+		outcome = "skipped_no_milestone" // callers pass an issue's unset milestone; no row has id 0 to update
+		return nil
+	}
+
 	e := db.GetEngine(ctx)
-	_, err := e.ID(id).
+	issues, err := countRows(ctx, "issue", "milestone_id = ?", id)
+	if err != nil {
+		return err
+	}
+	closedIssues, err := countRows(ctx, "issue", "milestone_id = ? AND is_closed = ?", id, true)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("milestone_issues_counted", issues), attribute.Int64("milestone_closed_issues_counted", closedIssues))
+	defer func() {
+		if err != nil {
+			return
+		}
+		var stored struct {
+			IsClosed        bool
+			NumIssues       int64
+			NumClosedIssues int64
+			Completeness    int64
+		}
+		if _, err = e.Table("milestone").Where("id = ?", id).Cols("is_closed", "num_issues", "num_closed_issues", "completeness").Get(&stored); err != nil {
+			return
+		}
+		span.SetAttributes(
+			attribute.Bool("milestone_closed_after", stored.IsClosed),
+			attribute.Int64("milestone_num_issues_after", stored.NumIssues),
+			attribute.Int64("milestone_num_closed_issues_after", stored.NumClosedIssues),
+			attribute.Int64("milestone_completeness_after", stored.Completeness),
+		)
+	}()
+
+	_, err = e.ID(id).
 		Cols("num_issues", "num_closed_issues").
 		SetExpr("num_issues", builder.Select("count(*)").From("issue").Where(
 			builder.Eq{"milestone_id": id},
@@ -229,7 +319,29 @@ func ChangeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) (er
 	})
 }
 
-func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) error {
+func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) (err error) {
+	ctx, span := tracer.Start(ctx, "milestone_status_change", trace.WithAttributes(
+		attribute.Int64("milestone_id", m.ID),
+		attribute.Int64("repo_id", m.RepoID),
+		attribute.Bool("milestone_closed_requested", isClosed),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	var storedClosed bool
+	found, err := db.GetEngine(ctx).Table("milestone").Where("id = ? AND repo_id = ?", m.ID, m.RepoID).Cols("is_closed").Get(&storedClosed)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Bool("milestone_found", found), attribute.Bool("milestone_closed_before", storedClosed))
+	if err := setRepoMilestoneNums(ctx, span, m.RepoID, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			err = setRepoMilestoneNums(ctx, span, m.RepoID, true)
+		}
+	}()
+
 	m.IsClosed = isClosed
 	if isClosed {
 		m.ClosedDateUnix = timeutil.TimeStampNow()
@@ -240,6 +352,7 @@ func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) err
 		return err
 	}
 	if count < 1 {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
@@ -251,10 +364,18 @@ func changeMilestoneStatus(ctx context.Context, m *Milestone, isClosed bool) err
 }
 
 // DeleteMilestoneByRepoID deletes a milestone from a repository.
-func DeleteMilestoneByRepoID(ctx context.Context, repoID, id int64) error {
+func DeleteMilestoneByRepoID(ctx context.Context, repoID, id int64) (err error) {
+	ctx, span := tracer.Start(ctx, "milestone_record_delete", trace.WithAttributes(
+		attribute.Int64("milestone_id", id),
+		attribute.Int64("repo_id", repoID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	m, err := GetMilestoneByRepoID(ctx, repoID, id)
 	if err != nil {
 		if IsErrMilestoneNotExist(err) {
+			outcome = "skipped_not_found"
 			return nil
 		}
 		return err
@@ -265,7 +386,11 @@ func DeleteMilestoneByRepoID(ctx context.Context, repoID, id int64) error {
 		return err
 	}
 
+	span.SetAttributes(attribute.Bool("milestone_closed_before", m.IsClosed))
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		if err = setRepoMilestoneNums(ctx, span, repo.ID, false); err != nil {
+			return err
+		}
 		if _, err = db.DeleteByID[Milestone](ctx, m.ID); err != nil {
 			return err
 		}
@@ -290,8 +415,19 @@ func DeleteMilestoneByRepoID(ctx context.Context, repoID, id int64) error {
 			return err
 		}
 
-		_, err = db.Exec(ctx, "UPDATE `issue` SET milestone_id = 0 WHERE milestone_id = ?", m.ID)
-		return err
+		if _, err = db.Exec(ctx, "UPDATE `issue` SET milestone_id = 0 WHERE milestone_id = ?", m.ID); err != nil {
+			return err
+		}
+		milestonesLeft, err := countRows(ctx, "milestone", "id = ?", m.ID)
+		if err != nil {
+			return err
+		}
+		issuesLeft, err := countRows(ctx, "issue", "milestone_id = ?", m.ID)
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("milestones_left", milestonesLeft), attribute.Int64("milestone_issues_left", issuesLeft))
+		return setRepoMilestoneNums(ctx, span, repo.ID, true)
 	})
 }
 
@@ -334,8 +470,28 @@ func InsertMilestones(ctx context.Context, ms ...*Milestone) (err error) {
 	if len(ms) == 0 {
 		return nil
 	}
+	closedRequested := int64(0)
+	for _, m := range ms {
+		closedRequested += int64(util.Iif(m.IsClosed, 1, 0))
+	}
+	ctx, span := tracer.Start(ctx, "milestone_record_create", trace.WithAttributes(
+		attribute.Int64("repo_id", ms[0].RepoID),
+		attribute.String("milestone_create_mode", "migrated"),
+		attribute.Int64("milestones_requested", int64(len(ms))),
+		attribute.Int64("milestones_closed_requested", closedRequested),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setRepoMilestoneNums(ctx, span, ms[0].RepoID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setRepoMilestoneNums(ctx, span, ms[0].RepoID, true)
+			}
+		}()
 		// to return the id, so we should not use batch insert
 		for _, m := range ms {
 			if _, err = db.GetEngine(ctx).NoAutoTime().Insert(m); err != nil {

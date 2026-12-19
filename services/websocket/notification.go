@@ -14,7 +14,7 @@ import (
 const eventNotificationCount = "notification-count" // keep in sync with web_src/js/types.ts
 
 func (n *wsNotifier) NotificationCountChange(ctx context.Context, userID int64) {
-	publishUserEvent(userID, func() []byte { return notificationCountEvent(ctx, userID) })
+	publishUserEvent(ctx, userID, eventNotificationCount, func(ctx context.Context) []byte { return notificationCountEvent(ctx, userID) })
 }
 
 func notificationCountEvent(ctx context.Context, userID int64) []byte {

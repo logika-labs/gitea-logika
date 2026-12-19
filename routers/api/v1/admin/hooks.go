@@ -17,6 +17,8 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	webhook_service "gitea.dev/services/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListHooks list system's webhooks
@@ -48,6 +50,8 @@ func ListHooks(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/HookList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.ListHooks"))
+	defer span.End()
 
 	// for compatibility the default value is true
 	isSystemWebhook := optional.Some(true)
@@ -69,6 +73,17 @@ func ListHooks(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	foreign, outside := 0, 0
+	for _, hook := range sysHooks {
+		if hook.OwnerID != 0 || hook.RepoID != 0 {
+			foreign++
+		}
+		if isSystemWebhook.Has() && hook.IsSystemWebhook != isSystemWebhook.Value() {
+			outside++
+		}
+	}
+	utils.LogListed(ctx, "admin.ListHooks", listOptions, len(sysHooks), total,
+		attribute.Int64("listed_foreign", int64(foreign)), attribute.Int64("listed_outside_filter", int64(outside)))
 	hooks := make([]*api.Hook, len(sysHooks))
 	for i, hook := range sysHooks {
 		h, err := webhook_service.ToHook(setting.AppURL+"/-/admin", hook)
@@ -100,6 +115,8 @@ func GetHook(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/Hook"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.GetHook"))
+	defer span.End()
 
 	hookID := ctx.PathParamInt64("id")
 	hook, err := webhook.GetSystemOrDefaultWebhook(ctx, hookID)
@@ -111,6 +128,7 @@ func GetHook(ctx *context.APIContext) {
 		}
 		return
 	}
+	utils.LogHook(ctx, hook, "")
 	h, err := webhook_service.ToHook("/-/admin/", hook)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -137,6 +155,8 @@ func CreateHook(ctx *context.APIContext) {
 	// responses:
 	//   "201":
 	//     "$ref": "#/responses/Hook"
+	span := utils.StartAPISpan(ctx, "api_admin_create_hook")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateHookOption](ctx)
 
@@ -166,6 +186,8 @@ func EditHook(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/Hook"
+	span := utils.StartAPISpan(ctx, "api_admin_edit_hook")
+	defer span.End()
 
 	form := web.GetForm[*api.EditHookOption](ctx)
 
@@ -191,12 +213,15 @@ func DeleteHook(ctx *context.APIContext) {
 	// responses:
 	//   "204":
 	//     "$ref": "#/responses/empty"
+	span := utils.StartAPISpan(ctx, "api_admin_delete_hook")
+	defer span.End()
 
 	hook, err := webhook.GetSystemOrDefaultWebhook(ctx, ctx.PathParamInt64("id"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	utils.LogHook(ctx, hook, "")
 	if err := webhook.DeleteDefaultSystemWebhook(ctx, hook.ID); err != nil {
 		if errors.Is(err, util.ErrNotExist) {
 			ctx.APIErrorNotFound()

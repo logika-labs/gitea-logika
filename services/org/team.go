@@ -24,6 +24,8 @@ import (
 	"gitea.dev/services/audit"
 	repo_service "gitea.dev/services/repository"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -41,11 +43,26 @@ func recordTeamMemberAudit(ctx context.Context, action audit_model.Action, team 
 // NewTeam creates a record of new team.
 // It's caller's responsibility to assign organization ID.
 func NewTeam(ctx context.Context, t *organization.Team) (err error) {
+	ctx, span := tracer.Start(ctx, "team_create", trace.WithAttributes(
+		attribute.Int64("org_id", t.OrgID),
+		attribute.Int64("access_mode_requested", int64(t.AccessMode)),
+		attribute.Int64("team_units_requested", int64(len(t.Units))),
+		attribute.Bool("team_includes_all_repos", t.IncludesAllRepositories),
+	))
+	outcome := "failed"
+	defer func() {
+		if outcome == "created" {
+			span.SetAttributes(teamStoredAttrs(ctx, t)...)
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
 	if len(t.Name) == 0 {
+		outcome = "refused_empty_name"
 		return util.NewInvalidArgumentErrorf("empty team name")
 	}
 
 	if err = organization.IsUsableTeamName(t.Name); err != nil {
+		outcome = "refused_unusable_name"
 		return err
 	}
 
@@ -54,6 +71,7 @@ func NewTeam(ctx context.Context, t *organization.Team) (err error) {
 		return err
 	}
 	if !has {
+		outcome = "refused_org_not_found"
 		return organization.ErrOrgNotExist{ID: t.OrgID}
 	}
 
@@ -66,6 +84,7 @@ func NewTeam(ctx context.Context, t *organization.Team) (err error) {
 		return err
 	}
 	if has {
+		outcome = "refused_name_taken"
 		return organization.ErrTeamAlreadyExist{OrgID: t.OrgID, Name: t.LowerName}
 	}
 
@@ -101,12 +120,47 @@ func NewTeam(ctx context.Context, t *organization.Team) (err error) {
 
 	recordTeamAudit(ctx, audit_model.OrganizationTeamAdd, t, "team", t.Name)
 
+	outcome = "created"
 	return nil
+}
+
+// teamStoredAttrs reads the team back apart from the write: its stored mode and units, and how many teams of the org share its name.
+func teamStoredAttrs(ctx context.Context, t *organization.Team) []attribute.KeyValue {
+	sameName, _ := db.GetEngine(ctx).Where("org_id = ? AND lower_name = ?", t.OrgID, strings.ToLower(t.Name)).Count(new(organization.Team))
+	units, _ := db.GetEngine(ctx).Where("team_id = ?", t.ID).Count(new(organization.TeamUnit))
+	attrs := []attribute.KeyValue{
+		attribute.Int64("team_id", t.ID),
+		attribute.Int64("teams_with_name_after", sameName),
+		attribute.Int64("team_units_after", units),
+	}
+	stored := &organization.Team{}
+	if has, _ := db.GetEngine(ctx).ID(t.ID).Get(stored); has {
+		attrs = append(attrs, attribute.Int64("team_access_mode_after", int64(stored.AccessMode)))
+	}
+	return attrs
 }
 
 // UpdateTeam updates information of team.
 func UpdateTeam(ctx context.Context, t *organization.Team, authChanged, includeAllChanged bool) (err error) {
+	ctx, span := tracer.Start(ctx, "team_update", trace.WithAttributes(
+		attribute.Int64("org_id", t.OrgID),
+		attribute.Int64("team_id", t.ID),
+		attribute.Bool("team_auth_changed", authChanged),
+		attribute.Int64("access_mode_requested", int64(t.AccessMode)),
+		attribute.Int64("team_units_requested", int64(len(t.Units))),
+	))
+	outcome := "failed"
+	defer func() {
+		if organization.IsErrTeamAlreadyExist(err) {
+			outcome = "refused_name_taken"
+		}
+		if outcome == "updated" {
+			span.SetAttributes(teamStoredAttrs(ctx, t)...)
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
 	if len(t.Name) == 0 {
+		outcome = "refused_empty_name"
 		return util.NewInvalidArgumentErrorf("empty team name")
 	}
 
@@ -178,6 +232,7 @@ func UpdateTeam(ctx context.Context, t *organization.Team, authChanged, includeA
 		return err
 	}
 
+	outcome = "updated"
 	recordTeamAudit(ctx, audit_model.OrganizationTeamUpdate, t, "team", t.Name)
 	if authChanged {
 		recordTeamAudit(ctx, audit_model.OrganizationTeamPermission, t, "team", t.Name, "permission", t.AccessMode.ToString())
@@ -188,7 +243,26 @@ func UpdateTeam(ctx context.Context, t *organization.Team, authChanged, includeA
 
 // DeleteTeam deletes given team.
 // It's caller's responsibility to assign organization ID.
-func DeleteTeam(ctx context.Context, t *organization.Team) error {
+func DeleteTeam(ctx context.Context, t *organization.Team) (err error) {
+	ctx, span := tracer.Start(ctx, "team_delete", trace.WithAttributes(
+		attribute.Int64("org_id", t.OrgID),
+		attribute.Int64("team_id", t.ID),
+		attribute.Bool("team_is_owner_team", t.IsOwnerTeam()),
+	))
+	outcome := "failed"
+	defer func() {
+		if outcome == "deleted" {
+			teamLeft, _ := db.GetEngine(ctx).ID(t.ID).Exist(new(organization.Team))
+			usersLeft, _ := db.GetEngine(ctx).Where("team_id = ?", t.ID).Count(new(organization.TeamUser))
+			reposLeft, _ := db.GetEngine(ctx).Where("team_id = ?", t.ID).Count(new(organization.TeamRepo))
+			span.SetAttributes(
+				attribute.Bool("team_left", teamLeft),
+				attribute.Int64("team_users_left", usersLeft),
+				attribute.Int64("team_repos_left", reposLeft),
+			)
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		if err := t.LoadMembers(ctx); err != nil {
 			return err
@@ -239,18 +313,38 @@ func DeleteTeam(ctx context.Context, t *organization.Team) error {
 
 	recordTeamAudit(ctx, audit_model.OrganizationTeamRemove, t, "team", t.Name)
 
+	outcome = "deleted"
 	return nil
 }
 
 // AddTeamMember adds new membership of given team to given organization,
 // the user will have membership to given organization automatically when needed.
-func AddTeamMember(ctx context.Context, team *organization.Team, user *user_model.User) error {
-	if user_model.IsUserBlockedBy(ctx, user, team.OrgID) {
+func AddTeamMember(ctx context.Context, team *organization.Team, user *user_model.User) (err error) {
+	blocked := user_model.IsUserBlockedBy(ctx, user, team.OrgID)
+	ctx, span := tracer.Start(ctx, "team_member_add", trace.WithAttributes(append(membershipAttrs(ctx, team, user.ID, "before"),
+		attribute.Int64("org_id", team.OrgID),
+		attribute.Int64("team_id", team.ID),
+		attribute.Int64("user_id", user.ID),
+		attribute.Bool("team_is_owner_team", team.IsOwnerTeam()),
+		attribute.Bool("user_blocked_by_org", blocked),
+	)...))
+	outcome := "failed"
+	defer func() {
+		if outcome != "failed" {
+			span.SetAttributes(membershipAttrs(ctx, team, user.ID, "after")...)
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
+	if blocked {
+		outcome = "refused_blocked"
 		return user_model.ErrBlockedUser
 	}
 
 	isAlreadyMember, err := organization.IsTeamMember(ctx, team.OrgID, team.ID, user.ID)
 	if err != nil || isAlreadyMember {
+		if isAlreadyMember {
+			outcome = "skipped_already_member"
+		}
 		return err
 	}
 
@@ -283,6 +377,7 @@ func AddTeamMember(ctx context.Context, team *organization.Team, user *user_mode
 	if err != nil {
 		return err
 	}
+	outcome = util.Iif(isAlreadyMember, "skipped_already_member", "added")
 
 	recordTeamMemberAudit(ctx, audit_model.OrganizationTeamMemberAdd, team, user)
 
@@ -382,12 +477,33 @@ func removeInvalidOrgUser(ctx context.Context, orgID int64, user *user_model.Use
 }
 
 // RemoveTeamMember removes member from given team of given organization.
-func RemoveTeamMember(ctx context.Context, team *organization.Team, user *user_model.User) error {
+func RemoveTeamMember(ctx context.Context, team *organization.Team, user *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "team_member_remove", trace.WithAttributes(append(membershipAttrs(ctx, team, user.ID, "before"),
+		attribute.Int64("org_id", team.OrgID),
+		attribute.Int64("team_id", team.ID),
+		attribute.Int64("user_id", user.ID),
+		attribute.Bool("team_is_owner_team", team.IsOwnerTeam()),
+	)...))
+	outcome := "failed"
+	defer func() {
+		if organization.IsErrLastOrgOwner(err) {
+			outcome = "refused_last_owner"
+		}
+		if outcome != "failed" {
+			span.SetAttributes(membershipAttrs(ctx, team, user.ID, "after")...)
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
+	wasMember, err := organization.IsTeamMember(ctx, team.OrgID, team.ID, user.ID)
+	if err != nil {
+		return err
+	}
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		return removeTeamMember(ctx, team, user)
 	}); err != nil {
 		return err
 	}
+	outcome = util.Iif(wasMember, "removed", "skipped_not_member")
 
 	recordTeamMemberAudit(ctx, audit_model.OrganizationTeamMemberRemove, team, user)
 

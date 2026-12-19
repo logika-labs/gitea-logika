@@ -14,11 +14,14 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	attachment_service "gitea.dev/services/attachment"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetIssueAttachment gets a single attachment of the issue
@@ -56,6 +59,8 @@ func GetIssueAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Attachment"
 	//   "404":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_repo_get_issue_attachment")
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
@@ -99,6 +104,8 @@ func ListIssueAttachments(ctx *context.APIContext) {
 	//     "$ref": "#/responses/AttachmentList"
 	//   "404":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListIssueAttachments"))
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
@@ -162,6 +169,8 @@ func CreateIssueAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_issue_attachment")
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
@@ -184,6 +193,8 @@ func CreateIssueAttachment(ctx *context.APIContext) {
 	if query := ctx.FormString("name"); query != "" {
 		filename = query
 	}
+	span.LogAPIAttrs(attribute.Int64("attachment_size_requested", header.Size), attribute.Int64("attachment_name_length_requested", int64(len(filename))),
+		attribute.Int64("attachment_size_limit", setting.Attachment.MaxSize*1024*1024))
 
 	uploaderFile := attachment_service.NewLimitedUploaderKnownSize(file, header.Size)
 	attachment, err := attachment_service.UploadAttachmentForIssue(ctx, uploaderFile, &repo_model.Attachment{
@@ -194,14 +205,17 @@ func CreateIssueAttachment(ctx *context.APIContext) {
 	})
 	if err != nil {
 		if upload.IsErrFileTypeForbidden(err) {
+			span.Outcome("refused_file_type")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		} else if errors.Is(err, util.ErrContentTooLarge) {
+			span.Outcome("refused_too_large")
 			ctx.APIError(http.StatusRequestEntityTooLarge, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	logAttachmentAfter(ctx, attachment.ID)
 
 	issue.Attachments = append(issue.Attachments, attachment)
 
@@ -258,6 +272,8 @@ func EditIssueAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_issue_attachment")
+	defer span.End()
 
 	attachment := getIssueAttachmentSafeWrite(ctx)
 	if attachment == nil {
@@ -266,18 +282,21 @@ func EditIssueAttachment(ctx *context.APIContext) {
 
 	// do changes to attachment. only meaningful change is name.
 	form := web.GetForm[*api.EditAttachmentOptions](ctx)
+	span.LogAPIAttrs(attribute.Int64("attachment_name_length_requested", int64(len(form.Name))))
 	if form.Name != "" {
 		attachment.Name = form.Name
 	}
 
 	if err := attachment_service.UpdateAttachment(ctx, setting.Attachment.AllowedTypes, attachment); err != nil {
 		if upload.IsErrFileTypeForbidden(err) {
+			span.Outcome("refused_file_type")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logAttachmentAfter(ctx, attachment.ID)
 
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attachment))
 }
@@ -319,6 +338,8 @@ func DeleteIssueAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_issue_attachment")
+	defer span.End()
 
 	attachment := getIssueAttachmentSafeWrite(ctx)
 	if attachment == nil {
@@ -329,6 +350,7 @@ func DeleteIssueAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logAttachmentAfter(ctx, attachment.ID)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -352,6 +374,7 @@ func getIssueAttachmentSafeRead(ctx *context.APIContext, issue *issues_model.Iss
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	logAttachmentFound(ctx, attachment)
 	if !attachmentBelongsToRepoOrIssue(ctx, attachment, issue) {
 		return nil
 	}
@@ -359,8 +382,10 @@ func getIssueAttachmentSafeRead(ctx *context.APIContext, issue *issues_model.Iss
 }
 
 func canUserWriteIssueAttachment(ctx *context.APIContext, issue *issues_model.Issue) bool {
+	logActorRepoAccess(ctx)
 	canEditIssue := ctx.IsSigned && (ctx.Doer.ID == issue.PosterID || ctx.IsUserRepoAdmin() || ctx.IsUserSiteAdmin() || ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull))
 	if !canEditIssue {
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_edit_issue")
 		ctx.APIError(http.StatusForbidden, "user should have permission to write issue")
 		return false
 	}
@@ -371,17 +396,42 @@ func canUserWriteIssueAttachment(ctx *context.APIContext, issue *issues_model.Is
 func attachmentBelongsToRepoOrIssue(ctx *context.APIContext, attachment *repo_model.Attachment, issue *issues_model.Issue) bool {
 	if attachment.RepoID != ctx.Repo.Repository.ID {
 		log.Debug("Requested attachment[%d] does not belong to repo[%-v].", attachment.ID, ctx.Repo.Repository)
+		utils.CurrentAPISpan(ctx).Outcome("refused_attachment_other_repo")
 		ctx.APIErrorNotFound("no such attachment in repo")
 		return false
 	}
 	if attachment.IssueID == 0 || attachment.CommentID != 0 {
 		log.Debug("Requested attachment[%d] is not an issue attachment.", attachment.ID)
+		utils.CurrentAPISpan(ctx).Outcome("refused_attachment_not_on_issue")
 		ctx.APIErrorNotFound("no such attachment in issue")
 		return false
 	} else if issue != nil && attachment.IssueID != issue.ID {
 		log.Debug("Requested attachment[%d] does not belong to issue[%d, #%d].", attachment.ID, issue.ID, issue.Index)
+		utils.CurrentAPISpan(ctx).Outcome("refused_attachment_other_issue")
 		ctx.APIErrorNotFound("no such attachment in issue")
 		return false
 	}
 	return true
+}
+
+// logAttachmentFound logs the attachment as found, before the handler judges where it belongs.
+func logAttachmentFound(ctx *context.APIContext, a *repo_model.Attachment) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("attachment_id", a.ID), attribute.Int64("attachment_repo_id", a.RepoID),
+		attribute.Int64("attachment_issue_id", a.IssueID), attribute.Int64("attachment_comment_id", a.CommentID),
+		attribute.Int64("attachment_uploader_id", a.UploaderID), attribute.Int64("attachment_name_length_before", int64(len(a.Name))))
+}
+
+// logAttachmentAfter reads the attachment back as stored after the write.
+func logAttachmentAfter(ctx *context.APIContext, id int64) {
+	a, err := repo_model.GetAttachmentByID(ctx, id)
+	if err != nil && !repo_model.IsErrAttachmentNotExist(err) {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("attachment_exists_after", err == nil))
+	if err == nil {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("attachment_repo_id_after", a.RepoID), attribute.Int64("attachment_issue_id_after", a.IssueID),
+			attribute.Int64("attachment_comment_id_after", a.CommentID), attribute.Int64("attachment_uploader_id_after", a.UploaderID),
+			attribute.Int64("attachment_size_after", a.Size), attribute.Int64("attachment_name_length_after", int64(len(a.Name))))
+	}
 }

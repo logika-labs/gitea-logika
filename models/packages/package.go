@@ -11,6 +11,8 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -200,7 +202,18 @@ type Package struct {
 }
 
 // TryInsertPackage inserts a package. If a package exists already, ErrDuplicatePackage is returned
-func TryInsertPackage(ctx context.Context, p *Package) (*Package, error) {
+func TryInsertPackage(ctx context.Context, p *Package) (_ *Package, err error) {
+	ctx, span := tracer.Start(ctx, "package_insert", trace.WithAttributes(
+		attribute.Int64("owner_id", p.OwnerID),
+		attribute.String("package_type", string(p.Type)),
+		attribute.String("package_name", p.Name),
+		attribute.String("package_lower_name", p.LowerName),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.Int64("package_id", p.ID))
+		endSpan(span, err, outcome)
+	}()
 	e := db.GetEngine(ctx)
 
 	existing := &Package{}
@@ -214,23 +227,45 @@ func TryInsertPackage(ctx context.Context, p *Package) (*Package, error) {
 		return nil, err
 	}
 	if has {
+		outcome = "skipped_duplicate"
+		span.SetAttributes(attribute.Int64("package_existing_id", existing.ID))
 		return existing, ErrDuplicatePackage
 	}
 	if _, err = e.Insert(p); err != nil {
 		return nil, err
 	}
+	outcome = "inserted"
 	return p, nil
 }
 
 // DeletePackageByID deletes a package by id
-func DeletePackageByID(ctx context.Context, packageID int64) error {
-	_, err := db.GetEngine(ctx).ID(packageID).Delete(&Package{})
-	return err
+func DeletePackageByID(ctx context.Context, packageID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "package_delete", trace.WithAttributes(attribute.Int64("package_id", packageID)))
+	defer func() { endSpan(span, err, "done") }()
+	deleted, err := db.GetEngine(ctx).ID(packageID).Delete(&Package{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("package_rows_deleted", deleted))
+	return setCount(ctx, span, "package_versions_remaining", "package_version", "package_id = ?", packageID)
 }
 
 // SetRepositoryLink sets the linked repository
-func SetRepositoryLink(ctx context.Context, packageID, repoID int64) error {
-	_, err := db.GetEngine(ctx).ID(packageID).Cols("repo_id").Update(&Package{RepoID: repoID})
+func SetRepositoryLink(ctx context.Context, packageID, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "package_repo_link", trace.WithAttributes(
+		attribute.Int64("package_id", packageID),
+		attribute.Int64("repo_id", repoID),
+	))
+	defer func() { endSpan(span, err, "done") }()
+	var owners struct {
+		PackageOwnerID int64
+		RepoOwnerID    int64
+	}
+	if _, err := db.GetEngine(ctx).SQL("SELECT (SELECT owner_id FROM package WHERE id = ?) AS package_owner_id, (SELECT owner_id FROM repository WHERE id = ?) AS repo_owner_id", packageID, repoID).Get(&owners); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("package_owner_id", owners.PackageOwnerID), attribute.Int64("repo_owner_id", owners.RepoOwnerID))
+	_, err = db.GetEngine(ctx).ID(packageID).Cols("repo_id").Update(&Package{RepoID: repoID})
 	return err
 }
 

@@ -9,6 +9,7 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	files_service "gitea.dev/services/repository/files"
@@ -16,6 +17,9 @@ import (
 
 // UploadFileToServer upload file to server file dir not git
 func UploadFileToServer(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "upload_temp_file")
+	defer span.End()
+
 	file, header, err := ctx.Req.FormFile("file")
 	if err != nil {
 		ctx.ServerError("FormFile", err)
@@ -54,6 +58,9 @@ func UploadFileToServer(ctx *context.Context) {
 
 // RemoveUploadFileFromServer remove file from server file dir
 func RemoveUploadFileFromServer(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "remove_temp_file")
+	defer span.End()
+
 	fileUUID := ctx.FormString("file")
 	if err := repo_model.DeleteUploadByUUID(ctx, fileUUID); err != nil {
 		ctx.ServerError("DeleteUploadByUUID", err)

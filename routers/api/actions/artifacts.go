@@ -85,6 +85,8 @@ import (
 	web_types "gitea.dev/modules/web/types"
 	actions_service "gitea.dev/services/actions"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const artifactRouteBase = "/_apis/pipelines/workflows/{run_id}/artifacts"
@@ -97,6 +99,8 @@ type ArtifactContext struct {
 	*context.Base
 
 	ActionTask *actions.ActionTask
+
+	op *artifactOp // the handler's unit of work, nil outside one
 }
 
 func init() {
@@ -142,11 +146,21 @@ func ArtifactContexter() func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			ctx := newArtifactContext(resp, req)
+			op := ctx.startArtifactOp("artifact_auth")
+			ended := false
+			endAuth := func() {
+				if !ended {
+					ended = true
+					op.end()
+				}
+			}
+			defer endAuth()
 
 			// action task call server api with Bearer ACTIONS_RUNTIME_TOKEN
 			// we should verify the ACTIONS_RUNTIME_TOKEN
 			authHeader := req.Header.Get("Authorization")
 			if len(authHeader) == 0 || !strings.HasPrefix(authHeader, "Bearer ") {
+				ctx.artifactOutcome("refused_bad_header")
 				ctx.HTTPError(http.StatusUnauthorized, "Bad authorization header")
 				return
 			}
@@ -156,36 +170,50 @@ func ArtifactContexter() func(next http.Handler) http.Handler {
 
 			var task *actions.ActionTask
 			if err == nil {
+				ctx.setArtifactAttrs(attribute.String("artifact_auth_kind", "jwt"))
 				task, err = actions.GetTaskByID(req.Context(), tID)
 				if err != nil {
+					ctx.failArtifact(err)
 					log.Error("Error runner api getting task by ID: %v", err)
 					ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task by ID")
 					return
 				}
-				if task.Status != actions.StatusRunning {
-					log.Error("Error runner api getting task: task is not running")
-					ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task: task is not running")
-					return
-				}
 			} else {
+				ctx.setArtifactAttrs(attribute.String("artifact_auth_kind", "task_token"))
 				// Old runner uses GITEA_TOKEN to authenticate
 				authToken := strings.TrimPrefix(authHeader, "Bearer ")
 
 				task, err = actions.GetRunningTaskByToken(req.Context(), authToken)
 				if err != nil {
+					if errors.Is(err, util.ErrNotExist) {
+						ctx.artifactOutcome("refused_unknown_token")
+					} else {
+						ctx.failArtifact(err)
+					}
 					log.Error("Error runner api getting task: %v", err)
 					ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task")
 					return
 				}
 			}
+			ctx.setArtifactAttrs(attribute.Int64("task_id", task.ID), attribute.String("task_status", task.Status.String()))
+			if task.Status != actions.StatusRunning {
+				ctx.artifactOutcome("refused_task_not_running")
+				log.Error("Error runner api getting task: task is not running")
+				ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task: task is not running")
+				return
+			}
 
 			if err := task.LoadJob(req.Context()); err != nil {
+				ctx.failArtifact(err)
 				log.Error("Error runner api getting job: %v", err)
 				ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting job")
 				return
 			}
 
 			ctx.ActionTask = task
+			ctx.setArtifactAttrs(attribute.Int64("task_run_id", task.Job.RunID), attribute.Int64("task_run_attempt_id", task.Job.RunAttemptID))
+			ctx.artifactOutcome("granted")
+			endAuth()
 			next.ServeHTTP(ctx.Resp, ctx.Req)
 		})
 	}
@@ -215,6 +243,7 @@ type getUploadArtifactResponse struct {
 
 // getUploadArtifactURL generates a URL for uploading an artifact
 func (ar artifactRoutes) getUploadArtifactURL(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_upload_prepare", attribute.String("artifact_api", "v3")).end()
 	_, runID, ok := validateRunID(ctx)
 	if !ok {
 		return
@@ -222,10 +251,12 @@ func (ar artifactRoutes) getUploadArtifactURL(ctx *ArtifactContext) {
 
 	var req getUploadArtifactRequest
 	if err := json.NewDecoder(ctx.Req.Body).Decode(&req); err != nil {
+		ctx.artifactOutcome("refused_invalid_body")
 		log.Error("Error decode request body: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error decode request body")
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int("artifact_name_length", len(req.Name)), attribute.Int64("artifact_retention_days", req.RetentionDays))
 
 	// set retention days
 	retentionQuery := ""
@@ -239,10 +270,12 @@ func (ar artifactRoutes) getUploadArtifactURL(ctx *ArtifactContext) {
 		FileContainerResourceURL: ar.buildArtifactURL(ctx, runID, artifactHash, "upload"+retentionQuery),
 	}
 	log.Debug("[artifact] get upload url: %s", resp.FileContainerResourceURL)
+	ctx.artifactOutcome("done")
 	ctx.JSON(http.StatusOK, resp)
 }
 
 func (ar artifactRoutes) uploadArtifact(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_upload_chunk", attribute.String("artifact_api", "v3"), attribute.Int64("chunk_content_length", ctx.Req.ContentLength)).end()
 	task, runID, ok := validateRunID(ctx)
 	if !ok {
 		return
@@ -259,16 +292,21 @@ func (ar artifactRoutes) uploadArtifact(ctx *ArtifactContext) {
 	}
 	artifact, err := actions.CreateArtifact(ctx, task, artifactName, artifactPath, expiry)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error create or get artifact: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error create or get artifact")
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int64("artifact_id", artifact.ID), attribute.Int64("artifact_run_id", artifact.RunID), attribute.Int64("artifact_file_size_declared", fileRealTotalSize))
 
 	// save chunk to storage, if success, return chunks total size
 	// if artifact is not gzip when uploading, chunksTotalSize ==  fileRealTotalSize
 	// if artifact is gzip when uploading, chunksTotalSize <  fileRealTotalSize
 	chunksTotalSize, err := saveUploadChunkV3GetTotalSize(ar.fs, ctx, artifact, runID)
 	if err != nil {
+		if ctx.op != nil && ctx.op.outcome == "" {
+			ctx.failArtifact(err)
+		}
 		log.Error("Error save upload chunk: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error save upload chunk")
 		return
@@ -283,6 +321,7 @@ func (ar artifactRoutes) uploadArtifact(ctx *ArtifactContext) {
 		artifact.FileCompressedSize = chunksTotalSize
 		artifact.ContentEncodingOrType = util.Iif(ctx.Req.Header.Get("Content-Encoding") == actions.ContentEncodingV3Gzip, actions.ContentEncodingV3Gzip, "") // other values could be served as a v4 Content-Type
 		if err := actions.UpdateArtifact(ctx, artifact, "file_size", "file_compressed_size", "content_encoding"); err != nil {
+			ctx.failArtifact(err)
 			log.Error("Error update artifact: %v", err)
 			ctx.HTTPError(http.StatusInternalServerError, "Error update artifact")
 			return
@@ -291,6 +330,8 @@ func (ar artifactRoutes) uploadArtifact(ctx *ArtifactContext) {
 			artifact.ID, artifact.FileSize, artifact.FileCompressedSize)
 	}
 
+	ctx.setArtifactAttrs(attribute.Int64("artifact_file_size", artifact.FileSize), attribute.Int64("artifact_chunks_total_size", chunksTotalSize))
+	ctx.artifactOutcome("done")
 	ctx.JSON(http.StatusOK, map[string]string{
 		"message": "success",
 	})
@@ -299,21 +340,25 @@ func (ar artifactRoutes) uploadArtifact(ctx *ArtifactContext) {
 // confirmUploadArtifact confirm upload artifact.
 // if all chunks are uploaded, merge them to one file.
 func (ar artifactRoutes) confirmUploadArtifact(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_finalize", attribute.String("artifact_api", "v3")).end()
 	_, runID, ok := validateRunID(ctx)
 	if !ok {
 		return
 	}
 	artifactName := ctx.Req.URL.Query().Get("artifactName")
 	if artifactName == "" {
+		ctx.artifactOutcome("refused_empty_name")
 		log.Error("Error artifact name is empty")
 		ctx.HTTPError(http.StatusBadRequest, "Error artifact name is empty")
 		return
 	}
 	if err := mergeChunksForRun(ctx, ar.fs, runID, ctx.ActionTask.Job.RunAttemptID, artifactName); err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error merge chunks: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error merge chunks")
 		return
 	}
+	ctx.artifactOutcome("done")
 	ctx.JSON(http.StatusOK, map[string]string{
 		"message": "success",
 	})
@@ -331,6 +376,7 @@ type (
 )
 
 func (ar artifactRoutes) listArtifacts(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_list", attribute.String("artifact_api", "v3")).end()
 	task, runID, ok := validateRunID(ctx)
 	if !ok {
 		return
@@ -346,11 +392,14 @@ func (ar artifactRoutes) listArtifacts(ctx *ArtifactContext) {
 		Status:        actions.ArtifactStatusUploadConfirmed,
 	})
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error getting artifacts: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, err.Error())
 		return
 	}
+	ctx.setArtifactAttrs(listedArtifactAttrs(artifacts, runID, attemptIDs)...)
 	if len(artifacts) == 0 {
+		ctx.artifactOutcome("not_found")
 		log.Debug("[artifact] handleListArtifacts, no artifacts")
 		ctx.HTTPError(http.StatusNotFound)
 		return
@@ -380,6 +429,8 @@ func (ar artifactRoutes) listArtifacts(ctx *ArtifactContext) {
 		Count: int64(len(items)),
 		Value: items,
 	}
+	ctx.setArtifactAttrs(attribute.Int("artifacts_listed", len(items)))
+	ctx.artifactOutcome("done")
 	ctx.JSON(http.StatusOK, respData)
 }
 
@@ -396,6 +447,7 @@ type (
 
 // getDownloadArtifactURL generates download url for each artifact
 func (ar artifactRoutes) getDownloadArtifactURL(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_download", attribute.String("artifact_api", "v3"), attribute.String("artifact_download_step", "url")).end()
 	task, runID, ok := validateRunID(ctx)
 	if !ok {
 		return
@@ -418,17 +470,23 @@ func (ar artifactRoutes) getDownloadArtifactURL(ctx *ArtifactContext) {
 		Status:        actions.ArtifactStatusUploadConfirmed,
 	})
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error getting artifacts: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, err.Error())
 		return
 	}
+	ctx.setArtifactAttrs(listedArtifactAttrs(artifacts, runID, attemptIDs)...)
+	ctx.setArtifactAttrs(attribute.String("artifact_name", itemPath))
 	if len(artifacts) == 0 {
+		ctx.artifactOutcome("not_found")
 		log.Debug("[artifact] getDownloadArtifactURL, no artifacts")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
 
+	ctx.setArtifactAttrs(attribute.String("artifact_name_found", artifacts[0].ArtifactName))
 	if itemPath != artifacts[0].ArtifactName {
+		ctx.artifactOutcome("refused_name_mismatch")
 		log.Error("Error mismatch artifact name, itemPath: %v, artifact: %v", itemPath, artifacts[0].ArtifactName)
 		ctx.HTTPError(http.StatusBadRequest, "Error mismatch artifact name")
 		return
@@ -460,11 +518,13 @@ func (ar artifactRoutes) getDownloadArtifactURL(ctx *ArtifactContext) {
 	respData := downloadArtifactResponse{
 		Value: items,
 	}
+	ctx.artifactOutcome("done")
 	ctx.JSON(http.StatusOK, respData)
 }
 
 // downloadArtifact downloads artifact content
 func (ar artifactRoutes) downloadArtifact(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_download", attribute.String("artifact_api", "v3"), attribute.String("artifact_download_step", "content")).end()
 	task, runID, ok := validateRunID(ctx)
 	if !ok {
 		return
@@ -473,16 +533,20 @@ func (ar artifactRoutes) downloadArtifact(ctx *ArtifactContext) {
 	artifactID := ctx.PathParamInt64("artifact_id")
 	artifact, exist, err := db.GetByID[actions.ActionArtifact](ctx, artifactID)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error getting artifact: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !exist {
+		ctx.artifactOutcome("not_found")
 		log.Error("artifact with ID %d does not exist", artifactID)
 		ctx.HTTPError(http.StatusNotFound, fmt.Sprintf("artifact with ID %d does not exist", artifactID))
 		return
 	}
+	ctx.setArtifactAttrs(servedArtifactAttrs(artifact)...)
 	if artifact.RunID != runID {
+		ctx.artifactOutcome("refused_run_mismatch")
 		log.Error("Error mismatch runID and artifactID, task: %v, artifact: %v", runID, artifactID)
 		ctx.HTTPError(http.StatusBadRequest)
 		return
@@ -494,12 +558,14 @@ func (ar artifactRoutes) downloadArtifact(ctx *ArtifactContext) {
 			return
 		}
 		if !slices.Contains(attemptIDs, artifact.RunAttemptID) {
+			ctx.artifactOutcome("refused_attempt_not_readable")
 			log.Error("Error artifact %d belongs to run attempt %d, which the task cannot read: %v", artifactID, artifact.RunAttemptID, attemptIDs)
 			ctx.HTTPError(http.StatusBadRequest)
 			return
 		}
 	}
 	if artifact.Status != actions.ArtifactStatusUploadConfirmed {
+		ctx.artifactOutcome("not_found")
 		log.Error("Error artifact not found: %s", artifact.Status.ToString())
 		ctx.HTTPError(http.StatusNotFound, "Error artifact not found")
 		return
@@ -507,6 +573,7 @@ func (ar artifactRoutes) downloadArtifact(ctx *ArtifactContext) {
 
 	fd, err := ar.fs.Open(artifact.StoragePath)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error opening file: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, err.Error())
 		return
@@ -518,8 +585,33 @@ func (ar artifactRoutes) downloadArtifact(ctx *ArtifactContext) {
 		ctx.Resp.Header().Set("Content-Encoding", "gzip")
 	}
 	log.Debug("[artifact] downloadArtifact, name: %s, path: %s, storage: %s, size: %d", artifact.ArtifactName, artifact.ArtifactPath, artifact.StoragePath, artifact.FileSize)
+	ctx.artifactOutcome("done")
 	ctx.ServeContent(fd, context.ServeHeaderOptions{
 		Filename:     artifact.ArtifactName,
 		LastModified: artifact.CreatedUnix.AsLocalTime(),
 	})
+}
+
+// servedArtifactAttrs are the values a download decides on: whose run and attempt the artifact is and its state.
+func servedArtifactAttrs(artifact *actions.ActionArtifact) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.Int64("artifact_id", artifact.ID),
+		attribute.Int64("artifact_run_id", artifact.RunID),
+		attribute.Int64("artifact_run_attempt_id", artifact.RunAttemptID),
+		attribute.Int("artifact_status_code", int(artifact.Status)),
+	}
+}
+
+// listedArtifactAttrs counts what a lookup found, and how much of it lies outside the run and attempts the task may read.
+func listedArtifactAttrs(artifacts []*actions.ActionArtifact, runID int64, attemptIDs []int64) []attribute.KeyValue {
+	outside := 0
+	for _, a := range artifacts {
+		if a.RunID != runID || !slices.Contains(attemptIDs, a.RunAttemptID) {
+			outside++
+		}
+	}
+	return []attribute.KeyValue{
+		attribute.Int("artifacts_found", len(artifacts)),
+		attribute.Int("artifacts_found_outside_scope", outside),
+	}
 }

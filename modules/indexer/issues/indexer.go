@@ -5,6 +5,7 @@ package issues
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime/pprof"
@@ -15,6 +16,7 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/indexer"
+	indexer_internal "gitea.dev/modules/indexer/internal"
 	"gitea.dev/modules/indexer/issues/bleve"
 	"gitea.dev/modules/indexer/issues/db"
 	"gitea.dev/modules/indexer/issues/elasticsearch"
@@ -26,7 +28,14 @@ import (
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/indexer/issues")
 
 // IndexerMetadata is used to send data to the queue, so it contains only the ids.
 // It may look weird, because it has to be compatible with the old queue data format.
@@ -166,6 +175,26 @@ func InitIssueIndexer(syncReindex bool) {
 func getIssueIndexerQueueHandler(ctx context.Context) func(items ...*IndexerMetadata) []*IndexerMetadata {
 	return func(items ...*IndexerMetadata) []*IndexerMetadata {
 		var unhandled []*IndexerMetadata
+		var indexed, removed int64
+		var errs []error
+
+		_, span := tracer.Start(ctx, "issue_indexer", trace.WithNewRoot(), trace.WithAttributes(
+			attribute.String("index_backend", setting.Indexer.IssueType),
+			attribute.Int64("index_batch_items", int64(len(items))),
+		))
+		defer func() {
+			span.SetAttributes(
+				attribute.Int64("index_batch_indexed", indexed),
+				attribute.Int64("index_batch_removed", removed),
+				attribute.Int64("index_batch_failed", int64(len(errs))),
+				attribute.Int64("index_batch_requeued", int64(len(unhandled))),
+			)
+			if err := errors.Join(errs...); err != nil {
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+			}
+			span.End()
+		}()
 
 		indexer := *globalIndexer.Load()
 		for _, item := range items {
@@ -173,28 +202,37 @@ func getIssueIndexerQueueHandler(ctx context.Context) func(items ...*IndexerMeta
 			if item.IsDelete {
 				if err := indexer.Delete(ctx, item.IDs...); err != nil {
 					log.Error("Issue indexer handler: failed to from index: %v Error: %v", item.IDs, err)
+					errs = append(errs, fmt.Errorf("delete issues %v: %w", item.IDs, err))
 					unhandled = append(unhandled, item)
+					continue
 				}
+				removed++
 				continue
 			}
 			data, existed, err := getIssueIndexerData(ctx, item.ID)
 			if err != nil {
 				log.Error("Issue indexer handler: failed to get issue data of %d: %v", item.ID, err)
+				errs = append(errs, fmt.Errorf("load issue %d: %w", item.ID, err))
 				unhandled = append(unhandled, item)
 				continue
 			}
 			if !existed {
 				if err := indexer.Delete(ctx, item.ID); err != nil {
 					log.Error("Issue indexer handler: failed to delete issue %d from index: %v", item.ID, err)
+					errs = append(errs, fmt.Errorf("delete issue %d: %w", item.ID, err))
 					unhandled = append(unhandled, item)
+					continue
 				}
+				removed++
 				continue
 			}
 			if err := indexer.Index(ctx, data); err != nil {
 				log.Error("Issue indexer handler: failed to index issue %d: %v", item.ID, err)
+				errs = append(errs, fmt.Errorf("index issue %d: %w", item.ID, err))
 				unhandled = append(unhandled, item)
 				continue
 			}
+			indexed++
 		}
 
 		return unhandled
@@ -211,7 +249,31 @@ func populateIssueIndexer(ctx context.Context) {
 	}
 }
 
-func PopulateIssueIndexer(ctx context.Context) error {
+func PopulateIssueIndexer(ctx context.Context) (err error) {
+	var queued int64
+	var pageErrs []error
+	ctx, span := tracer.Start(ctx, "issue_indexer_populate")
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("index_populate_repos_queued", queued),
+			attribute.Int64("index_populate_pages_failed", int64(len(pageErrs))),
+		)
+		outcome := "done"
+		if err != nil {
+			outcome = util.Iif(ctx.Err() != nil, "shutdown", "failed")
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		failure := err
+		if outcome == "shutdown" {
+			failure = nil
+		}
+		// skipped pages fail the span but not the caller, which never saw them before
+		if spanErr := errors.Join(failure, errors.Join(pageErrs...)); spanErr != nil {
+			span.RecordError(spanErr)
+			span.SetStatus(codes.Error, spanErr.Error())
+		}
+		span.End()
+	}()
 	for page := 1; ; page++ {
 		select {
 		case <-ctx.Done():
@@ -226,6 +288,7 @@ func PopulateIssueIndexer(ctx context.Context) error {
 		})
 		if err != nil {
 			log.Error("SearchRepositoryByName: %v", err)
+			pageErrs = append(pageErrs, fmt.Errorf("page %d: %w", page, err))
 			continue
 		}
 		if len(repos) == 0 {
@@ -237,6 +300,7 @@ func PopulateIssueIndexer(ctx context.Context) error {
 			if err := updateRepoIndexer(ctx, repo.ID); err != nil {
 				return fmt.Errorf("populate issue indexer for repo %d: %v", repo.ID, err)
 			}
+			queued++
 		}
 	}
 }
@@ -282,8 +346,9 @@ const (
 )
 
 // SearchIssues search issues by options.
-func SearchIssues(ctx context.Context, opts *SearchOptions) ([]int64, int64, error) {
+func SearchIssues(ctx context.Context, opts *SearchOptions) (_ []int64, _ int64, err error) {
 	ix := *globalIndexer.Load()
+	backend := setting.Indexer.IssueType
 
 	if opts.Keyword == "" || opts.IsKeywordNumeric() {
 		// This is a conservative shortcut.
@@ -293,12 +358,42 @@ func SearchIssues(ctx context.Context, opts *SearchOptions) ([]int64, int64, err
 		// Even worse, the external indexer like elastic search may not be available for a while,
 		// and the user may not be able to list issues completely until it is available again.
 		ix = db.GetIndexer()
+		backend = "db"
 	}
+
+	pageSize := int64(-1)
+	if opts.Paginator != nil && !opts.Paginator.IsListAll() {
+		pageSize = int64(opts.Paginator.PageSize)
+	}
+	actorID, actorIsAdmin, inRequest := indexer_internal.SignedUser(ctx)
+	ctx, span := tracer.Start(ctx, "issue_search", trace.WithAttributes(
+		attribute.Int64("actor_id", actorID),
+		attribute.Bool("actor_is_admin", actorIsAdmin),
+		attribute.Bool("search_for_request", inRequest),
+		attribute.String("index_backend", setting.Indexer.IssueType),
+		attribute.String("search_backend", backend),
+		attribute.Int64("search_keyword_length", int64(len(opts.Keyword))),
+		attribute.Bool("search_keyword_numeric", opts.IsKeywordNumeric()),
+		attribute.Int64("search_repo_count", int64(len(opts.RepoIDs))),
+		attribute.Bool("search_all_public", opts.AllPublic),
+		attribute.Int64("search_page_size", pageSize),
+	))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	result, err := ix.Search(ctx, opts)
 	if err != nil {
 		return nil, 0, err
 	}
+	span.SetAttributes(
+		attribute.Int64("search_hits", int64(len(result.Hits))),
+		attribute.Int64("search_total", result.Total),
+	)
 	return SearchResultToIDSlice(result), result.Total, nil
 }
 

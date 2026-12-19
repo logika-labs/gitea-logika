@@ -24,11 +24,14 @@ import (
 	"gitea.dev/modules/updatechecker"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	"gitea.dev/services/cron"
 	"gitea.dev/services/forms"
 	release_service "gitea.dev/services/release"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -159,7 +162,18 @@ func DashboardPost(ctx *context.Context) {
 	updateSystemStatus()
 	ctx.Data["SysStatus"] = sysStatus
 
-	// Run operation.
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "run_operation"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.String("admin_operation", form.Op),
+	)
+	defer op.End()
+	if form.Op == "" {
+		op.Outcome("skipped_no_operation")
+	} else {
+		op.Outcome("done")
+	}
 	if form.Op != "" {
 		switch form.Op {
 		case "sync_repo_branches":
@@ -182,6 +196,7 @@ func DashboardPost(ctx *context.Context) {
 				go task.RunWithUser(ctx.Doer, nil)
 				ctx.Flash.Success(ctx.Tr("admin.dashboard.task.started", ctx.Tr("admin.dashboard."+form.Op)))
 			} else {
+				op.Outcome("refused_unknown_operation")
 				ctx.Flash.Error(ctx.Tr("admin.dashboard.task.unknown", form.Op))
 			}
 		}
@@ -240,7 +255,17 @@ func SelfCheckPost(ctx *context.Context) {
 	var problems []string
 	frontendAppURL := ctx.FormString("location_origin") + setting.AppSubURL + "/"
 	ctxAppURL := httplib.GuessCurrentAppURL(ctx)
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "self_check"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.String("self_check_frontend_url", frontendAppURL),
+		attribute.String("self_check_guessed_url", ctxAppURL),
+	)
+	defer op.End()
+	op.Outcome("done")
 	if !strings.HasPrefix(ctxAppURL, frontendAppURL) {
+		op.Outcome("found_origin_mismatch")
 		problems = append(problems, ctx.Locale.TrString("admin.self_check.location_origin_mismatch", frontendAppURL, ctxAppURL))
 	}
 	ctx.JSON(http.StatusOK, map[string]any{"problems": problems})

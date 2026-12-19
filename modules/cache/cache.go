@@ -4,6 +4,7 @@
 package cache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,10 @@ import (
 	"gitea.dev/modules/util"
 
 	_ "gitea.com/go-chi/cache/memcache" //nolint:depguard // memcache plugin for cache, it is required for config "ADAPTER=memcache"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var defaultCache StringCache
@@ -117,7 +122,13 @@ func Remove(key string) {
 	if defaultCache == nil {
 		return
 	}
-	_ = defaultCache.Delete(key)
+	if err := defaultCache.Delete(key); err != nil {
+		// the stale value stays served until it expires
+		_, span := tracer.Start(context.Background(), "cache_backend_error", trace.WithAttributes(attribute.String("cache_op", "remove")))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		span.End()
+	}
 }
 
 // SafeCacheKey returns a cache-safe key for the input string

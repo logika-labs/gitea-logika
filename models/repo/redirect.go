@@ -11,6 +11,8 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -64,25 +66,63 @@ func LookupRedirect(ctx context.Context, ownerID int64, repoName string) (int64,
 }
 
 // NewRedirect create a new repo redirect
-func NewRedirect(ctx context.Context, ownerID, repoID int64, oldRepoName, newRepoName string) error {
+func NewRedirect(ctx context.Context, ownerID, repoID int64, oldRepoName, newRepoName string) (err error) {
 	oldRepoName = strings.ToLower(oldRepoName)
 	newRepoName = strings.ToLower(newRepoName)
+	ctx, span := tracer.Start(ctx, "repo_redirect_create", trace.WithAttributes(
+		attribute.Int64("owner_id", ownerID),
+		attribute.Int64("repo_id", repoID),
+		attribute.Bool("repo_name_changed", oldRepoName != newRepoName),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("redirect_old_name_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_redirect` WHERE owner_id = ? AND lower_name = ?", ownerID, oldRepoName)),
+				attribute.Int64("redirect_repo_id_after", countSQL(ctx, "SELECT redirect_repo_id FROM `repo_redirect` WHERE owner_id = ? AND lower_name = ?", ownerID, oldRepoName)),
+				attribute.Int64("redirect_new_name_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_redirect` WHERE owner_id = ? AND lower_name = ?", ownerID, newRepoName)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
 
-	if err := DeleteRedirect(ctx, ownerID, newRepoName); err != nil {
+	if err = DeleteRedirect(ctx, ownerID, newRepoName); err != nil {
 		return err
 	}
 
-	return db.Insert(ctx, &Redirect{
+	if err = db.Insert(ctx, &Redirect{
 		OwnerID:        ownerID,
 		LowerName:      oldRepoName,
 		RedirectRepoID: repoID,
-	})
+	}); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 // DeleteRedirect delete any redirect from the specified repo name to
 // anything else
-func DeleteRedirect(ctx context.Context, ownerID int64, repoName string) error {
+func DeleteRedirect(ctx context.Context, ownerID int64, repoName string) (err error) {
 	repoName = strings.ToLower(repoName)
-	_, err := db.GetEngine(ctx).Delete(&Redirect{OwnerID: ownerID, LowerName: repoName})
-	return err
+	ctx, span := tracer.Start(ctx, "repo_redirect_delete", trace.WithAttributes(
+		attribute.Int64("owner_id", ownerID),
+		attribute.Int64("redirect_name_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `repo_redirect` WHERE owner_id = ? AND lower_name = ?", ownerID, repoName)),
+		attribute.Int64("redirect_rows_total_before", countSQL(ctx, "SELECT COUNT(*) FROM `repo_redirect`")),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("redirect_name_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_redirect` WHERE owner_id = ? AND lower_name = ?", ownerID, repoName)),
+				attribute.Int64("redirect_rows_total_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_redirect`")),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).Delete(&Redirect{OwnerID: ownerID, LowerName: repoName}); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }

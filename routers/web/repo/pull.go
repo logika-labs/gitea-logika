@@ -38,6 +38,7 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/utils"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared_user "gitea.dev/routers/web/shared/user"
 	actions_service "gitea.dev/services/actions"
 	asymkey_service "gitea.dev/services/asymkey"
@@ -52,6 +53,9 @@ import (
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -142,6 +146,8 @@ func getPullInfo(ctx *context.Context) (issue *issues_model.Issue, ok bool) {
 		ctx.ServerError("LoadPullRequest", err)
 		return nil, false
 	}
+	setIssueSpanAttrs(ctx, issue)
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("pull_id", issue.PullRequest.ID), attribute.Bool("pr_has_merged", issue.PullRequest.HasMerged))
 
 	if err = issue.PullRequest.LoadHeadRepo(ctx); err != nil {
 		ctx.ServerError("LoadHeadRepo", err)
@@ -602,6 +608,9 @@ type pullCommitList struct {
 
 // GetPullCommits get all commits for given pull request
 func GetPullCommits(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_commits_list", unit.TypePullRequests)
+	defer span.End()
+
 	issue, ok := getPullInfo(ctx)
 	if !ok {
 		return
@@ -631,6 +640,9 @@ func GetPullCommits(ctx *context.Context) {
 
 // ViewPullCommits show commits for a pull request
 func ViewPullCommits(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_commits", unit.TypePullRequests)
+	defer span.End()
+
 	ctx.Data["PageIsPullList"] = true
 	ctx.Data["PageIsPullCommits"] = true
 
@@ -948,51 +960,69 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 }
 
 func ViewPullFilesForSingleCommit(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_files_commit", unit.TypePullRequests)
+	defer span.End()
+
 	// it doesn't support showing files from mergebase to the special commit
 	// otherwise it will be ambiguous
 	viewPullFiles(ctx, "", ctx.PathParam("sha"))
 }
 
 func ViewPullFilesForRange(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_files_range", unit.TypePullRequests)
+	defer span.End()
+
 	viewPullFiles(ctx, ctx.PathParam("shaFrom"), ctx.PathParam("shaTo"))
 }
 
 func ViewPullFilesForAllCommitsOfPr(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_files", unit.TypePullRequests)
+	defer span.End()
+
 	viewPullFiles(ctx, "", "")
 }
 
 // UpdatePullRequest merge PR's baseBranch into headBranch
 func UpdatePullRequest(ctx *context.Context) {
+	span := startPullUpdate(ctx, "update_branch")
+	defer span.End()
 	issue, ok := getPullInfo(ctx)
 	if !ok {
 		return
 	}
 	if issue.IsClosed {
+		span.Refuse("closed")
 		ctx.NotFound(nil)
 		return
 	}
 	if issue.PullRequest.HasMerged {
+		span.Refuse("has_merged")
 		ctx.NotFound(nil)
 		return
 	}
 
 	if err := issue.PullRequest.LoadBaseRepo(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadBaseRepo", err)
 		return
 	}
 	if err := issue.PullRequest.LoadHeadRepo(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadHeadRepo", err)
 		return
 	}
 
 	userUpdateStyles, err := pull_service.CheckUserAllowedToUpdate(ctx, issue.PullRequest, ctx.Doer)
 	if err != nil {
+		span.Fail(err)
 		ctx.ServerError("IsUserAllowedToMerge", err)
 		return
 	}
 
 	rebase := ctx.FormString("style", string(userUpdateStyles.DefaultUpdateStyle)) == string(repo_model.UpdateStyleRebase)
+	span.Span.SetAttributes(attribute.Bool("update_by_rebase", rebase))
 	if (rebase && !userUpdateStyles.RebaseAllowed) || (!rebase && !userUpdateStyles.MergeAllowed) {
+		span.Refuse("update_not_allowed")
 		ctx.JSONError(ctx.Tr("repo.pulls.update_not_allowed"))
 		return
 	}
@@ -1008,9 +1038,11 @@ func UpdatePullRequest(ctx *context.Context) {
 				"Details": utils.EscapeFlashErrorString(conflictError.StdErr) + "\n" + utils.EscapeFlashErrorString(conflictError.StdOut),
 			})
 			if err != nil {
+				span.Fail(err)
 				ctx.ServerError("UpdatePullRequest.HTMLString", err)
 				return
 			}
+			span.Refuse("merge_conflict")
 			ctx.JSONError(flashError)
 			return
 		} else if conflictError, ok := err.(pull_service.ErrRebaseConflicts); ok {
@@ -1020,12 +1052,15 @@ func UpdatePullRequest(ctx *context.Context) {
 				"Details": utils.EscapeFlashErrorString(conflictError.StdErr) + "\n" + utils.EscapeFlashErrorString(conflictError.StdOut),
 			})
 			if err != nil {
+				span.Fail(err)
 				ctx.ServerError("UpdatePullRequest.HTMLString", err)
 				return
 			}
+			span.Refuse("rebase_conflict")
 			ctx.JSONError(flashError)
 			return
 		}
+		span.Fail(err)
 		log.Error("Update pull request failed: %v", err)
 		ctx.JSONError("Unable to update pull request")
 		return
@@ -1039,7 +1074,14 @@ func UpdatePullRequest(ctx *context.Context) {
 
 // MergePullRequest response for merging pull request
 func MergePullRequest(ctx *context.Context) {
+	span := startPullMerge(ctx, "merge")
+	defer span.End()
 	form := web.GetForm[*forms.MergePullRequestForm](ctx)
+	span.Span.SetAttributes(
+		attribute.String("merge_style_requested", form.Do),
+		attribute.Bool("force_merge_requested", form.ForceMerge),
+		attribute.Bool("merge_when_checks_succeed", form.MergeWhenChecksSucceed),
+	)
 	issue, ok := getPullInfo(ctx)
 	if !ok {
 		return
@@ -1061,6 +1103,7 @@ func MergePullRequest(ctx *context.Context) {
 
 	// start with merging by checking
 	if err := pull_service.CheckPullMergeable(ctx, ctx.Doer, &ctx.Repo.Permission, pr, mergeCheckType, repo_model.MergeStyle(form.Do), form.ForceMerge); err != nil {
+		span.Refuse(mergeRefusalReason(err))
 		switch {
 		case errors.Is(err, pull_service.ErrIsClosed):
 			if issue.IsPull {
@@ -1085,6 +1128,7 @@ func MergePullRequest(ctx *context.Context) {
 		case errors.Is(err, pull_service.ErrDependenciesLeft):
 			ctx.JSONError(ctx.Tr("repo.issues.dependency.pr_close_blocked"))
 		default:
+			span.Fail(err)
 			ctx.ServerError("WebCheck", err)
 		}
 
@@ -1096,16 +1140,21 @@ func MergePullRequest(ctx *context.Context) {
 		if err := pull_service.MergedManually(ctx, pr, ctx.Doer, ctx.Repo.GitRepo, form.MergeCommitID); err != nil {
 			switch {
 			case pull_service.IsErrInvalidMergeStyle(err):
+				span.Refuse("invalid_merge_style")
 				ctx.JSONError(ctx.Tr("repo.pulls.invalid_merge_option"))
 			case errors.Is(err, util.ErrInvalidArgument):
+				span.Refuse("wrong_commit_id")
 				ctx.JSONError(ctx.Tr("repo.pulls.wrong_commit_id"))
 			default:
+				span.Fail(err)
 				ctx.ServerError("MergedManually", err)
 			}
 
 			return
 		}
 
+		span.Outcome("marked_manually_merged")
+		logPullMergedAfter(ctx, pr.ID)
 		ctx.JSONRedirect(issue.Link())
 		return
 	}
@@ -1115,6 +1164,7 @@ func MergePullRequest(ctx *context.Context) {
 		var err error
 		message, _, err = pull_service.GetDefaultMergeMessage(ctx, ctx.Repo.GitRepo, pr, repo_model.MergeStyle(form.Do))
 		if err != nil {
+			span.Fail(err)
 			ctx.ServerError("GetDefaultMergeMessage", err)
 			return
 		}
@@ -1135,9 +1185,11 @@ func MergePullRequest(ctx *context.Context) {
 		// schedule auto merge
 		scheduled, err := automerge.ScheduleAutoMerge(ctx, ctx.Doer, pr, repo_model.MergeStyle(form.Do), message, deleteBranchAfterMerge)
 		if err != nil {
+			span.Fail(err)
 			ctx.ServerError("ScheduleAutoMerge", err)
 			return
 		} else if scheduled {
+			span.Outcome("auto_merge_scheduled")
 			// nothing more to do ...
 			ctx.Flash.Success(ctx.Tr("repo.pulls.auto_merge_newly_scheduled"))
 			ctx.JSONRedirect(fmt.Sprintf("%s/pulls/%d", ctx.Repo.RepoLink, pr.Index))
@@ -1146,6 +1198,7 @@ func MergePullRequest(ctx *context.Context) {
 	}
 
 	if err := pull_service.Merge(ctx, pr.ID, ctx.Doer, repo_model.MergeStyle(form.Do), form.HeadCommitID, message, false); err != nil {
+		span.Refuse(mergeRefusalReason(err))
 		if pull_service.IsErrInvalidMergeStyle(err) {
 			ctx.JSONError(ctx.Tr("repo.pulls.invalid_merge_option"))
 		} else if conflictError, ok := err.(pull_service.ErrMergeConflicts); ok {
@@ -1155,6 +1208,7 @@ func MergePullRequest(ctx *context.Context) {
 				"Details": utils.EscapeFlashErrorString(conflictError.StdErr) + "\n" + utils.EscapeFlashErrorString(conflictError.StdOut),
 			})
 			if err != nil {
+				span.Fail(err)
 				ctx.ServerError("MergePullRequest.HTMLString", err)
 				return
 			}
@@ -1167,6 +1221,7 @@ func MergePullRequest(ctx *context.Context) {
 				"Details": utils.EscapeFlashErrorString(conflictError.StdErr) + "\n" + utils.EscapeFlashErrorString(conflictError.StdOut),
 			})
 			if err != nil {
+				span.Fail(err)
 				ctx.ServerError("MergePullRequest.HTMLString", err)
 				return
 			}
@@ -1196,6 +1251,7 @@ func MergePullRequest(ctx *context.Context) {
 					"Details": utils.EscapeFlashErrorString(pushrejErr.Message),
 				})
 				if err != nil {
+					span.Fail(err)
 					ctx.ServerError("MergePullRequest.HTMLString", err)
 					return
 				}
@@ -1203,20 +1259,25 @@ func MergePullRequest(ctx *context.Context) {
 			}
 			ctx.JSONRedirect(issue.Link())
 		} else {
+			span.Fail(err)
 			ctx.ServerError("Merge", err)
 		}
 		return
 	}
 	log.Trace("Pull request merged: %d", pr.ID)
+	span.Outcome("merged")
+	logPullMergedAfter(ctx, pr.ID)
 
 	// FIXME: calling it here is wrong.
 	// 1. the ctx might have been canceled ("Merge" might take a very long time and the user closes their browser)
 	// 2. it is inconsistent with API/AutoMerge which all miss the call
 	if err := stopTimerIfAvailable(ctx, ctx.Doer, issue); err != nil {
+		span.Fail(err)
 		ctx.ServerError("stopTimerIfAvailable", err)
 		return
 	}
 
+	span.Span.SetAttributes(attribute.Bool("delete_branch_requested", deleteBranchAfterMerge))
 	if deleteBranchAfterMerge {
 		deleteBranchAfterMergeAndFlashMessage(ctx, pr.ID)
 		if ctx.Written() {
@@ -1229,23 +1290,30 @@ func MergePullRequest(ctx *context.Context) {
 func deleteBranchAfterMergeAndFlashMessage(ctx *context.Context, prID int64) {
 	var fullBranchName string
 	err := repo_service.DeleteBranchAfterMerge(ctx, ctx.Doer, prID, &fullBranchName)
+	span := trace.SpanFromContext(ctx)
 	if errors.Is(err, util.ErrPermissionDenied) || errors.Is(err, util.ErrNotExist) {
 		// no need to show error to end users if no permission or branch not exist
+		span.SetAttributes(attribute.String("branch_delete_result", util.Iif(errors.Is(err, util.ErrNotExist), "skipped_not_found", "skipped_no_permission")))
 		log.Debug("DeleteBranchAfterMerge (ignore unnecessary error): %v", err)
 		return
 	} else if errTr := util.ErrorAsTranslatable(err); errTr != nil {
+		span.SetAttributes(attribute.String("branch_delete_result", "refused"))
 		ctx.Flash.Error(errTr.Translate(ctx.Locale))
 		return
 	} else if err == nil {
+		span.SetAttributes(attribute.String("branch_delete_result", "deleted"))
 		ctx.Flash.Success(ctx.Tr("repo.branch.deletion_success", fullBranchName))
 		return
 	}
 	// catch unknown errors
+	span.SetAttributes(attribute.String("branch_delete_result", "failed"))
 	ctx.ServerError("DeleteBranchAfterMerge", err)
 }
 
 // CancelAutoMergePullRequest cancels a scheduled pr
 func CancelAutoMergePullRequest(ctx *context.Context) {
+	span := startPullMerge(ctx, "cancel_auto_merge")
+	defer span.End()
 	issue, ok := getPullInfo(ctx)
 	if !ok {
 		return
@@ -1253,21 +1321,26 @@ func CancelAutoMergePullRequest(ctx *context.Context) {
 
 	exist, autoMerge, err := pull_model.GetScheduledMergeByPullID(ctx, issue.PullRequest.ID)
 	if err != nil {
+		span.Fail(err)
 		ctx.ServerError("GetScheduledMergeByPullID", err)
 		return
 	}
 	if !exist {
+		span.Refuse("not_scheduled")
 		ctx.NotFound(nil)
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("auto_merge_doer_id", autoMerge.DoerID))
 
 	if ctx.Doer.ID != autoMerge.DoerID {
 		allowed, err := pull_service.IsUserAllowedToMerge(ctx, issue.PullRequest, ctx.Repo.Permission, ctx.Doer)
 		if err != nil {
+			span.Fail(err)
 			ctx.ServerError("IsUserAllowedToMerge", err)
 			return
 		}
 		if !allowed {
+			span.Refuse("no_permission")
 			ctx.HTTPError(http.StatusForbidden, "user has no permission to cancel the scheduled auto merge")
 			return
 		}
@@ -1275,13 +1348,16 @@ func CancelAutoMergePullRequest(ctx *context.Context) {
 
 	if err := automerge.RemoveScheduledAutoMerge(ctx, ctx.Doer, issue.PullRequest); err != nil {
 		if db.IsErrNotExist(err) {
+			span.Refuse("not_scheduled")
 			ctx.Flash.Error(ctx.Tr("repo.pulls.auto_merge_not_scheduled"))
 			ctx.Redirect(fmt.Sprintf("%s/pulls/%d", ctx.Repo.RepoLink, issue.Index))
 			return
 		}
+		span.Fail(err)
 		ctx.ServerError("RemoveScheduledAutoMerge", err)
 		return
 	}
+	span.Outcome("auto_merge_cancelled")
 	ctx.Flash.Success(ctx.Tr("repo.pulls.auto_merge_canceled_schedule"))
 	ctx.Redirect(fmt.Sprintf("%s/pulls/%d", ctx.Repo.RepoLink, issue.Index))
 }
@@ -1296,6 +1372,9 @@ func stopTimerIfAvailable(ctx *context.Context, user *user_model.User, issue *is
 }
 
 func PullsNewRedirect(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_new_redirect", unit.TypePullRequests)
+	defer span.End()
+
 	branchName := ctx.PathParam("*")
 	baseRepo, headRepo := ctx.Repo.Repository, ctx.Repo.Repository
 	if headRepo.IsFork {
@@ -1313,16 +1392,28 @@ func PullsNewRedirect(ctx *context.Context) {
 
 // CompareAndPullRequestPost response for creating pull request
 func CompareAndPullRequestPost(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "pull_create",
+		attribute.Bool("repo_is_archived", ctx.Repo.Repository.IsArchived),
+		attribute.Int64("unit_access_mode", repotrace.UnitMode(ctx, unit.TypePullRequests)),
+		attribute.Int64("projects_unit_access_mode", repotrace.UnitMode(ctx, unit.TypeProjects)),
+	)
+	defer span.End()
 	form := web.GetForm[*forms.CreateIssueForm](ctx)
 	repo := ctx.Repo.Repository
 	comparePageInfo := newComparePageInfo()
 	err := comparePageInfo.parseCompareInfo(ctx, ctx.PathParam("*"))
 	if err != nil {
+		if errorUnwrapsForUser(err) {
+			span.Refuse("compare_invalid")
+		} else {
+			span.Fail(err)
+		}
 		ctx.JSONErrorAuto(err)
 		return
 	}
 	ci := comparePageInfo.compareInfo
 	if ci.CompareBase == "" {
+		span.Refuse("no_common_history")
 		ctx.JSONError(ctx.Tr("repo.pulls.no_common_history"))
 		return
 	}
@@ -1339,6 +1430,7 @@ func CompareAndPullRequestPost(ctx *context.Context) {
 	}
 
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
@@ -1346,10 +1438,12 @@ func CompareAndPullRequestPost(ctx *context.Context) {
 	// Check if a pull request already exists with the same head and base branch.
 	pr, err := issues_model.GetUnmergedPullRequest(ctx, ci.HeadRepo.ID, repo.ID, ci.HeadRef.ShortName(), ci.BaseRef.ShortName(), issues_model.PullRequestFlowGithub)
 	if err != nil && !issues_model.IsErrPullRequestNotExist(err) {
+		span.Fail(err)
 		ctx.ServerError("GetUnmergedPullRequest", err)
 		return
 	}
 	if pr != nil {
+		span.Refuse("already_exists")
 		ctx.JSONError(ctx.Tr("repo.pulls.new.already_existed"))
 		return
 	}
@@ -1397,6 +1491,7 @@ func CompareAndPullRequestPost(ctx *context.Context) {
 	}
 	if err := pull_service.NewPullRequest(ctx, prOpts); err != nil {
 		var pushrejErr *git.ErrPushRejected
+		span.Refuse("not_created")
 		switch {
 		case repo_model.IsErrUserDoesNotHaveAccessToRepo(err):
 			ctx.HTTPError(http.StatusBadRequest, "UserDoesNotHaveAccessToRepo", err.Error())
@@ -1412,6 +1507,7 @@ func CompareAndPullRequestPost(ctx *context.Context) {
 				"Details": utils.EscapeFlashErrorString(pushrejErr.Message),
 			})
 			if err != nil {
+				span.Fail(err)
 				ctx.ServerError("CompareAndPullRequest.HTMLString", err)
 				return
 			}
@@ -1439,6 +1535,7 @@ func CompareAndPullRequestPost(ctx *context.Context) {
 		default:
 			// It's an unexpected error.
 			// If it happens, we should add another case to handle it.
+			span.Fail(err)
 			log.Error("Unexpected error of NewPullRequest: %T %s", err, err)
 			ctx.ServerError("CompareAndPullRequest", err)
 		}
@@ -1446,12 +1543,20 @@ func CompareAndPullRequestPost(ctx *context.Context) {
 	}
 
 	log.Trace("Pull request created: %d/%d", repo.ID, pullIssue.ID)
+	span.Span.SetAttributes(
+		attribute.Int64("issue_id", pullIssue.ID),
+		attribute.Int64("issue_poster_id", pullIssue.PosterID),
+		attribute.Int64("issue_repo_id", pullIssue.RepoID),
+		attribute.Int64("pull_head_repo_id", pullRequest.HeadRepoID),
+	)
 	ctx.JSONRedirect(pullIssue.Link())
 }
 
 // CleanUpPullRequest responses for delete merged branch when PR has been merged
 // Used by "DeleteBranchLink" for "delete branch" button
 func CleanUpPullRequest(ctx *context.Context) {
+	span := startPullUpdate(ctx, "delete_branch")
+	defer span.End()
 	issue, ok := getPullInfo(ctx)
 	if !ok {
 		return
@@ -1465,11 +1570,17 @@ func CleanUpPullRequest(ctx *context.Context) {
 
 // DownloadPullDiff render a pull's raw diff
 func DownloadPullDiff(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_diff", unit.TypePullRequests)
+	defer span.End()
+
 	DownloadPullDiffOrPatch(ctx, false)
 }
 
 // DownloadPullPatch render a pull's raw patch
 func DownloadPullPatch(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_patch", unit.TypePullRequests)
+	defer span.End()
+
 	DownloadPullDiffOrPatch(ctx, true)
 }
 
@@ -1495,29 +1606,36 @@ func DownloadPullDiffOrPatch(ctx *context.Context, patch bool) {
 
 // UpdatePullRequestTarget change pull request's target branch
 func UpdatePullRequestTarget(ctx *context.Context) {
+	span := startPullUpdate(ctx, "target_branch")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
 	}
 	pr := issue.PullRequest
 	if !issue.IsPull {
+		span.Refuse("not_a_pull")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
 
 	if !ctx.IsSigned || (!issue.IsPoster(ctx.Doer.ID) && !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)) {
+		span.Refuse("not_poster_or_writer")
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	targetBranch := ctx.FormTrim("target_branch")
+	span.Span.SetAttributes(attribute.String("branch_name", targetBranch))
 	if len(targetBranch) == 0 {
+		span.Refuse("empty_target")
 		ctx.HTTPError(http.StatusNoContent)
 		return
 	}
 
 	if err := pull_service.ChangeTargetBranch(ctx, pr, ctx.Doer, targetBranch); err != nil {
 		var prExistsErr issues_model.ErrPullRequestAlreadyExists
+		span.Refuse("target_change_refused")
 		switch {
 		case git_model.IsErrBranchNotExist(err):
 			errorMessage := ctx.Tr("form.target_branch_not_exist")
@@ -1561,6 +1679,7 @@ func UpdatePullRequestTarget(ctx *context.Context) {
 				"user_error": errorMessage,
 			})
 		default:
+			span.Fail(err)
 			ctx.ServerError("UpdatePullRequestTarget", err)
 		}
 		return
@@ -1574,6 +1693,8 @@ func UpdatePullRequestTarget(ctx *context.Context) {
 
 // SetAllowEdits allow edits from maintainers to PRs
 func SetAllowEdits(ctx *context.Context) {
+	span := startPullUpdate(ctx, "allow_edits")
+	defer span.End()
 	form := web.GetForm[*forms.UpdateAllowEditsForm](ctx)
 
 	pr, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
@@ -1581,16 +1702,25 @@ func SetAllowEdits(ctx *context.Context) {
 		if issues_model.IsErrPullRequestNotExist(err) {
 			ctx.NotFound(err)
 		} else {
+			span.Fail(err)
 			ctx.ServerError("GetPullRequestByIndex", err)
 		}
 		return
 	}
+	if err := pr.LoadIssue(ctx); err != nil {
+		span.Fail(err)
+		ctx.ServerError("LoadIssue", err)
+		return
+	}
+	setIssueSpanAttrs(ctx, pr.Issue)
 
 	if err := pull_service.SetAllowEdits(ctx, ctx.Doer, pr, form.AllowMaintainerEdit); err != nil {
 		if errors.Is(err, pull_service.ErrUserHasNoPermissionForAction) {
+			span.Refuse("not_poster_with_head_write")
 			ctx.HTTPError(http.StatusForbidden)
 			return
 		}
+		span.Fail(err)
 		ctx.ServerError("SetAllowEdits", err)
 		return
 	}

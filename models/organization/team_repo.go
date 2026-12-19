@@ -10,6 +10,8 @@ import (
 	"gitea.dev/models/perm"
 	"gitea.dev/models/unit"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -32,21 +34,47 @@ func HasTeamRepo(ctx context.Context, orgID, teamID, repoID int64) bool {
 }
 
 // AddTeamRepo adds a repo for an organization's team
-func AddTeamRepo(ctx context.Context, orgID, teamID, repoID int64) error {
-	_, err := db.GetEngine(ctx).Insert(&TeamRepo{
+func AddTeamRepo(ctx context.Context, orgID, teamID, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "team_repo_add", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("team_id", teamID),
+		attribute.Int64("repo_id", repoID),
+	))
+	defer func() { endSpan(span, err) }()
+	if _, err = db.GetEngine(ctx).Insert(&TeamRepo{
 		OrgID:  orgID,
 		TeamID: teamID,
 		RepoID: repoID,
-	})
+	}); err != nil {
+		return err
+	}
+	team, err := GetTeamByID(ctx, teamID)
+	if err != nil {
+		return err
+	}
+	rows, err := db.GetEngine(ctx).Where(builder.Eq{"team_id": teamID, "repo_id": repoID}).Count(new(TeamRepo))
+	span.SetAttributes(
+		attribute.Int64("team_org_id", team.OrgID),
+		attribute.Int64("team_repo_rows_after", rows),
+	)
 	return err
 }
 
 // RemoveTeamRepo remove repository from team
-func RemoveTeamRepo(ctx context.Context, teamID, repoID int64) error {
-	_, err := db.DeleteByBean(ctx, &TeamRepo{
+func RemoveTeamRepo(ctx context.Context, teamID, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "team_repo_remove", trace.WithAttributes(
+		attribute.Int64("team_id", teamID),
+		attribute.Int64("repo_id", repoID),
+	))
+	defer func() { endSpan(span, err) }()
+	if _, err = db.DeleteByBean(ctx, &TeamRepo{
 		TeamID: teamID,
 		RepoID: repoID,
-	})
+	}); err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where(builder.Eq{"team_id": teamID, "repo_id": repoID}).Count(new(TeamRepo))
+	span.SetAttributes(attribute.Int64("team_repo_rows_left", left))
 	return err
 }
 

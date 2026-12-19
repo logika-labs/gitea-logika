@@ -25,6 +25,8 @@ import (
 	notify_service "gitea.dev/services/notify"
 	packages_service "gitea.dev/services/packages"
 	rpm_service "gitea.dev/services/packages/rpm"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -34,6 +36,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 
 // https://dnf.readthedocs.io/en/latest/conf_ref.html
 func GetRepositoryConfig(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRpm).End()
 	group := ctx.PathParam("group")
 
 	var groupParts []string
@@ -53,6 +56,7 @@ gpgkey=`+url+`/repository.key`)
 
 // Gets or creates the PGP public key used to sign repository metadata files
 func GetRepositoryKey(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRpm).End()
 	_, pub, err := rpm_service.GetOrCreateKeyPair(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -66,6 +70,7 @@ func GetRepositoryKey(ctx *context.Context) {
 }
 
 func CheckRepositoryFileExistence(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRpm).End()
 	pv, err := rpm_service.GetOrCreateRepositoryVersion(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -91,6 +96,7 @@ func CheckRepositoryFileExistence(ctx *context.Context) {
 
 // Gets a pre-generated repository metadata file
 func GetRepositoryFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRpm).End()
 	pv, err := rpm_service.GetOrCreateRepositoryVersion(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -119,6 +125,7 @@ func GetRepositoryFile(ctx *context.Context) {
 }
 
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeRpm).End()
 	upload, needToClose, err := ctx.UploadStream()
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -134,6 +141,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	if setting.Packages.DefaultRPMSignEnabled || ctx.FormBool("sign") {
 		priv, _, err := rpm_service.GetOrCreateKeyPair(ctx, ctx.Package.Owner.ID)
@@ -219,13 +227,14 @@ func UploadPackageFile(ctx *context.Context) {
 }
 
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeRpm).End()
 	name := ctx.PathParam("name")
 	version := ctx.PathParam("version")
 	architecture := ctx.PathParam("architecture")
 	group := ctx.PathParam("group")
 
 	openForDownload := func(filename string) (io.ReadSeekCloser, *url.URL, *packages_model.PackageFile, error) {
-		return packages_service.OpenFileForDownloadByPackageNameAndVersion(
+		s, u, pf, err := packages_service.OpenFileForDownloadByPackageNameAndVersion(
 			ctx,
 			&packages_service.PackageInfo{
 				Owner:       ctx.Package.Owner,
@@ -239,6 +248,8 @@ func DownloadPackageFile(ctx *context.Context) {
 			},
 			ctx.Req.Method,
 		)
+		helper.LogPackageLookup(ctx, ctx.Package.Owner.ID, 0, group, filename, util.Iif(err == nil, 1, 0)) // the path's own file name is ignored
+		return s, u, pf, err
 	}
 
 	s, u, pf, err := openForDownload(fmt.Sprintf("%s-%s.%s.rpm", name, version, architecture))
@@ -257,6 +268,7 @@ func DownloadPackageFile(ctx *context.Context) {
 }
 
 func DeletePackageFile(webctx *context.Context) {
+	defer helper.StartPackageOp(webctx, "package_api_delete", packages_model.TypeRpm).End()
 	group := webctx.PathParam("group")
 	name := webctx.PathParam("name")
 	version := webctx.PathParam("version")
@@ -329,6 +341,7 @@ func DeletePackageFile(webctx *context.Context) {
 
 // UploadErrata handles uploading errata information for a package version
 func UploadErrata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeRpm).End()
 	name := ctx.PathParam("name")
 	version := ctx.PathParam("version")
 	group := ctx.PathParam("group")

@@ -10,6 +10,8 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -69,15 +71,28 @@ func (err ErrOpenIDAlreadyUsed) Unwrap() error {
 
 // AddUserOpenID adds an pre-verified/normalized OpenID URI to given user.
 // NOTE: make sure openid.URI is normalized already
-func AddUserOpenID(ctx context.Context, openid *UserOpenID) error {
+func AddUserOpenID(ctx context.Context, openid *UserOpenID) (err error) {
+	ctx, span := tracer.Start(ctx, "openid_add", trace.WithAttributes(attribute.Int64("user_id", openid.UID)))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_used", nil, err))
+	}()
 	used, err := isOpenIDUsed(ctx, openid.URI)
 	if err != nil {
 		return err
 	} else if used {
+		outcome = "refused_used"
 		return ErrOpenIDAlreadyUsed{openid.URI}
 	}
 
-	return db.Insert(ctx, openid)
+	if err = db.Insert(ctx, openid); err != nil {
+		return err
+	}
+	rows, err := db.GetEngine(ctx).Where(builder.Eq{"uri": openid.URI}).Count(new(UserOpenID))
+	span.SetAttributes(attribute.Int64("openid_rows_with_uri", rows))
+	outcome = "added"
+	return err
 }
 
 // GetUserOpenIDByID returns the OpenID with the given ID owned by uid.
@@ -93,7 +108,15 @@ func GetUserOpenIDByID(ctx context.Context, id, uid int64) (*UserOpenID, error) 
 
 // DeleteUserOpenID deletes an openid address of given user.
 func DeleteUserOpenID(ctx context.Context, openid *UserOpenID) (err error) {
+	ctx, span := tracer.Start(ctx, "openid_delete", trace.WithAttributes(
+		attribute.Int64("user_id", openid.UID),
+		attribute.Int64("openid_id", openid.ID),
+	))
 	var deleted int64
+	defer func() {
+		span.SetAttributes(attribute.Int64("rows_deleted", deleted))
+		endSpan(span, err)
+	}()
 	// ask to check UID
 	address := UserOpenID{
 		UID: openid.UID,

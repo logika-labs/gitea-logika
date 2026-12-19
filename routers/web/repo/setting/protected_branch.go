@@ -25,11 +25,14 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/web/repo"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	pull_service "gitea.dev/services/pull"
 	"gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -38,6 +41,9 @@ const (
 
 // ProtectedBranchRules render the page to protect the repository
 func ProtectedBranchRules(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_branches")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.settings.branches")
 	ctx.Data["PageIsSettingsBranches"] = true
 
@@ -58,6 +64,9 @@ func ProtectedBranchRules(ctx *context.Context) {
 
 // SettingsProtectedBranch renders the protected branch setting page
 func SettingsProtectedBranch(c *context.Context) {
+	span := repotrace.StartPageView(c, "settings_branch_rule")
+	defer span.End()
+
 	ruleName := c.FormString("rule_name")
 	var rule *git_model.ProtectedBranch
 	if ruleName != "" {
@@ -111,9 +120,18 @@ func SettingsProtectedBranch(c *context.Context) {
 
 // SettingsProtectedBranchPost updates the protected branch settings
 func SettingsProtectedBranchPost(ctx *context.Context) {
+	span := startProtectionWrite(ctx, "branch_rule_save")
+	defer span.End()
+
 	f := web.GetForm[*forms.ProtectBranchForm](ctx)
+	span.Span.SetAttributes(
+		attribute.String("protection_rule_requested", f.RuleName),
+		attribute.Int64("protected_rule_id", f.RuleID),
+		attribute.Int64("rule_required_approvals", f.RequiredApprovals),
+	)
 	var protectBranch *git_model.ProtectedBranch
 	if f.RuleName == "" {
+		span.Refuse("empty_name")
 		ctx.Flash.Error(ctx.Tr("repo.settings.protected_branch_required_rule_name"))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings/branches/edit")
 		return
@@ -136,6 +154,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 				return
 			}
 			if sameNameProtectBranch != nil {
+				span.Refuse("duplicate_name", attribute.Int64("rule_same_name_id", sameNameProtectBranch.ID))
 				ctx.Flash.Error(ctx.Tr("repo.settings.protected_branch_duplicate_rule_name"))
 				ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, protectBranch.RuleName))
 				return
@@ -164,6 +183,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 	var whitelistUsers, whitelistTeams, forcePushAllowlistUsers, forcePushAllowlistTeams, mergeWhitelistUsers, mergeWhitelistTeams, approvalsWhitelistUsers, approvalsWhitelistTeams, bypassAllowlistUsers, bypassAllowlistTeams []int64
 	protectBranch.RuleName = f.RuleName
 	if f.RequiredApprovals < 0 {
+		span.Refuse("negative_approvals")
 		ctx.Flash.Error(ctx.Tr("repo.settings.protected_branch_required_approvals_min"))
 		ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, f.RuleName))
 		return
@@ -241,6 +261,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 				continue
 			}
 			if _, err := glob.Compile(trimmed); err != nil {
+				span.Refuse("invalid_status_check_pattern")
 				ctx.Flash.Error(ctx.Tr("repo.settings.protect_invalid_status_check_pattern", pattern))
 				ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, url.QueryEscape(protectBranch.RuleName)))
 				return
@@ -249,6 +270,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 		}
 		if len(validPatterns) == 0 {
 			// if status check is enabled, patterns slice is not allowed to be empty
+			span.Refuse("no_status_check_pattern")
 			ctx.Flash.Error(ctx.Tr("repo.settings.protect_no_valid_status_check_patterns"))
 			ctx.Redirect(fmt.Sprintf("%s/settings/branches/edit?rule_name=%s", ctx.Repo.RepoLink, url.QueryEscape(protectBranch.RuleName)))
 			return
@@ -278,7 +300,13 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 	protectBranch.UnprotectedFilePatterns = f.UnprotectedFilePatterns
 	protectBranch.BlockOnOutdatedBranch = f.BlockOnOutdatedBranch
 	protectBranch.BlockAdminMergeOverride = f.BlockAdminMergeOverride
-
+	span.Span.SetAttributes(
+		attribute.Bool("rule_is_new", isNewProtectedBranch),
+		attribute.Bool("rule_can_push", protectBranch.CanPush),
+		attribute.Bool("rule_can_force_push", protectBranch.CanForcePush),
+		attribute.Bool("rule_status_check_enabled", protectBranch.EnableStatusCheck),
+		attribute.Bool("rule_block_admin_merge_override", protectBranch.BlockAdminMergeOverride),
+	)
 	if err = pull_service.CreateOrUpdateProtectedBranch(ctx, ctx.Repo.Repository, protectBranch, git_model.WhitelistOptions{
 		UserIDs:          whitelistUsers,
 		TeamIDs:          whitelistTeams,
@@ -294,7 +322,7 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 		ctx.ServerError("CreateOrUpdateProtectedBranch", err)
 		return
 	}
-
+	logBranchRuleStored(ctx, span, protectBranch.RuleName)
 	if isNewProtectedBranch {
 		audit.Record(ctx, audit_model.RepositoryBranchProtectionAdd, ctx.Repo.Repository, "rule", protectBranch.RuleName)
 	} else {
@@ -307,8 +335,13 @@ func SettingsProtectedBranchPost(ctx *context.Context) {
 
 // DeleteProtectedBranchRulePost delete protected branch rule by id
 func DeleteProtectedBranchRulePost(ctx *context.Context) {
+	span := startProtectionWrite(ctx, "branch_rule_delete")
+	defer span.End()
+
 	ruleID := ctx.PathParamInt64("id")
+	span.Span.SetAttributes(attribute.Int64("protected_rule_id", ruleID))
 	if ruleID <= 0 {
+		span.Refuse("not_found")
 		ctx.Flash.Error(ctx.Tr("repo.settings.remove_protected_branch_failed", strconv.FormatInt(ruleID, 10)))
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/settings/branches")
 		return
@@ -316,23 +349,29 @@ func DeleteProtectedBranchRulePost(ctx *context.Context) {
 
 	rule, err := git_model.GetProtectedBranchRuleByID(ctx, ctx.Repo.Repository.ID, ruleID)
 	if err != nil {
+		span.Fail(err)
 		ctx.Flash.Error(ctx.Tr("repo.settings.remove_protected_branch_failed", strconv.FormatInt(ruleID, 10)))
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/settings/branches")
 		return
 	}
 
 	if rule == nil {
+		span.Refuse("not_found")
 		ctx.Flash.Error(ctx.Tr("repo.settings.remove_protected_branch_failed", strconv.FormatInt(ruleID, 10)))
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/settings/branches")
 		return
 	}
 
 	if err := git_model.DeleteProtectedBranch(ctx, ctx.Repo.Repository, ruleID); err != nil {
+		span.Fail(err)
 		ctx.Flash.Error(ctx.Tr("repo.settings.remove_protected_branch_failed", rule.RuleName))
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/settings/branches")
 		return
 	}
 
+	stillThere, err := git_model.GetProtectedBranchRuleByID(ctx, ctx.Repo.Repository.ID, ruleID)
+	span.Fail(err)
+	span.Span.SetAttributes(attribute.Bool("protection_exists_after", stillThere != nil))
 	audit.Record(ctx, audit_model.RepositoryBranchProtectionRemove, ctx.Repo.Repository, "rule", rule.RuleName)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.remove_protected_branch_success", rule.RuleName))
@@ -340,13 +379,18 @@ func DeleteProtectedBranchRulePost(ctx *context.Context) {
 }
 
 func UpdateBranchProtectionPriories(ctx *context.Context) {
+	span := startProtectionWrite(ctx, "branch_rule_priorities")
+	defer span.End()
+
 	var form struct {
 		IDs []int64 `json:"ids"`
 	}
 	if err := json.NewDecoder(ctx.Req.Body).Decode(&form); err != nil {
+		span.Refuse("invalid_body")
 		ctx.JSONError("invalid argument")
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("protected_rules_requested", int64(len(form.IDs))))
 	if err := git_model.UpdateProtectBranchPriorities(ctx, ctx.Repo.Repository, form.IDs); err != nil {
 		ctx.ServerError("UpdateProtectBranchPriorities", err)
 		return
@@ -355,9 +399,17 @@ func UpdateBranchProtectionPriories(ctx *context.Context) {
 
 // RenameBranchPost responses for rename a branch
 func RenameBranchPost(ctx *context.Context) {
-	form := web.GetForm[*forms.RenameBranchForm](ctx)
+	span := repotrace.StartCodeWrite(ctx, "rename_branch")
+	defer span.End()
 
+	form := web.GetForm[*forms.RenameBranchForm](ctx)
+	span.Span.SetAttributes(
+		attribute.String("branch_rename_from", form.From),
+		attribute.String("branch_rename_to", form.To),
+		attribute.String("repo_default_branch", ctx.Repo.Repository.DefaultBranch),
+	)
 	if !ctx.Repo.CanCreateBranch() {
+		span.Refuse("cannot_create_branch")
 		ctx.NotFound(nil)
 		return
 	}
@@ -369,7 +421,13 @@ func RenameBranchPost(ctx *context.Context) {
 	}
 
 	msg, err := repository.RenameBranch(ctx, ctx.Repo.Repository, ctx.Doer, form.From, form.To)
+	fromExists, errFrom := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, form.From)
+	toExists, errTo := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, form.To)
+	span.Fail(errFrom)
+	span.Fail(errTo)
+	span.Span.SetAttributes(attribute.Bool("branch_from_exists_after", fromExists), attribute.Bool("branch_to_exists_after", toExists))
 	if err != nil {
+		span.Refuse("rename_not_allowed")
 		switch {
 		case repo_model.IsErrUserDoesNotHaveAccessToRepo(err):
 			ctx.Flash.Error(ctx.Tr("repo.branch.rename_default_or_protected_branch_error"))
@@ -387,12 +445,14 @@ func RenameBranchPost(ctx *context.Context) {
 	}
 
 	if msg == "target_exist" {
+		span.Refuse("target_exists")
 		ctx.Flash.Error(ctx.Tr("repo.settings.rename_branch_failed_exist", form.To))
 		ctx.Redirect(ctx.Repo.RepoLink + "/branches")
 		return
 	}
 
 	if msg == "from_not_exist" {
+		span.Refuse("from_not_found")
 		ctx.Flash.Error(ctx.Tr("repo.settings.rename_branch_failed_not_exist", form.From))
 		ctx.Redirect(ctx.Repo.RepoLink + "/branches")
 		return

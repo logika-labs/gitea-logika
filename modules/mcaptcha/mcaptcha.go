@@ -17,7 +17,13 @@ import (
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/mcaptcha")
 
 func Verify(ctx context.Context, token string) (bool, error) {
 	c := &client{
@@ -37,7 +43,14 @@ type client struct {
 	Token   string
 }
 
-func (c *client) Verify(ctx context.Context) (bool, error) {
+func (c *client) Verify(ctx context.Context) (valid bool, err error) {
+	var answer captchaAnswer
+	ctx, span := tracer.Start(ctx, "captcha_verify", trace.WithAttributes(
+		attribute.String("captcha_provider", "mcaptcha"),
+		attribute.Int64("captcha_token_length", int64(len(strings.TrimSpace(c.Token)))),
+	))
+	defer func() { answer.end(span, err) }()
+
 	verifyURL := strings.TrimSuffix(c.ServerURL, "/") + "/api/v1/pow/siteverify"
 	reqParams := map[string]string{"secret": c.Secret, "key": c.SiteKey, "token": c.Token}
 	reqBody, _ := json.Marshal(reqParams)
@@ -51,6 +64,7 @@ func (c *client) Verify(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("unable to complete verify request: %w", err)
 	}
 	defer res.Body.Close()
+	answer.httpStatus = res.StatusCode
 
 	respContent, err := io.ReadAll(io.LimitReader(res.Body, 16*1024))
 	if err != nil {
@@ -67,5 +81,6 @@ func (c *client) Verify(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("unable to decode response: %w", err)
 	}
+	answer.parsed, answer.success = true, resp.Valid
 	return resp.Valid, nil
 }

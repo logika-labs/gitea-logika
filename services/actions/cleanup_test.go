@@ -113,7 +113,7 @@ func TestCleanupRetentionZeroKeepsForever(t *testing.T) {
 	t.Run("logs", func(t *testing.T) {
 		before := unittest.GetCount(t, &actions_model.ActionTask{}, liveLogs)
 		require.Positive(t, before)
-		require.NoError(t, CleanupExpiredLogs(t.Context()))
+		require.NoError(t, Cleanup(t.Context()))
 		assert.Equal(t, before, unittest.GetCount(t, &actions_model.ActionTask{}, liveLogs))
 	})
 

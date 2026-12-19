@@ -6,12 +6,16 @@ package issues
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"gitea.dev/models/db"
 	access_model "gitea.dev/models/perm/access"
 	user_model "gitea.dev/models/user"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -31,6 +35,17 @@ func HasIssueLabel(ctx context.Context, issueID, labelID int64) bool {
 // newIssueLabel this function creates a new label it does not check if the label is valid for the issue
 // YOU MUST CHECK THIS BEFORE THIS FUNCTION
 func newIssueLabel(ctx context.Context, issue *Issue, label *Label, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_label_add", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("label_id", label.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setLabelWriteBefore(ctx, span, issue, label); err != nil {
+		return err
+	}
+
 	if err = db.Insert(ctx, &IssueLabel{
 		IssueID: issue.ID,
 		LabelID: label.ID,
@@ -56,7 +71,10 @@ func newIssueLabel(ctx context.Context, issue *Issue, label *Label, doer *user_m
 
 	issue.Labels = append(issue.Labels, label)
 
-	return updateLabelCols(ctx, label, "num_issues", "num_closed_issue")
+	if err = updateLabelCols(ctx, label, "num_issues", "num_closed_issue"); err != nil {
+		return err
+	}
+	return setLabelWriteAfter(ctx, span, issue, label)
 }
 
 // Remove all issue labels in the given exclusive scope
@@ -84,7 +102,26 @@ func RemoveDuplicateExclusiveIssueLabels(ctx context.Context, issue *Issue, labe
 
 // NewIssueLabel creates a new issue-label relation.
 func NewIssueLabel(ctx context.Context, issue *Issue, label *Label, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_labels_change", trace.WithAttributes(
+		attribute.String("labels_change_mode", "add_one"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("label_id", label.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64Slice("label_ids_requested", []int64{label.ID}),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setIssueLabelsBefore(ctx, span, issue, []int64{label.ID}); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			err = setIssueLabelsAfter(ctx, span, issue, []int64{label.ID})
+		}
+	}()
+
 	if HasIssueLabel(ctx, issue.ID, label.ID) {
+		outcome = "skipped_already_labeled"
 		return nil
 	}
 
@@ -95,10 +132,15 @@ func NewIssueLabel(ctx context.Context, issue *Issue, label *Label, doer *user_m
 
 		// Do NOT add invalid labels
 		if issue.RepoID != label.RepoID && issue.Repo.OwnerID != label.OrgID {
+			outcome = "skipped_out_of_scope"
 			return nil
 		}
 
 		if err = RemoveDuplicateExclusiveIssueLabels(ctx, issue, label, doer); err != nil {
+			// the label is left unadded and the caller told it succeeded, as before; the failure is still ours
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			outcome = "failed_exclusive_cleanup"
 			return nil
 		}
 
@@ -143,7 +185,20 @@ func newIssueLabels(ctx context.Context, issue *Issue, labels []*Label, doer *us
 
 // NewIssueLabels creates a list of issue-label relations.
 func NewIssueLabels(ctx context.Context, issue *Issue, labels []*Label, doer *user_model.User) (err error) {
+	requested := labelIDs(labels)
+	ctx, span := tracer.Start(ctx, "issue_labels_change", trace.WithAttributes(
+		attribute.String("labels_change_mode", "add_many"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64Slice("label_ids_requested", requested),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		if err = setIssueLabelsBefore(ctx, span, issue, requested); err != nil {
+			return err
+		}
 		if err = newIssueLabels(ctx, issue, labels, doer); err != nil {
 			return err
 		}
@@ -151,17 +206,35 @@ func NewIssueLabels(ctx context.Context, issue *Issue, labels []*Label, doer *us
 		// reload all labels
 		issue.isLabelsLoaded = false
 		issue.Labels = nil
-		return issue.LoadLabels(ctx)
+		if err = issue.LoadLabels(ctx); err != nil {
+			return err
+		}
+		return setIssueLabelsAfter(ctx, span, issue, requested)
 	})
 }
 
 func deleteIssueLabel(ctx context.Context, issue *Issue, label *Label, doer *user_model.User) (err error) {
-	if count, err := db.DeleteByBean(ctx, &IssueLabel{
+	ctx, span := tracer.Start(ctx, "issue_label_remove", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("label_id", label.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setLabelWriteBefore(ctx, span, issue, label); err != nil {
+		return err
+	}
+
+	count, err := db.DeleteByBean(ctx, &IssueLabel{
 		IssueID: issue.ID,
 		LabelID: label.ID,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
-	} else if count == 0 {
+	}
+	span.SetAttributes(attribute.Int64("issue_labels_deleted", count))
+	if count == 0 {
+		outcome = "skipped_not_labeled"
 		return nil
 	}
 
@@ -180,7 +253,51 @@ func deleteIssueLabel(ctx context.Context, issue *Issue, label *Label, doer *use
 		return err
 	}
 
-	return updateLabelCols(ctx, label, "num_issues", "num_closed_issue")
+	if err = updateLabelCols(ctx, label, "num_issues", "num_closed_issue"); err != nil {
+		return err
+	}
+	return setLabelWriteAfter(ctx, span, issue, label)
+}
+
+func setLabelWriteBefore(ctx context.Context, span trace.Span, issue *Issue, label *Label) error {
+	if err := issue.LoadRepo(ctx); err != nil {
+		return err
+	}
+	var closed bool
+	if _, err := db.GetEngine(ctx).Table("issue").Where("id = ?", issue.ID).Cols("is_closed").Get(&closed); err != nil {
+		return err
+	}
+	stored, err := readInt64Cols(ctx, "label", label.ID, "repo_id", "org_id", "num_issues", "num_closed_issues")
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("owner_id", issue.Repo.OwnerID),
+		attribute.Int64("label_repo_id", stored[0]),
+		attribute.Int64("label_org_id", stored[1]),
+		attribute.Bool("issue_closed_before", closed),
+		attribute.Int64("label_num_issues_before", stored[2]),
+		attribute.Int64("label_num_closed_issues_before", stored[3]),
+	)
+	return nil
+}
+
+func setLabelWriteAfter(ctx context.Context, span trace.Span, issue *Issue, label *Label) error {
+	stored, err := readInt64Cols(ctx, "label", label.ID, "num_issues", "num_closed_issues")
+	if err != nil {
+		return err
+	}
+	linked, err := countRows(ctx, "issue_label", "issue_id = ? AND label_id = ?", issue.ID, label.ID)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("label_num_issues_after", stored[0]),
+		attribute.Int64("label_num_closed_issues_after", stored[1]),
+		attribute.Int64("issue_label_links_after", linked),
+	)
+	return nil
 }
 
 // DeleteIssueLabel deletes issue-label relation.
@@ -195,7 +312,11 @@ func DeleteIssueLabel(ctx context.Context, issue *Issue, label *Label, doer *use
 }
 
 // DeleteLabelsByRepoID  deletes labels of some repository
-func DeleteLabelsByRepoID(ctx context.Context, repoID int64) error {
+func DeleteLabelsByRepoID(ctx context.Context, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "delete_repo_labels"),
+		attribute.Int64("repo_id", repoID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 	deleteCond := builder.Select("id").From("label").Where(builder.Eq{"label.repo_id": repoID})
 
 	if _, err := db.GetEngine(ctx).In("label_id", deleteCond).
@@ -203,8 +324,11 @@ func DeleteLabelsByRepoID(ctx context.Context, repoID int64) error {
 		return err
 	}
 
-	_, err := db.DeleteByBean(ctx, &Label{RepoID: repoID})
-	return err
+	affected, err := db.DeleteByBean(ctx, &Label{RepoID: repoID})
+	if err != nil {
+		return err
+	}
+	return setBulkResult(ctx, span, affected, "SELECT (SELECT count(*) FROM label WHERE repo_id = ?) + (SELECT count(*) FROM issue_label WHERE label_id NOT IN (SELECT id FROM label) AND issue_id IN (SELECT id FROM issue WHERE repo_id = ?))", repoID, repoID)
 }
 
 // CountOrphanedLabels return count of labels witch are broken and not accessible via ui anymore
@@ -238,14 +362,25 @@ func CountOrphanedLabels(ctx context.Context) (int64, error) {
 }
 
 // DeleteOrphanedLabels delete labels witch are broken and not accessible via ui anymore
-func DeleteOrphanedLabels(ctx context.Context) error {
+func DeleteOrphanedLabels(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "delete_orphaned_labels")))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	deleted := int64(0)
+	defer func() {
+		if err == nil {
+			err = setBulkResult(ctx, span, deleted, "SELECT count(*) FROM label WHERE (repo_id = 0 AND org_id = 0) OR (repo_id > 0 AND repo_id NOT IN (SELECT id FROM repository)) OR (org_id > 0 AND org_id NOT IN (SELECT id FROM `user`))")
+		}
+	}()
 	// delete labels with no reference
-	if _, err := db.GetEngine(ctx).Table("label").Where("repo_id=? AND org_id=?", 0, 0).Delete(new(Label)); err != nil {
+	n, err := db.GetEngine(ctx).Table("label").Where("repo_id=? AND org_id=?", 0, 0).Delete(new(Label))
+	if err != nil {
 		return err
 	}
+	deleted += n
 
 	// delete labels with none existing repos
-	if _, err := db.GetEngine(ctx).
+	if n, err = db.GetEngine(ctx).
 		Where(builder.And(
 			builder.Gt{"repo_id": 0},
 			builder.NotIn("repo_id", builder.Select("id").From("`repository`")),
@@ -253,9 +388,10 @@ func DeleteOrphanedLabels(ctx context.Context) error {
 		Delete(Label{}); err != nil {
 		return err
 	}
+	deleted += n
 
 	// delete labels with none existing orgs
-	if _, err := db.GetEngine(ctx).
+	if n, err = db.GetEngine(ctx).
 		Where(builder.And(
 			builder.Gt{"org_id": 0},
 			builder.NotIn("org_id", builder.Select("id").From("`user`")),
@@ -263,6 +399,7 @@ func DeleteOrphanedLabels(ctx context.Context) error {
 		Delete(Label{}); err != nil {
 		return err
 	}
+	deleted += n
 
 	return nil
 }
@@ -275,11 +412,17 @@ func CountOrphanedIssueLabels(ctx context.Context) (int64, error) {
 }
 
 // DeleteOrphanedIssueLabels delete IssueLabels witch have no label behind anymore
-func DeleteOrphanedIssueLabels(ctx context.Context) error {
-	_, err := db.GetEngine(ctx).
+func DeleteOrphanedIssueLabels(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "delete_orphaned_issue_labels")))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	affected, err := db.GetEngine(ctx).
 		NotIn("label_id", builder.Select("id").From("label")).
 		Delete(IssueLabel{})
-	return err
+	if err != nil {
+		return err
+	}
+	return setBulkResult(ctx, span, affected, "SELECT count(*) FROM issue_label WHERE label_id NOT IN (SELECT id FROM label)")
 }
 
 // CountIssueLabelWithOutsideLabels count label comments with outside label
@@ -293,7 +436,15 @@ func CountIssueLabelWithOutsideLabels(ctx context.Context) (int64, error) {
 }
 
 // FixIssueLabelWithOutsideLabels fix label comments with outside label
-func FixIssueLabelWithOutsideLabels(ctx context.Context) (int64, error) {
+func FixIssueLabelWithOutsideLabels(ctx context.Context) (affected int64, err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "fix_issue_labels_outside_labels")))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	defer func() {
+		if err == nil {
+			err = setBulkResult(ctx, span, affected, "SELECT count(*) FROM issue_label INNER JOIN label ON label.id = issue_label.label_id INNER JOIN issue ON issue.id = issue_label.issue_id INNER JOIN repository ON repository.id = issue.repo_id WHERE NOT (label.repo_id = issue.repo_id OR label.org_id = repository.owner_id)")
+		}
+	}()
 	res, err := db.GetEngine(ctx).Exec(`DELETE FROM issue_label WHERE issue_label.id IN (
 		SELECT il_too.id FROM (
 			SELECT il_too_too.id
@@ -349,10 +500,22 @@ func clearIssueLabels(ctx context.Context, issue *Issue, doer *user_model.User) 
 // ClearIssueLabels removes all issue labels as the given user.
 // Triggers appropriate WebHooks, if any.
 func ClearIssueLabels(ctx context.Context, issue *Issue, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_labels_change", trace.WithAttributes(
+		attribute.String("labels_change_mode", "clear"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64Slice("label_ids_requested", []int64{}),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		if err := issue.LoadRepo(ctx); err != nil {
 			return err
 		} else if err = issue.LoadPullRequest(ctx); err != nil {
+			return err
+		}
+		if err = setIssueLabelsBefore(ctx, span, issue, nil); err != nil {
 			return err
 		}
 
@@ -360,12 +523,72 @@ func ClearIssueLabels(ctx context.Context, issue *Issue, doer *user_model.User) 
 		if err != nil {
 			return err
 		}
-		if !perm.CanWriteIssuesOrPulls(issue.IsPull) {
+		canWrite := perm.CanWriteIssuesOrPulls(issue.IsPull)
+		span.SetAttributes(attribute.Bool("actor_can_write_issues", canWrite))
+		if !canWrite {
+			outcome = "refused_no_permission"
 			return ErrRepoLabelNotExist{}
 		}
 
-		return clearIssueLabels(ctx, issue, doer)
+		if err = clearIssueLabels(ctx, issue, doer); err != nil {
+			return err
+		}
+		return setIssueLabelsAfter(ctx, span, issue, nil)
 	})
+}
+
+func labelIDs(labels []*Label) []int64 {
+	ids := make([]int64, 0, len(labels))
+	for _, l := range labels {
+		ids = append(ids, l.ID)
+	}
+	return ids
+}
+
+func storedIssueLabelIDs(ctx context.Context, issueID int64) ([]int64, error) {
+	ids := make([]int64, 0, 4)
+	err := db.GetEngine(ctx).Table("issue_label").Where("issue_id = ?", issueID).Cols("label_id").Find(&ids)
+	return ids, err
+}
+
+func setIssueLabelsBefore(ctx context.Context, span trace.Span, issue *Issue, requested []int64) error {
+	if err := issue.LoadRepo(ctx); err != nil {
+		return err
+	}
+	before, err := storedIssueLabelIDs(ctx, issue.ID)
+	if err != nil {
+		return err
+	}
+	inScope := int64(0)
+	if len(requested) > 0 {
+		if inScope, err = db.GetEngine(ctx).Table("label").In("id", requested).And("repo_id = ? OR org_id = ?", issue.RepoID, issue.Repo.OwnerID).Count(); err != nil {
+			return err
+		}
+	}
+	span.SetAttributes(
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64Slice("label_ids_before", before),
+		attribute.Int64("labels_requested_in_scope", inScope),
+	)
+	return nil
+}
+
+func setIssueLabelsAfter(ctx context.Context, span trace.Span, issue *Issue, requested []int64) error {
+	after, err := storedIssueLabelIDs(ctx, issue.ID)
+	if err != nil {
+		return err
+	}
+	notRequested := int64(0)
+	for _, id := range after {
+		if !slices.Contains(requested, id) {
+			notRequested++
+		}
+	}
+	span.SetAttributes(
+		attribute.Int64Slice("label_ids_after", after),
+		attribute.Int64("labels_after_not_requested", notRequested),
+	)
+	return nil
 }
 
 type labelSorter []*Label
@@ -410,8 +633,18 @@ func RemoveDuplicateExclusiveLabels(labels []*Label) []*Label {
 // ReplaceIssueLabels removes all current labels and add new labels to the issue.
 // Triggers appropriate WebHooks, if any.
 func ReplaceIssueLabels(ctx context.Context, issue *Issue, labels []*Label, doer *user_model.User) (err error) {
+	requested := labelIDs(labels)
+	ctx, span := tracer.Start(ctx, "issue_labels_change", trace.WithAttributes(
+		attribute.String("labels_change_mode", "replace"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64Slice("label_ids_requested", requested),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
-		if err = issue.LoadRepo(ctx); err != nil {
+		if err = setIssueLabelsBefore(ctx, span, issue, requested); err != nil {
 			return err
 		}
 
@@ -465,6 +698,9 @@ func ReplaceIssueLabels(ctx context.Context, issue *Issue, labels []*Label, doer
 		}
 
 		issue.Labels = nil
-		return issue.LoadLabels(ctx)
+		if err = issue.LoadLabels(ctx); err != nil {
+			return err
+		}
+		return setIssueLabelsAfter(ctx, span, issue, requested)
 	})
 }

@@ -23,12 +23,15 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/routers/web/shared/issue"
 	shared_user "gitea.dev/routers/web/shared/user"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	project_service "gitea.dev/services/projects"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -55,6 +58,9 @@ func MustEnableRepoProjects(ctx *context.Context) {
 
 // Projects renders the home page of projects
 func Projects(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "projects", unit.TypeProjects)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.projects")
 
 	sortType := ctx.FormTrim("sort")
@@ -118,6 +124,9 @@ func Projects(ctx *context.Context) {
 
 // RenderNewProject render creating a project page
 func RenderNewProject(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "project_new", unit.TypeProjects)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.projects.new")
 	ctx.Data["TemplateConfigs"] = project_model.GetTemplateConfigs()
 	ctx.Data["CardTypes"] = project_model.GetCardConfig()
@@ -128,10 +137,13 @@ func RenderNewProject(ctx *context.Context) {
 
 // NewProjectPost creates a new project
 func NewProjectPost(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "project_create", attribute.Int64("unit_access_mode", repotrace.UnitMode(ctx, unit.TypeProjects)))
+	defer span.End()
 	form := web.GetForm[*forms.CreateProjectForm](ctx)
 	ctx.Data["Title"] = ctx.Tr("repo.projects.new")
 
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		RenderNewProject(ctx)
 		return
 	}
@@ -146,6 +158,7 @@ func NewProjectPost(ctx *context.Context) {
 		Type:         project_model.TypeRepository,
 	}
 	if err := project_model.NewProject(ctx, project); err != nil {
+		span.Fail(err)
 		ctx.ServerError("NewProject", err)
 		return
 	}
@@ -157,6 +170,11 @@ func NewProjectPost(ctx *context.Context) {
 
 // ChangeProjectStatus updates the status of a project between "open" and "close"
 func ChangeProjectStatus(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "project_status",
+		attribute.Int64("unit_access_mode", repotrace.UnitMode(ctx, unit.TypeProjects)),
+		attribute.Int64("project_id", ctx.PathParamInt64("id")),
+	)
+	defer span.End()
 	var toClose bool
 	switch ctx.PathParam("action") {
 	case "open":
@@ -164,6 +182,7 @@ func ChangeProjectStatus(ctx *context.Context) {
 	case "close":
 		toClose = true
 	default:
+		span.Refuse("invalid_action")
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/projects")
 		return
 	}
@@ -171,10 +190,15 @@ func ChangeProjectStatus(ctx *context.Context) {
 
 	project, err := project_model.GetProjectForRepoByID(ctx, ctx.Repo.Repository.ID, id)
 	if err != nil {
+		if !project_model.IsErrProjectNotExist(err) {
+			span.Fail(err)
+		}
 		ctx.NotFoundOrServerError("GetProjectForRepoByID", project_model.IsErrProjectNotExist, err)
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("project_repo_id", project.RepoID))
 	if err := project_model.ChangeProjectStatus(ctx, project, toClose); err != nil {
+		span.Fail(err)
 		ctx.ServerError("ChangeProjectStatus", err)
 		return
 	}
@@ -184,21 +208,30 @@ func ChangeProjectStatus(ctx *context.Context) {
 
 // DeleteProject delete a project
 func DeleteProject(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "project_delete",
+		attribute.Int64("unit_access_mode", repotrace.UnitMode(ctx, unit.TypeProjects)),
+		attribute.Int64("project_id", ctx.PathParamInt64("id")),
+	)
+	defer span.End()
 	p, err := project_model.GetProjectByID(ctx, ctx.PathParamInt64("id"))
 	if err != nil {
 		if project_model.IsErrProjectNotExist(err) {
 			ctx.NotFound(nil)
 		} else {
+			span.Fail(err)
 			ctx.ServerError("GetProjectByID", err)
 		}
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("project_repo_id", p.RepoID))
 	if p.RepoID != ctx.Repo.Repository.ID {
+		span.Refuse("project_of_other_repo")
 		ctx.NotFound(nil)
 		return
 	}
 
 	if err := project_model.DeleteProjectByID(ctx, p.ID); err != nil {
+		span.Fail(err)
 		ctx.Flash.Error("DeleteProjectByID: " + err.Error())
 	} else {
 		audit.Record(ctx, audit_model.ProjectDelete, ctx.Repo.Repository, "project", p.Title, "project_id", p.ID)
@@ -210,6 +243,9 @@ func DeleteProject(ctx *context.Context) {
 
 // RenderEditProject allows a project to be edited
 func RenderEditProject(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "project_edit", unit.TypeProjects)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.projects.edit")
 	ctx.Data["PageIsEditProjects"] = true
 	ctx.Data["CanWriteProjects"] = ctx.Repo.Permission.CanWrite(unit.TypeProjects)
@@ -241,6 +277,11 @@ func RenderEditProject(ctx *context.Context) {
 
 // EditProjectPost response for editing a project
 func EditProjectPost(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "project_update",
+		attribute.Int64("unit_access_mode", repotrace.UnitMode(ctx, unit.TypeProjects)),
+		attribute.Int64("project_id", ctx.PathParamInt64("id")),
+	)
+	defer span.End()
 	form := web.GetForm[*forms.CreateProjectForm](ctx)
 	projectID := ctx.PathParamInt64("id")
 
@@ -251,6 +292,7 @@ func EditProjectPost(ctx *context.Context) {
 	ctx.Data["CancelLink"] = project_model.ProjectLinkForRepo(ctx.Repo.Repository, projectID)
 
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.HTML(http.StatusOK, tplProjectsNew)
 		return
 	}
@@ -260,11 +302,14 @@ func EditProjectPost(ctx *context.Context) {
 		if project_model.IsErrProjectNotExist(err) {
 			ctx.NotFound(nil)
 		} else {
+			span.Fail(err)
 			ctx.ServerError("GetProjectByID", err)
 		}
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("project_repo_id", p.RepoID))
 	if p.RepoID != ctx.Repo.Repository.ID {
+		span.Refuse("project_of_other_repo")
 		ctx.NotFound(nil)
 		return
 	}
@@ -273,6 +318,7 @@ func EditProjectPost(ctx *context.Context) {
 	p.Description = form.Content
 	p.CardType = form.CardType
 	if err = project_model.UpdateProject(ctx, p); err != nil {
+		span.Fail(err)
 		ctx.ServerError("UpdateProjects", err)
 		return
 	}
@@ -288,6 +334,9 @@ func EditProjectPost(ctx *context.Context) {
 
 // ViewProject renders the project with board view
 func ViewProject(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "project", unit.TypeProjects)
+	defer span.End()
+
 	project, err := project_model.GetProjectByID(ctx, ctx.PathParamInt64("id"))
 	if err != nil {
 		if project_model.IsErrProjectNotExist(err) {
@@ -428,21 +477,26 @@ func ViewProject(ctx *context.Context) {
 
 // UpdateIssueProject change an issue's project
 func UpdateIssueProject(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "project")
+	defer span.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	if err := issues.LoadProjects(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadProjects", err)
 		return
 	}
 	if _, err := issues.LoadRepositories(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadProjects", err)
 		return
 	}
 
 	projectIDs := ctx.FormStringInt64s("id")
+	span.Span.SetAttributes(attribute.Int64("project_ids_requested", int64(len(projectIDs))))
 	var failedIssues []int64
 	for _, issue := range issues {
 		if err := issues_model.IssueAssignOrRemoveProject(ctx, issue, ctx.Doer, projectIDs); err != nil {
@@ -450,12 +504,15 @@ func UpdateIssueProject(ctx *context.Context) {
 				failedIssues = append(failedIssues, issue.ID)
 				continue
 			}
+			span.Fail(err)
 			ctx.ServerError("IssueAssignOrRemoveProject", err)
 			return
 		}
 	}
 
+	span.Span.SetAttributes(attribute.Int64("issues_refused_count", int64(len(failedIssues))))
 	if len(failedIssues) > 0 {
+		span.Outcome("done_partly_refused")
 		log.Warn("Failed to assign projects to %d issues due to permission denied: %v", len(failedIssues), failedIssues)
 	}
 
@@ -464,29 +521,47 @@ func UpdateIssueProject(ctx *context.Context) {
 
 // UpdateIssueProjectColumn moves an issue to a different column within its project
 func UpdateIssueProjectColumn(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "project_column")
+	defer span.End()
 	issue, err := issues_model.GetIssueByRepoID(ctx, ctx.Repo.Repository.ID, ctx.FormInt64("issue_id"))
 	if err != nil {
+		if !issues_model.IsErrIssueNotExist(err) {
+			span.Fail(err)
+		}
 		ctx.NotFoundOrServerError("GetIssueByID", issues_model.IsErrIssueNotExist, err)
 		return
 	}
+	setIssueSpanAttrs(ctx, issue)
+	span.Span.SetAttributes(attribute.Int64("projects_unit_access_mode", repotrace.UnitMode(ctx, unit.TypeProjects)))
 	column, err := project_model.GetColumn(ctx, ctx.FormInt64("id"))
 	if err != nil {
+		if !project_model.IsErrProjectColumnNotExist(err) {
+			span.Fail(err)
+		}
 		ctx.NotFoundOrServerError("GetColumn", project_model.IsErrProjectColumnNotExist, err)
 		return
 	}
 
 	if err := issue.LoadProjects(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadProjects", err)
 		return
 	}
 
 	// it must make sure the requested column is in this issue's projects
+	issueProjectIDs := make([]int64, 0, len(issue.Projects))
+	for _, p := range issue.Projects {
+		issueProjectIDs = append(issueProjectIDs, p.ID)
+	}
+	span.Span.SetAttributes(attribute.Int64("project_id", column.ProjectID), attribute.Int64Slice("issue_project_ids", issueProjectIDs))
 	if !slices.ContainsFunc(issue.Projects, func(p *project_model.Project) bool { return p.ID == column.ProjectID }) {
+		span.Refuse("column_not_in_issue_projects")
 		ctx.NotFound(nil)
 		return
 	}
 
 	if err := project_service.MoveIssueToColumn(ctx, ctx.Doer, issue, column, optional.None[int64]()); err != nil {
+		span.Fail(err)
 		ctx.ServerError("MoveIssueToColumn", err)
 		return
 	}

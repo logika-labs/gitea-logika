@@ -36,7 +36,9 @@ func newGiteaLockBackend(g *GiteaBackend) transfer.LockBackend {
 }
 
 // Create implements transfer.LockBackend
-func (g *giteaLockBackend) Create(path, refname string) (transfer.Lock, error) {
+func (g *giteaLockBackend) Create(path, refname string) (_ transfer.Lock, err error) {
+	call := startLFSCall(g.ctx, "lock_create", g.g.op)
+	defer func() { call.end(err) }()
 	reqBody := lfslock.LFSLockRequest{Path: path}
 
 	bodyBytes, err := json.Marshal(reqBody)
@@ -62,6 +64,7 @@ func (g *giteaLockBackend) Create(path, refname string) (transfer.Lock, error) {
 		g.logger.Log("http read error", err)
 		return nil, err
 	}
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusCreated {
 		g.logger.Log("http statuscode error", resp.StatusCode, statusCodeToErr(resp.StatusCode))
 		return nil, statusCodeToErr(resp.StatusCode)
@@ -87,7 +90,9 @@ func (g *giteaLockBackend) Create(path, refname string) (transfer.Lock, error) {
 }
 
 // Unlock implements transfer.LockBackend
-func (g *giteaLockBackend) Unlock(lock transfer.Lock) error {
+func (g *giteaLockBackend) Unlock(lock transfer.Lock) (err error) {
+	call := startLFSCall(g.ctx, "unlock", g.g.op)
+	defer func() { call.end(err) }()
 	reqBody := lfslock.LFSLockDeleteRequest{}
 
 	bodyBytes, err := json.Marshal(reqBody)
@@ -108,6 +113,7 @@ func (g *giteaLockBackend) Unlock(lock transfer.Lock) error {
 		return err
 	}
 	defer resp.Body.Close()
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		g.logger.Log("http statuscode error", resp.StatusCode, statusCodeToErr(resp.StatusCode))
 		return statusCodeToErr(resp.StatusCode)
@@ -174,7 +180,9 @@ func (g *giteaLockBackend) Range(cursor string, limit int, iter func(transfer.Lo
 	return cursor, nil
 }
 
-func (g *giteaLockBackend) queryLocks(v url.Values) ([]transfer.Lock, string, error) {
+func (g *giteaLockBackend) queryLocks(v url.Values) (_ []transfer.Lock, _ string, err error) {
+	call := startLFSCall(g.ctx, "lock_list", g.g.op)
+	defer func() { call.end(err) }()
 	serverURLWithQuery := g.server.JoinPath() // get a copy
 	serverURLWithQuery.RawQuery = v.Encode()
 	headers := map[string]string{
@@ -195,6 +203,7 @@ func (g *giteaLockBackend) queryLocks(v url.Values) ([]transfer.Lock, string, er
 		g.logger.Log("http read error", err)
 		return nil, "", err
 	}
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		g.logger.Log("http statuscode error", resp.StatusCode, statusCodeToErr(resp.StatusCode))
 		return nil, "", statusCodeToErr(resp.StatusCode)

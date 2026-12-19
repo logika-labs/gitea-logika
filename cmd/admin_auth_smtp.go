@@ -5,7 +5,6 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	auth_model "gitea.dev/models/auth"
@@ -13,6 +12,7 @@ import (
 	"gitea.dev/services/auth/source/smtp"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func smtpCLIFlags() []cli.Flag {
@@ -100,7 +100,7 @@ func parseSMTPConfig(c *cli.Command, conf *smtp.Source) error {
 		conf.Auth = c.String("auth-type")
 		validAuthTypes := []string{"PLAIN", "LOGIN", "CRAM-MD5"}
 		if !util.SliceContainsString(validAuthTypes, strings.ToUpper(c.String("auth-type"))) {
-			return errors.New("Auth must be one of PLAIN/LOGIN/CRAM-MD5")
+			return util.NewInvalidArgumentErrorf("Auth must be one of PLAIN/LOGIN/CRAM-MD5")
 		}
 		conf.Auth = c.String("auth-type")
 	}
@@ -128,19 +128,21 @@ func parseSMTPConfig(c *cli.Command, conf *smtp.Source) error {
 	return nil
 }
 
-func (a *authService) runAddSMTP(ctx context.Context, c *cli.Command) error {
+func (a *authService) runAddSMTP(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_add", trace.WithAttributes(authSourceFlagAttrs(c, auth_model.SMTP)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if err := a.initDB(ctx); err != nil {
 		return err
 	}
 
 	if !c.IsSet("name") || len(c.String("name")) == 0 {
-		return errors.New("name must be set")
+		return util.NewInvalidArgumentErrorf("name must be set")
 	}
 	if !c.IsSet("host") || len(c.String("host")) == 0 {
-		return errors.New("host must be set")
+		return util.NewInvalidArgumentErrorf("host must be set")
 	}
 	if !c.IsSet("port") {
-		return errors.New("port must be set")
+		return util.NewInvalidArgumentErrorf("port must be set")
 	}
 	active := true
 	if c.IsSet("active") {
@@ -157,18 +159,22 @@ func (a *authService) runAddSMTP(ctx context.Context, c *cli.Command) error {
 		smtpConfig.Auth = "PLAIN"
 	}
 
-	return a.createAuthSource(ctx, &auth_model.Source{
+	source := &auth_model.Source{
 		Type:            auth_model.SMTP,
 		Name:            c.String("name"),
 		IsActive:        active,
 		Cfg:             &smtpConfig,
 		TwoFactorPolicy: util.Iif(c.Bool("skip-local-2fa"), "skip", ""),
-	})
+	}
+	setAuthSourceAfter(span, source)
+	return a.createAuthSource(ctx, source)
 }
 
-func (a *authService) runUpdateSMTP(ctx context.Context, c *cli.Command) error {
+func (a *authService) runUpdateSMTP(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_update", trace.WithAttributes(authSourceFlagAttrs(c, auth_model.SMTP)...))
+	defer func() { endSpan(span, refusalOf(err), err) }()
 	if !c.IsSet("id") {
-		return errors.New("--id flag is missing")
+		return util.NewInvalidArgumentErrorf("--id flag is missing")
 	}
 
 	if err := a.initDB(ctx); err != nil {
@@ -195,5 +201,6 @@ func (a *authService) runUpdateSMTP(ctx context.Context, c *cli.Command) error {
 
 	source.Cfg = smtpConfig
 	source.TwoFactorPolicy = util.Iif(c.Bool("skip-local-2fa"), "skip", "")
+	setAuthSourceAfter(span, source)
 	return a.updateAuthSource(ctx, source)
 }

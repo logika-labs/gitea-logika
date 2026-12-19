@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 
 	activities_model "gitea.dev/models/activities"
 	audit_model "gitea.dev/models/audit"
@@ -22,6 +23,7 @@ import (
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/optional"
+	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
@@ -34,6 +36,10 @@ import (
 	"gitea.dev/services/org"
 	repo_service "gitea.dev/services/repository"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func listUserOrgs(ctx *context.APIContext, u *user_model.User) {
@@ -50,6 +56,7 @@ func listUserOrgs(ctx *context.APIContext, u *user_model.User) {
 		return
 	}
 
+	logUserOrgsListed(ctx, u, opts, orgs, maxResults)
 	apiOrgs := make([]*api.Organization, len(orgs))
 	for i := range orgs {
 		apiOrgs[i] = convert.ToOrganization(ctx, orgs[i])
@@ -81,6 +88,8 @@ func ListMyOrgs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/OrganizationList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListMyOrgs"))
+	defer span.End()
 
 	listUserOrgs(ctx, ctx.Doer)
 }
@@ -111,6 +120,8 @@ func ListUserOrgs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/OrganizationList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListUserOrgs"))
+	defer span.End()
 
 	listUserOrgs(ctx, ctx.ContextUser)
 }
@@ -140,6 +151,8 @@ func GetUserOrgsPermissions(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetUserOrgsPermissions"))
+	defer span.End()
 
 	var o *user_model.User
 	if o = user.GetUserByPathParam(ctx, "org"); o == nil {
@@ -226,6 +239,8 @@ func GetAll(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/OrganizationList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetAll"))
+	defer span.End()
 
 	vMode := []api.VisibleType{api.VisibleTypePublic}
 	if ctx.IsSigned {
@@ -251,6 +266,20 @@ func GetAll(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	outside := 0
+	widest := api.VisibleTypePublic
+	for _, o := range publicOrgs {
+		if !slices.Contains(searchOpts.Visible, o.Visibility) || o.Type != user_model.UserTypeOrganization {
+			outside++
+		}
+	}
+	for _, v := range searchOpts.Visible {
+		widest = max(widest, v)
+	}
+	utils.LogListed(ctx, "org.GetAll", searchOpts.ListOptions, len(publicOrgs), maxResults,
+		attribute.String("list_visibility_max", widest.String()), attribute.Bool("is_signed_in", ctx.IsSigned),
+		attribute.Bool("actor_is_admin", ctx.IsUserSiteAdmin()), attribute.Bool("token_public_only", ctx.PublicOnly),
+		attribute.Int64("listed_outside_filter", int64(outside)))
 	orgs := make([]*api.Organization, len(publicOrgs))
 	for i := range publicOrgs {
 		orgs[i] = convert.ToOrganization(ctx, organization.OrgFromUser(publicOrgs[i]))
@@ -282,7 +311,13 @@ func Create(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_create")
+	defer span.End()
+
 	form := web.GetForm[*api.CreateOrgOption](ctx)
+	span.LogAPIAttrs(attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin), attribute.Bool("actor_allow_create_org", ctx.Doer.AllowCreateOrganization),
+		attribute.Bool("admin_disable_regular_org_creation", setting.Admin.DisableRegularOrgCreation),
+		attribute.String("org_visibility_requested", string(form.Visibility)), attribute.String("org_new_name_requested", form.UserName))
 	if !ctx.Doer.CanCreateOrganization() {
 		ctx.APIError(http.StatusForbidden, "not allowed to create org")
 		return
@@ -318,6 +353,7 @@ func Create(ctx *context.APIContext) {
 	}
 
 	audit.Record(ctx, audit_model.OrganizationCreate, org.AsUser())
+	logOrgAfter(ctx, span, org.ID)
 
 	ctx.JSON(http.StatusCreated, convert.ToOrganization(ctx, org))
 }
@@ -340,6 +376,8 @@ func Get(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Organization"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.Get"))
+	defer span.End()
 
 	if !organization.HasOrgOrUserVisible(ctx, ctx.Org.Organization.AsUser(), ctx.Doer) {
 		ctx.APIErrorNotFound()
@@ -380,9 +418,12 @@ func Rename(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_rename")
+	defer span.End()
 
 	form := web.GetForm[*api.RenameOrgOption](ctx)
 	orgUser := ctx.Org.Organization.AsUser()
+	span.LogAPIAttrs(attribute.String("org_name_requested", form.NewName))
 	if err := user_service.RenameUser(ctx, orgUser, form.NewName, ctx.Doer); err != nil {
 		if user_model.IsErrUserAlreadyExist(err) || db.IsErrNameReserved(err) || db.IsErrNamePatternNotAllowed(err) || db.IsErrNameCharsNotAllowed(err) {
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
@@ -391,6 +432,7 @@ func Rename(ctx *context.APIContext) {
 		}
 		return
 	}
+	logOrgAfter(ctx, span, ctx.Org.Organization.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -419,8 +461,14 @@ func Edit(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Organization"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_edit")
+	defer span.End()
 
 	form := web.GetForm[*api.EditOrgOption](ctx)
+	span.LogAPIAttrs(attribute.String("org_visibility_before", ctx.Org.Organization.Visibility.String()))
+	if form.Visibility != nil {
+		span.LogAPIAttrs(attribute.String("org_visibility_requested", string(*form.Visibility)))
+	}
 
 	if err := org.UpdateOrgEmailAddress(ctx, ctx.Org.Organization, form.Email); err != nil {
 		if errors.Is(err, util.ErrInvalidArgument) {
@@ -443,6 +491,7 @@ func Edit(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logOrgAfter(ctx, span, ctx.Org.Organization.ID)
 
 	ctx.JSON(http.StatusOK, convert.ToOrganization(ctx, ctx.Org.Organization))
 }
@@ -465,11 +514,18 @@ func Delete(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete")
+	defer span.End()
 
 	if err := org.DeleteOrganization(ctx, ctx.Org.Organization, false); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	_, err := user_model.GetUserByID(ctx, ctx.Org.Organization.ID)
+	if err != nil && !user_model.IsErrUserNotExist(err) {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Bool("org_exists_after", err == nil))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -503,6 +559,8 @@ func ListOrgActivityFeeds(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ActivityFeedsList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListOrgActivityFeeds"))
+	defer span.End()
 
 	includePrivate := false
 	if ctx.IsSigned {
@@ -540,27 +598,48 @@ func ListOrgActivityFeeds(ctx *context.APIContext) {
 	ctx.JSON(http.StatusOK, convert.ToActivities(ctx, feeds, ctx.Doer))
 }
 
-func deleteOrgReposBackground(ctx gocontext.Context, org *organization.Organization, repoIDs []int64, doer *user_model.User) {
+func deleteOrgReposBackground(ctx gocontext.Context, link trace.Link, org *organization.Organization, repoIDs []int64, doer *user_model.User) {
+	ctx, span := tracer.Start(ctx, "org_repos_delete_background", trace.WithNewRoot(), trace.WithLinks(link), trace.WithAttributes(
+		attribute.Int64("org_id", org.ID), attribute.Int64("actor_id", doer.ID), attribute.Int64("repos_seen", int64(len(repoIDs)))))
+	deleted, failed := 0, 0
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("panic during org repo deletion: %v, stack: %v", r, log.Stack(2))
+			span.RecordError(fmt.Errorf("panic: %v", r))
+			span.SetStatus(codes.Error, "panic")
 		}
+		left, err := db.GetEngine(ctx).In("id", repoIDs).Count(new(repo_model.Repository))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.Int64("repos_deleted", int64(deleted)), attribute.Int64("repos_delete_failed", int64(failed)),
+			attribute.Int64("repos_requested_left", left), attribute.String("outcome", util.Iif(failed == 0, "done", "partial")))
+		if failed > 0 {
+			span.SetStatus(codes.Error, fmt.Sprintf("%d of %d repositories not deleted", failed, len(repoIDs)))
+		}
+		span.End()
 	}()
 
 	for _, repoID := range repoIDs {
 		repo, err := repo_model.GetRepositoryByID(ctx, repoID)
 		if err != nil {
+			failed++
+			span.RecordError(err)
 			desc := fmt.Sprintf("Failed to get repository ID %d in org %s: %v", repoID, org.Name, err)
 			_ = system_model.CreateNotice(ctx, system_model.NoticeRepository, desc)
 			log.Error("GetRepositoryByID failed: %v", desc)
 			continue
 		}
 		if err := repo_service.DeleteRepository(ctx, doer, repo, true); err != nil {
+			failed++
+			span.RecordError(err)
 			desc := fmt.Sprintf("Failed to delete repository %s (ID: %d) in org %s: %v", repo.Name, repo.ID, org.Name, err)
 			_ = system_model.CreateNotice(ctx, system_model.NoticeRepository, desc)
 			log.Error("DeleteRepository failed: %v", desc)
 			continue
 		}
+		deleted++
 		log.Info("Successfully deleted repository %s (ID: %d) in org %s", repo.Name, repo.ID, org.Name)
 	}
 	log.Info("Completed deletion of repositories in org %s", org.Name)
@@ -587,6 +666,8 @@ func DeleteOrgRepos(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete_org_repos")
+	defer span.End()
 
 	// Intentionally it only loads repository IDs to avoid loading too much data into memory
 	// There is no need to do pagination here as the number of repositories is expected to be manageable
@@ -595,14 +676,65 @@ func DeleteOrgRepos(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("org_repos_count", int64(len(repoIDs))))
 
 	if len(repoIDs) == 0 {
 		ctx.Status(http.StatusNoContent)
 		return
 	}
+	span.Outcome("queued")
 
 	// Start deletion (slow) in background with detached context, so it can continue even if the request is canceled
-	go deleteOrgReposBackground(graceful.GetManager().ShutdownContext(), ctx.Org.Organization, repoIDs, ctx.Doer)
+	go deleteOrgReposBackground(graceful.GetManager().ShutdownContext(), trace.LinkFromContext(ctx), ctx.Org.Organization, repoIDs, ctx.Doer)
 
 	ctx.Status(http.StatusAccepted)
+}
+
+// logOrgAfter reads the organization back as stored after the change.
+func logOrgAfter(ctx *context.APIContext, span *utils.APISpan, orgID int64) {
+	o, err := user_model.GetUserByID(ctx, orgID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("org_id", o.ID), attribute.String("org_visibility_after", o.Visibility.String()),
+		attribute.String("org_name_after", o.LowerName), attribute.Int64("user_type", int64(o.Type)))
+}
+
+// logUserOrgsListed logs whose organizations were listed and how widely, beside the listed organizations,
+// counted apart, that the user is not a member of or, below private visibility, is a private member of.
+func logUserOrgsListed(ctx *context.APIContext, u *user_model.User, opts organization.FindOrgOptions, orgs []*organization.Organization, total int64) {
+	ids := make([]int64, 0, len(orgs))
+	outside := 0
+	for _, o := range orgs {
+		ids = append(ids, o.ID)
+		if o.Visibility > opts.IncludeVisibility {
+			outside++
+		}
+	}
+	var memberRows, privateRows int64
+	if len(ids) > 0 {
+		var err error
+		if memberRows, err = db.GetEngine(ctx).Where("uid = ?", u.ID).In("org_id", ids).Count(new(organization.OrgUser)); err != nil {
+			utils.CurrentAPISpan(ctx).Fail(err)
+			return
+		}
+		if privateRows, err = db.GetEngine(ctx).Where("uid = ? AND is_public = ?", u.ID, false).In("org_id", ids).Count(new(organization.OrgUser)); err != nil {
+			utils.CurrentAPISpan(ctx).Fail(err)
+			return
+		}
+	}
+	if opts.IncludeVisibility != api.VisibleTypePrivate {
+		outside += int(privateRows)
+	}
+	attrs := []attribute.KeyValue{
+		attribute.Int64("user_id", u.ID), attribute.String("list_visibility_max", opts.IncludeVisibility.String()),
+		attribute.Bool("is_signed_in", ctx.IsSigned), attribute.Bool("actor_is_admin", ctx.IsUserSiteAdmin()),
+		attribute.Bool("token_public_only", ctx.PublicOnly),
+		attribute.Int64("listed_foreign", int64(len(ids))-memberRows), attribute.Int64("listed_outside_filter", int64(outside)),
+	}
+	if ctx.Doer != nil {
+		attrs = append(attrs, attribute.Bool("actor_is_restricted", ctx.Doer.IsRestricted))
+	}
+	utils.LogListed(ctx, "org.ListUserOrgs", opts.ListOptions, len(orgs), total, attrs...)
 }

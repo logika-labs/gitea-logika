@@ -21,7 +21,24 @@ import (
 	"gitea.dev/modules/timeutil"
 
 	"github.com/mholt/archives"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/dump")
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
 
 var SupportedOutputTypes = []string{"zip", "tar", "tar.sz", "tar.gz", "tar.xz", "tar.bz2", "tar.br", "tar.lz4", "tar.zst"}
 
@@ -71,14 +88,29 @@ type Dumper struct {
 	errArchiveJob   chan error
 
 	globalExcludeAbsPaths []string
+
+	span             trace.Span
+	output           *countingWriter
+	entriesAdded     int64
+	pathsExcluded    int64
+	irregularSkipped int64
 }
 
-func NewDumper(ctx context.Context, format string, output io.Writer) (*Dumper, error) {
+func NewDumper(ctx context.Context, format string, output io.Writer) (_ *Dumper, err error) {
+	ctx, span := tracer.Start(ctx, "dump_archive", trace.WithAttributes(attribute.String("dump_format", format)))
+	counted := &countingWriter{w: output}
 	d := &Dumper{
 		jobs:            make(chan archives.ArchiveAsyncJob, 1),
 		errArchiveAsync: make(chan error, 1),
 		errArchiveJob:   make(chan error, 1),
+		span:            span,
+		output:          counted,
 	}
+	defer func() {
+		if err != nil {
+			d.endSpan(err)
+		}
+	}()
 
 	// TODO: in the future, we could completely drop the "mholt/archives" dependency.
 	// Then we only need to support "zip" and ".tar.gz" natively, and let users provide custom command line tools
@@ -107,13 +139,26 @@ func NewDumper(ctx context.Context, format string, output io.Writer) (*Dumper, e
 		return nil, fmt.Errorf("unsupported format: %s", format)
 	}
 	go func() {
-		d.errArchiveAsync <- comp.ArchiveAsync(ctx, output, d.jobs)
+		d.errArchiveAsync <- comp.ArchiveAsync(ctx, counted, d.jobs)
 		close(d.errArchiveAsync)
 	}()
 	return d, nil
 }
 
-func (dumper *Dumper) runArchiveJob(job archives.ArchiveAsyncJob) error {
+func (dumper *Dumper) recordError(err error) error {
+	if err != nil {
+		dumper.span.RecordError(err)
+		dumper.span.SetStatus(codes.Error, err.Error())
+	}
+	return err
+}
+
+func (dumper *Dumper) runArchiveJob(job archives.ArchiveAsyncJob) (err error) {
+	defer func() {
+		if err == nil {
+			dumper.entriesAdded++
+		}
+	}()
 	dumper.jobs <- job
 	select {
 	case err := <-dumper.errArchiveAsync:
@@ -128,6 +173,10 @@ func (dumper *Dumper) runArchiveJob(job archives.ArchiveAsyncJob) error {
 
 // AddFileByPath adds a file by its filesystem path
 func (dumper *Dumper) AddFileByPath(filePath, absPath string) error {
+	return dumper.recordError(dumper.addFileByPath(filePath, absPath))
+}
+
+func (dumper *Dumper) addFileByPath(filePath, absPath string) error {
 	if dumper.Verbose {
 		log.Info("Adding local file %s", filePath)
 	}
@@ -171,15 +220,27 @@ func (dumper *Dumper) AddFileByReader(r io.Reader, info os.FileInfo, customName 
 		NameInArchive: customName,
 		Open:          func() (fs.File, error) { return &readerFile{r, info}, nil },
 	}
-	return dumper.runArchiveJob(archives.ArchiveAsyncJob{
+	return dumper.recordError(dumper.runArchiveJob(archives.ArchiveAsyncJob{
 		File:   fileInfo,
 		Result: dumper.errArchiveJob,
-	})
+	}))
 }
 
-func (dumper *Dumper) Close() error {
+func (dumper *Dumper) Close() (err error) {
+	defer func() { dumper.endSpan(err) }()
 	close(dumper.jobs)
 	return <-dumper.errArchiveAsync
+}
+
+func (dumper *Dumper) endSpan(err error) {
+	dumper.span.SetAttributes(
+		attribute.Int64("dump_entries_added", dumper.entriesAdded),
+		attribute.Int64("dump_paths_excluded", dumper.pathsExcluded),
+		attribute.Int64("dump_irregular_skipped", dumper.irregularSkipped),
+		attribute.Int64("dump_bytes_written", dumper.output.n),
+	)
+	_ = dumper.recordError(err)
+	dumper.span.End()
 }
 
 func (dumper *Dumper) normalizeFilePath(absPath string) string {
@@ -206,7 +267,7 @@ func (dumper *Dumper) AddRecursiveExclude(insidePath, absPath string, excludes [
 	for i := range excludes {
 		excludes[i] = dumper.normalizeFilePath(excludes[i])
 	}
-	return dumper.addFileOrDir(insidePath, absPath, excludes)
+	return dumper.recordError(dumper.addFileOrDir(insidePath, absPath, excludes))
 }
 
 func (dumper *Dumper) addFileOrDir(insidePath, absPath string, excludes []string) error {
@@ -227,12 +288,13 @@ func (dumper *Dumper) addFileOrDir(insidePath, absPath string, excludes []string
 	for _, file := range files {
 		currentAbsPath := filepath.Join(absPath, file.Name())
 		if dumper.shouldExclude(currentAbsPath, excludes) {
+			dumper.pathsExcluded++
 			continue
 		}
 
 		currentInsidePath := path.Join(insidePath, file.Name())
 		if file.IsDir() {
-			if err := dumper.AddFileByPath(currentInsidePath, currentAbsPath); err != nil {
+			if err := dumper.addFileByPath(currentInsidePath, currentAbsPath); err != nil {
 				return err
 			}
 			if err = dumper.addFileOrDir(currentInsidePath, currentAbsPath, excludes); err != nil {
@@ -253,9 +315,11 @@ func (dumper *Dumper) addFileOrDir(insidePath, absPath string, excludes []string
 				shouldAdd = targetStat.Mode().IsRegular()
 			}
 			if shouldAdd {
-				if err = dumper.AddFileByPath(currentInsidePath, currentAbsPath); err != nil {
+				if err = dumper.addFileByPath(currentInsidePath, currentAbsPath); err != nil {
 					return err
 				}
+			} else {
+				dumper.irregularSkipped++
 			}
 		}
 	}

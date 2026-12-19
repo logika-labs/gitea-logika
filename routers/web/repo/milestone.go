@@ -10,17 +10,21 @@ import (
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/models/renderhelper"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/markup/markdown"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	"gitea.dev/services/issue"
 
 	"xorm.io/builder"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -31,6 +35,9 @@ const (
 
 // Milestones render milestones page
 func Milestones(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "milestones", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.milestones")
 	ctx.Data["PageIsIssueList"] = true
 	ctx.Data["PageIsMilestones"] = true
@@ -104,18 +111,22 @@ func NewMilestone(ctx *context.Context) {
 
 // NewMilestonePost response for creating milestone
 func NewMilestonePost(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "milestone_create")
+	defer span.End()
 	form := web.GetForm[*forms.CreateMilestoneForm](ctx)
 	ctx.Data["Title"] = ctx.Tr("repo.milestones.new")
 	ctx.Data["PageIsIssueList"] = true
 	ctx.Data["PageIsMilestones"] = true
 
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.HTML(http.StatusOK, tplMilestoneNew)
 		return
 	}
 
 	deadlineUnix, err := common.ParseDeadlineDateToEndOfDay(form.Deadline)
 	if err != nil {
+		span.Refuse("invalid_deadline")
 		ctx.Data["Err_Deadline"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("repo.milestones.invalid_due_date_format"), tplMilestoneNew, &form)
 		return
@@ -127,6 +138,7 @@ func NewMilestonePost(ctx *context.Context) {
 		Content:      form.Content,
 		DeadlineUnix: deadlineUnix,
 	}); err != nil {
+		span.Fail(err)
 		ctx.ServerError("NewMilestone", err)
 		return
 	}
@@ -137,6 +149,9 @@ func NewMilestonePost(ctx *context.Context) {
 
 // EditMilestone render edting milestone page
 func EditMilestone(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "milestone_edit", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.milestones.edit")
 	ctx.Data["PageIsMilestones"] = true
 	ctx.Data["PageIsEditMilestone"] = true
@@ -160,18 +175,22 @@ func EditMilestone(ctx *context.Context) {
 
 // EditMilestonePost response for edting milestone
 func EditMilestonePost(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "milestone_update", attribute.Int64("milestone_id", ctx.PathParamInt64("id")))
+	defer span.End()
 	form := web.GetForm[*forms.CreateMilestoneForm](ctx)
 	ctx.Data["Title"] = ctx.Tr("repo.milestones.edit")
 	ctx.Data["PageIsMilestones"] = true
 	ctx.Data["PageIsEditMilestone"] = true
 
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.HTML(http.StatusOK, tplMilestoneNew)
 		return
 	}
 
 	deadlineUnix, err := common.ParseDeadlineDateToEndOfDay(form.Deadline)
 	if err != nil {
+		span.Refuse("invalid_deadline")
 		ctx.Data["Err_Deadline"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("repo.milestones.invalid_due_date_format"), tplMilestoneNew, &form)
 		return
@@ -182,14 +201,17 @@ func EditMilestonePost(ctx *context.Context) {
 		if issues_model.IsErrMilestoneNotExist(err) {
 			ctx.NotFound(nil)
 		} else {
+			span.Fail(err)
 			ctx.ServerError("GetMilestoneByRepoID", err)
 		}
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("milestone_repo_id", m.RepoID))
 	m.Name = form.Title
 	m.Content = form.Content
 	m.DeadlineUnix = deadlineUnix
 	if err = issues_model.UpdateMilestone(ctx, m, m.IsClosed); err != nil {
+		span.Fail(err)
 		ctx.ServerError("UpdateMilestone", err)
 		return
 	}
@@ -200,6 +222,8 @@ func EditMilestonePost(ctx *context.Context) {
 
 // ChangeMilestoneStatus response for change a milestone's status
 func ChangeMilestoneStatus(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "milestone_status", attribute.Int64("milestone_id", ctx.PathParamInt64("id")))
+	defer span.End()
 	var toClose bool
 	switch ctx.PathParam("action") {
 	case "open":
@@ -207,6 +231,7 @@ func ChangeMilestoneStatus(ctx *context.Context) {
 	case "close":
 		toClose = true
 	default:
+		span.Refuse("invalid_action")
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/milestones")
 		return
 	}
@@ -216,6 +241,7 @@ func ChangeMilestoneStatus(ctx *context.Context) {
 		if issues_model.IsErrMilestoneNotExist(err) {
 			ctx.NotFound(err)
 		} else {
+			span.Fail(err)
 			ctx.ServerError("ChangeMilestoneStatusByIDAndRepoID", err)
 		}
 		return
@@ -225,7 +251,10 @@ func ChangeMilestoneStatus(ctx *context.Context) {
 
 // DeleteMilestone delete a milestone
 func DeleteMilestone(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "milestone_delete", attribute.Int64("milestone_id", ctx.FormInt64("id")))
+	defer span.End()
 	if err := issues_model.DeleteMilestoneByRepoID(ctx, ctx.Repo.Repository.ID, ctx.FormInt64("id")); err != nil {
+		span.Fail(err)
 		ctx.Flash.Error("DeleteMilestoneByRepoID: " + err.Error())
 	} else {
 		ctx.Flash.Success(ctx.Tr("repo.milestones.deletion_success"))
@@ -236,6 +265,9 @@ func DeleteMilestone(ctx *context.Context) {
 
 // MilestoneIssuesAndPulls lists all the issues and pull requests of the milestone
 func MilestoneIssuesAndPulls(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "milestone", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	milestoneID := ctx.PathParamInt64("id")
 	projectIDs := parseProjectIDsFromQuery(ctx)
 	milestone, err := issues_model.GetMilestoneByRepoID(ctx, ctx.Repo.Repository.ID, milestoneID)
@@ -259,7 +291,7 @@ func MilestoneIssuesAndPulls(ctx *context.Context) {
 	ctx.Data["Title"] = milestone.Name
 	ctx.Data["Milestone"] = milestone
 
-	isPull, ok := common.ParseIssueFilterTypeIsPullWithPermission(ctx.Repo.Permission, ctx.FormString("type"))
+	isPull, ok := issueTypeFilter(ctx, ctx.FormString("type"))
 	if !ok {
 		ctx.HTTPError(http.StatusForbidden, "no permission to read issues or pulls")
 		return

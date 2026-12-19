@@ -6,6 +6,7 @@ package repository
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +32,9 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/templates/vars"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // CreateRepoOptions contains the create repository options
@@ -187,7 +191,23 @@ func initRepository(ctx context.Context, u *user_model.User, repo *repo_model.Re
 // if needsUpdateToReady is true, it will update the repository status to ready when success
 func CreateRepositoryDirectly(ctx context.Context, doer, owner *user_model.User,
 	opts CreateRepoOptions, needsUpdateToReady bool,
-) (*repo_model.Repository, error) {
+) (_ *repo_model.Repository, err error) {
+	ctx, span := tracer.Start(ctx, "repo_create", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Int64("owner_id", owner.ID),
+		attribute.Bool("owner_is_org", owner.IsOrganization()),
+		attribute.Int("owner_repo_limit", owner.MaxCreationLimit()),
+		attribute.Int64("owner_num_repos_before", readIntCol(ctx, "user", "num_repos", owner.ID)),
+		attribute.String("repo_name_requested", opts.Name),
+		attribute.Bool("is_private_requested", opts.IsPrivate),
+		attribute.Bool("is_mirror", opts.IsMirror),
+		attribute.Bool("auto_init", opts.AutoInit),
+		attribute.String("object_format_requested", opts.ObjectFormatName),
+		attribute.Bool("needs_update_to_ready", needsUpdateToReady),
+	))
+	var created *repo_model.Repository
+	defer func() { endRepoCreateSpan(ctx, span, doer, created, err) }()
 	if !doer.CanCreateRepoIn(owner) {
 		return nil, repo_model.ErrReachLimitOfRepo{
 			Limit: owner.MaxRepoCreation,
@@ -236,12 +256,13 @@ func CreateRepositoryDirectly(ctx context.Context, doer, owner *user_model.User,
 	}
 
 	// 1 - create the repository database operations first
-	err := db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		return createRepositoryInDB(ctx, doer, owner, repo, false)
 	})
 	if err != nil {
 		return nil, err
 	}
+	created = repo
 
 	// last - clean up if something goes wrong
 	// WARNING: Don't override all later err with local variables
@@ -256,6 +277,7 @@ func CreateRepositoryDirectly(ctx context.Context, doer, owner *user_model.User,
 	if opts.IsMirror {
 		return repo, nil
 	}
+	span.SetAttributes(attribute.String("default_branch_requested", opts.DefaultBranch))
 
 	// 2 - check whether the repository with the same storage exists
 	var isExist bool
@@ -430,6 +452,51 @@ func createRepositoryInDB(ctx context.Context, doer, u *user_model.User, repo *r
 	}
 
 	return nil
+}
+
+// endRepoCreateSpan closes a repository creation's span with its outcome and the state it left
+func endRepoCreateSpan(ctx context.Context, span trace.Span, doer *user_model.User, repo *repo_model.Repository, err error) {
+	outcome := "done"
+	switch {
+	case err == nil:
+	case repo_model.IsErrReachLimitOfRepo(err):
+		outcome = "refused_limit"
+	case repo_model.IsErrRepoAlreadyExist(err):
+		outcome = "refused_name_taken"
+	case repo_model.IsErrRepoFilesAlreadyExist(err):
+		outcome = "refused_files_exist"
+	case db.IsErrNameReserved(err) || db.IsErrNamePatternNotAllowed(err) || db.IsErrNameCharsNotAllowed(err):
+		outcome = "refused_name_invalid"
+	case errors.Is(err, user_model.ErrBlockedUser):
+		outcome = "refused_blocked"
+	case IsErrForkAlreadyExist(err):
+		outcome = "refused_already_forked"
+	default:
+		outcome = "failed"
+		failSpan(span, err)
+	}
+	span.SetAttributes(attribute.String("outcome", outcome))
+	if repo != nil && repo.ID > 0 {
+		var accessMode int64
+		if _, errMode := db.GetEngine(ctx).Table("access").Where("user_id=? AND repo_id=?", doer.ID, repo.ID).Cols("mode").Get(&accessMode); errMode != nil {
+			failSpan(span, errMode)
+		}
+		gitExists, errExist := git.IsRepositoryExist(ctx, repo)
+		if errExist != nil {
+			failSpan(span, errExist)
+		}
+		span.SetAttributes(
+			attribute.Int64("repo_id", repo.ID),
+			attribute.Int64("repo_rows_after", countRows(ctx, "repository", "id=?", repo.ID)),
+			attribute.Int64("owner_num_repos_after", readIntCol(ctx, "user", "num_repos", repo.OwnerID)),
+			attribute.Int("repo_status_after", int(readIntCol(ctx, "repository", "status", repo.ID))),
+			attribute.Bool("repo_is_private_after", readBoolCol(ctx, "repository", "is_private", repo.ID)),
+			attribute.Int64("actor_access_mode_after", accessMode),
+			attribute.Bool("git_repo_exists_after", gitExists),
+			attribute.Int64("repo_units_after", countRows(ctx, "repo_unit", "repo_id=?", repo.ID)),
+		)
+	}
+	span.End()
 }
 
 func cleanupRepository(repo *repo_model.Repository) {

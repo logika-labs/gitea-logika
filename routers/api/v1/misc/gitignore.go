@@ -10,7 +10,10 @@ import (
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Shows a list of all Gitignore templates
@@ -23,6 +26,9 @@ func ListGitignoresTemplates(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/GitignoreTemplateList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.ListGitignoresTemplates"))
+	defer span.End()
+
 	ctx.JSON(http.StatusOK, repo_module.Gitignores)
 }
 
@@ -44,6 +50,9 @@ func GetGitignoreTemplateInfo(ctx *context.APIContext) {
 	//     "$ref": "#/responses/GitignoreTemplateInfo"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.GetGitignoreTemplateInfo"))
+	defer span.End()
+
 	name := util.PathJoinRelX(ctx.PathParam("name"))
 
 	text, err := options.Gitignore(name)

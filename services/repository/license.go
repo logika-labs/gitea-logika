@@ -21,6 +21,8 @@ import (
 	"gitea.dev/modules/util"
 
 	licenseclassifier "github.com/google/licenseclassifier/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -68,37 +70,51 @@ type LicenseUpdaterOptions struct {
 }
 
 func repoLicenseUpdater(items ...*LicenseUpdaterOptions) []*LicenseUpdaterOptions {
-	ctx := graceful.GetManager().ShutdownContext()
-
 	for _, opts := range items {
-		repo, err := repo_model.GetRepositoryByID(ctx, opts.RepoID)
-		if err != nil {
-			log.Error("repoLicenseUpdater [%d] failed: GetRepositoryByID: %v", opts.RepoID, err)
-			continue
-		}
-		if repo.IsEmpty {
-			continue
-		}
-
-		func() {
-			gitRepo, err := git.OpenRepository(ctx, repo)
-			if err != nil {
-				log.Error("repoLicenseUpdater [%d] failed: OpenRepository: %v", opts.RepoID, err)
-				return
-			}
-			defer gitRepo.Close()
-
-			commit, err := gitRepo.GetBranchCommit(ctx, repo.DefaultBranch)
-			if err != nil {
-				log.Error("repoLicenseUpdater [%d] failed: GetBranchCommit: %v", opts.RepoID, err)
-				return
-			}
-			if err = UpdateRepoLicenses(ctx, repo, gitRepo, commit); err != nil {
-				log.Error("repoLicenseUpdater [%d] failed: updateRepoLicenses: %v", opts.RepoID, err)
-			}
-		}()
+		updateOneRepoLicenses(opts.RepoID)
 	}
 	return nil
+}
+
+func updateOneRepoLicenses(repoID int64) {
+	ctx, span := tracer.Start(graceful.GetManager().ShutdownContext(), "repo_license_update", trace.WithNewRoot(), trace.WithAttributes(attribute.Int64("repo_id", repoID)))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+	fail := func(format string, err error) {
+		log.Error(format, repoID, err)
+		failSpan(span, err)
+	}
+	repo, err := repo_model.GetRepositoryByID(ctx, repoID)
+	if err != nil {
+		fail("repoLicenseUpdater [%d] failed: GetRepositoryByID: %v", err)
+		return
+	}
+	span.SetAttributes(attribute.Bool("repo_is_empty", repo.IsEmpty))
+	if repo.IsEmpty {
+		outcome = "skipped_empty"
+		return
+	}
+
+	gitRepo, err := git.OpenRepository(ctx, repo)
+	if err != nil {
+		fail("repoLicenseUpdater [%d] failed: OpenRepository: %v", err)
+		return
+	}
+	defer gitRepo.Close()
+
+	commit, err := gitRepo.GetBranchCommit(ctx, repo.DefaultBranch)
+	if err != nil {
+		fail("repoLicenseUpdater [%d] failed: GetBranchCommit: %v", err)
+		return
+	}
+	if err = UpdateRepoLicenses(ctx, repo, gitRepo, commit); err != nil {
+		fail("repoLicenseUpdater [%d] failed: updateRepoLicenses: %v", err)
+		return
+	}
+	outcome = "done"
 }
 
 func SyncRepoLicenses(ctx context.Context) error {
@@ -183,11 +199,13 @@ func resolveLicenses(ctx context.Context, gitRepo *git.Repository, commit *git.C
 		}
 		r, err := entry.Blob(gitRepo).DataAsync(ctx)
 		if err != nil {
+			failSpan(trace.SpanFromContext(ctx), err)
 			continue
 		}
 		found, err := detectLicense(r)
 		_ = r.Close()
 		if err != nil {
+			failSpan(trace.SpanFromContext(ctx), err)
 			continue
 		}
 		for _, license := range found {
@@ -203,11 +221,25 @@ func UpdateRepoLicenses(ctx context.Context, repo *repo_model.Repository, gitRep
 	if err != nil {
 		return err
 	}
-	if len(licenses) == 0 {
-		return repo_model.CleanRepoLicenses(ctx, repo)
+	distinct := make(container.Set[string], len(licenses))
+	for _, l := range licenses {
+		distinct.Add(l.SPDXID)
 	}
-
-	return repo_model.UpdateRepoLicenses(ctx, repo, commit.ID.String(), licenses)
+	if len(licenses) == 0 {
+		err = repo_model.CleanRepoLicenses(ctx, repo)
+	} else {
+		err = repo_model.UpdateRepoLicenses(ctx, repo, commit.ID.String(), licenses)
+	}
+	if err != nil {
+		return err
+	}
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.Int("licenses_detected", len(licenses)),
+		attribute.Int("licenses_detected_distinct", len(distinct)),
+		attribute.Int64("license_rows_after", countRows(ctx, "repo_license", "repo_id=?", repo.ID)),
+		attribute.Int64("license_rows_stale_after", countRows(ctx, "repo_license", "repo_id=? AND commit_id<>?", repo.ID, commit.ID.String())),
+	)
+	return nil
 }
 
 // detectLicense returns the licenses detected by the given content buff

@@ -7,8 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	admin_model "gitea.dev/models/admin"
+	"gitea.dev/models/db"
+	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/json"
@@ -21,7 +24,23 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/task")
+
+func endTaskSpan(span trace.Span, outcome string, err error) {
+	span.SetAttributes(attribute.String("outcome", outcome))
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+}
 
 // taskQueue is a global queue of tasks
 var taskQueue *queue.WorkerPoolQueue[*admin_model.Task]
@@ -48,21 +67,65 @@ func Init() error {
 
 func handler(items ...*admin_model.Task) []*admin_model.Task {
 	for _, task := range items {
-		if err := Run(graceful.GetManager().ShutdownContext(), task); err != nil {
+		ctx, span := tracer.Start(graceful.GetManager().ShutdownContext(), "task_run", trace.WithNewRoot(), trace.WithAttributes(
+			attribute.Int64("migrate_task_id", task.ID),
+			attribute.Int64("migrate_task_type", int64(task.Type)),
+			attribute.Int64("repo_id", task.RepoID),
+			attribute.Int64("owner_id", task.OwnerID),
+			attribute.Int64("actor_id", task.DoerID),
+			attribute.Int64("migrate_task_status_before", int64(task.Status)),
+			attribute.String("outcome", "failed"),
+		))
+		if err := Run(ctx, task); err != nil {
 			log.Error("Run task failed: %v", err)
+			if task.Type != structs.TaskTypeMigrateRepo {
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+			}
 		}
+		span.End()
 	}
 	return nil
 }
 
 // MigrateRepository add migration repository to task
-func MigrateRepository(ctx context.Context, doer, u *user_model.User, opts base.MigrateOptions) error {
+func MigrateRepository(ctx context.Context, doer, u *user_model.User, opts base.MigrateOptions) (err error) {
+	ctx, span := tracer.Start(ctx, "task_migrate_create", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("owner_id", u.ID),
+		attribute.String("migrate_service", opts.GitServiceType.Name()),
+		attribute.Bool("migrate_private_requested", opts.Private),
+		attribute.Bool("migrate_force_private", setting.Repository.ForcePrivate),
+		attribute.Bool("migrate_mirror", opts.Mirror),
+	))
+	outcome := "failed"
+	defer func() {
+		if strings.HasPrefix(outcome, "refused_") {
+			endTaskSpan(span, outcome, nil)
+			return
+		}
+		endTaskSpan(span, outcome, err)
+	}()
+
 	task, err := CreateMigrateTask(ctx, doer, u, opts)
 	if err != nil {
+		switch {
+		case repo_model.IsErrRepoAlreadyExist(err):
+			outcome = "refused_exists"
+		case repo_model.IsErrReachLimitOfRepo(err):
+			outcome = "refused_repo_limit"
+			span.SetAttributes(attribute.Int64("migrate_owner_max_repos", int64(u.MaxCreationLimit())), attribute.Int64("migrate_owner_num_repos", int64(u.NumRepos)))
+		case db.IsErrNameReserved(err) || db.IsErrNamePatternNotAllowed(err) || db.IsErrNameCharsNotAllowed(err):
+			outcome = "refused_name"
+		}
 		return err
 	}
-
-	return taskQueue.Push(task)
+	span.SetAttributes(attribute.Int64("migrate_task_id", task.ID), attribute.Int64("repo_id", task.RepoID))
+	if err = taskQueue.Push(task); err != nil {
+		return err
+	}
+	outcome = "queued"
+	return nil
 }
 
 // CreateMigrateTask creates a migrate task
@@ -94,6 +157,10 @@ func CreateMigrateTask(ctx context.Context, doer, u *user_model.User, opts base.
 		return nil, err
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.Bool("migrate_clone_addr_has_credentials", util.SanitizeCredentialURLs(opts.CloneAddr) != opts.CloneAddr),
+		attribute.Int64("migrate_plain_secrets_left", countPlainSecrets(&opts)),
+	)
 	task := &admin_model.Task{
 		DoerID:         doer.ID,
 		OwnerID:        u.ID,
@@ -124,6 +191,7 @@ func CreateMigrateTask(ctx context.Context, doer, u *user_model.User, opts base.
 		return nil, err
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("repo_is_private", repo.IsPrivate), attribute.Bool("repo_is_mirror", repo.IsMirror), attribute.Int64("repo_status", int64(repo.Status)))
 	task.RepoID = repo.ID
 	if err = task.UpdateCols(ctx, "repo_id"); err != nil {
 		return nil, err
@@ -133,13 +201,18 @@ func CreateMigrateTask(ctx context.Context, doer, u *user_model.User, opts base.
 }
 
 // RetryMigrateTask retry a migrate task
-func RetryMigrateTask(ctx context.Context, repoID int64) error {
+func RetryMigrateTask(ctx context.Context, repoID int64) (err error) {
+	_, span := tracer.Start(ctx, "task_migrate_retry", trace.WithAttributes(attribute.Int64("repo_id", repoID)))
+	outcome := "failed"
+	defer func() { endTaskSpan(span, outcome, err) }()
 	migratingTask, err := admin_model.GetMigratingTask(ctx, repoID)
 	if err != nil {
 		log.Error("GetMigratingTask: %v", err)
 		return err
 	}
+	span.SetAttributes(attribute.Int64("migrate_task_id", migratingTask.ID), attribute.Int64("migrate_task_status_before", int64(migratingTask.Status)))
 	if migratingTask.Status == structs.TaskStatusQueued || migratingTask.Status == structs.TaskStatusRunning {
+		outcome = "skipped_active"
 		return nil
 	}
 
@@ -153,5 +226,22 @@ func RetryMigrateTask(ctx context.Context, repoID int64) error {
 		return err
 	}
 
-	return taskQueue.Push(migratingTask)
+	if err = taskQueue.Push(migratingTask); err != nil {
+		return err
+	}
+	outcome = "requeued"
+	return nil
+}
+
+// countPlainSecrets counts the credentials still in clear text in options about to be stored
+func countPlainSecrets(opts *base.MigrateOptions) (n int64) {
+	for _, v := range []string{opts.AuthPassword, opts.AuthToken, opts.AWSSecretAccessKey} {
+		if v != "" {
+			n++
+		}
+	}
+	if util.SanitizeCredentialURLs(opts.CloneAddr) != opts.CloneAddr {
+		n++
+	}
+	return n
 }

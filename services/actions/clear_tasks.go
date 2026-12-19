@@ -20,34 +20,82 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // StopZombieTasks stops tasks in running/cancelling status that haven't been updated for a long time
-func StopZombieTasks(ctx context.Context) error {
-	return stopTasksByStatuses(ctx, actions_model.FindTaskOptions{
+func StopZombieTasks(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_tasks_stop", trace.WithAttributes(
+		attribute.String("stop_reason", "zombie"),
+		attribute.Int64("stale_threshold_seconds", int64(setting.Actions.ZombieTaskTimeout.Seconds())),
+	))
+	var stats taskStopStats
+	defer func() { finishSpan(span, err, stopOutcome(stats, err)) }()
+	stats, err = stopTasksByStatuses(ctx, actions_model.FindTaskOptions{
 		UpdatedBefore: timeutil.TimeStamp(time.Now().Add(-setting.Actions.ZombieTaskTimeout).Unix()),
 	}, actions_model.StatusRunning, actions_model.StatusCancelling)
+	return err
 }
 
 // StopEndlessTasks stops running tasks with continuous updates that don't end for a long time.
 // StatusRunning only: the threshold is the task's *start* time, so including StatusCancelling would kill a
 // task mid post-cancel cleanup. StopZombieTasks covers a stalled one, keying off the last update instead.
-func StopEndlessTasks(ctx context.Context) error {
-	return stopTasksByStatuses(ctx, actions_model.FindTaskOptions{
+func StopEndlessTasks(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_tasks_stop", trace.WithAttributes(
+		attribute.String("stop_reason", "endless"),
+		attribute.Int64("stale_threshold_seconds", int64(setting.Actions.EndlessTaskTimeout.Seconds())),
+	))
+	var stats taskStopStats
+	defer func() { finishSpan(span, err, stopOutcome(stats, err)) }()
+	stats, err = stopTasksByStatuses(ctx, actions_model.FindTaskOptions{
 		StartedBefore: timeutil.TimeStamp(time.Now().Add(-setting.Actions.EndlessTaskTimeout).Unix()),
 	}, actions_model.StatusRunning)
+	return err
 }
 
-func stopTasksByStatuses(ctx context.Context, opts actions_model.FindTaskOptions, statuses ...actions_model.Status) error {
+func stopOutcome(stats taskStopStats, err error) string {
+	switch {
+	case err != nil:
+		return "failed"
+	case stats.stopFailed > 0 || stats.logFailed > 0:
+		return "partial"
+	}
+	return "done"
+}
+
+type taskStopStats struct {
+	found, stopped, stopFailed, logFailed int
+	minAge                                int64
+}
+
+func stopTasksByStatuses(ctx context.Context, opts actions_model.FindTaskOptions, statuses ...actions_model.Status) (total taskStopStats, _ error) {
+	total.minAge = -1
+	defer func() {
+		trace.SpanFromContext(ctx).SetAttributes(
+			attribute.Int64("tasks_found", int64(total.found)),
+			attribute.Int64("tasks_found_min_age_seconds", total.minAge),
+			attribute.Int64("tasks_stopped", int64(total.stopped)),
+			attribute.Int64("tasks_stop_failed", int64(total.stopFailed)),
+			attribute.Int64("task_logs_transfer_failed", int64(total.logFailed)),
+		)
+	}()
 	for _, status := range statuses {
 		optsByStatus := opts
 		optsByStatus.Status = status
-		if err := stopTasks(ctx, optsByStatus); err != nil {
-			return err
+		stats, err := stopTasks(ctx, optsByStatus)
+		total.found, total.stopped, total.stopFailed, total.logFailed = total.found+stats.found, total.stopped+stats.stopped, total.stopFailed+stats.stopFailed, total.logFailed+stats.logFailed
+		if stats.minAge >= 0 && (total.minAge < 0 || stats.minAge < total.minAge) {
+			total.minAge = stats.minAge
+		}
+		if err != nil {
+			return total, err
 		}
 	}
 
-	return nil
+	return total, nil
 }
 
 func CancelPreviousJobs(ctx context.Context, repoID int64, ref, workflowID string, event webhook_module.HookEventType) error {
@@ -150,10 +198,25 @@ func PrepareToStartRunWithConcurrency(ctx context.Context, attempt *actions_mode
 	return util.Iif(shouldBlock, actions_model.StatusBlocked, actions_model.StatusWaiting), jobs, nil
 }
 
-func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) error {
+func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) (stats taskStopStats, _ error) {
+	stats.minAge = -1
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("tasks_cutoff_unix", int64(max(opts.UpdatedBefore, opts.StartedBefore))))
 	tasks, err := db.Find[actions_model.ActionTask](ctx, opts)
 	if err != nil {
-		return fmt.Errorf("find tasks: %w", err)
+		return stats, fmt.Errorf("find tasks: %w", err)
+	}
+	stats.found = len(tasks)
+
+	// the age of the most recent task found, by the field the reason promises (last update or start)
+	now := timeutil.TimeStampNow()
+	for _, task := range tasks {
+		age := int64(now - task.Updated)
+		if opts.StartedBefore > 0 {
+			age = int64(now - task.Started)
+		}
+		if stats.minAge < 0 || age < stats.minAge {
+			stats.minAge = age
+		}
 	}
 
 	jobs := make([]*actions_model.ActionRunJob, 0, len(tasks))
@@ -173,17 +236,24 @@ func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) error {
 			return nil
 		}); err != nil {
 			log.Warn("Cannot stop task %v: %v", task.ID, err)
+			stats.stopFailed++
+			trace.SpanFromContext(ctx).RecordError(err)
 			continue
 		}
+		stats.stopped++
 
 		remove, err := actions.TransferLogs(ctx, task.LogFilename)
 		if err != nil {
 			log.Warn("Cannot transfer logs of task %v: %v", task.ID, err)
+			stats.logFailed++
+			trace.SpanFromContext(ctx).RecordError(err)
 			continue
 		}
 		task.LogInStorage = true
 		if err := actions_model.UpdateTask(ctx, task, "log_in_storage"); err != nil {
 			log.Warn("Cannot update task %v: %v", task.ID, err)
+			stats.logFailed++
+			trace.SpanFromContext(ctx).RecordError(err)
 			continue
 		}
 		remove()
@@ -192,11 +262,16 @@ func stopTasks(ctx context.Context, opts actions_model.FindTaskOptions) error {
 	NotifyWorkflowJobsAndRunsStatusUpdate(ctx, jobs)
 	EmitJobsIfReadyByJobs(jobs)
 
-	return nil
+	return stats, nil
 }
 
 // CancelAbandonedJobs cancels jobs that have not been picked by any runner for a long time
-func CancelAbandonedJobs(ctx context.Context) error {
+func CancelAbandonedJobs(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_jobs_abandon", trace.WithAttributes(
+		attribute.Int64("stale_threshold_seconds", int64(setting.Actions.AbandonedJobTimeout.Seconds())),
+	))
+	outcome := "failed"
+	defer func() { finishSpan(span, err, outcome) }()
 	abandonedJobs, err := db.Find[actions_model.ActionRunJob](ctx, actions_model.FindRunJobOptions{
 		Statuses:      []actions_model.Status{actions_model.StatusWaiting, actions_model.StatusBlocked, actions_model.StatusPending},
 		UpdatedBefore: timeutil.TimeStampNow().AddDuration(-setting.Actions.AbandonedJobTimeout),
@@ -205,10 +280,30 @@ func CancelAbandonedJobs(ctx context.Context) error {
 		log.Warn("find abandoned jobs: %v", err)
 		return err
 	}
+	now := timeutil.TimeStampNow()
+	minAge, foundDone := int64(-1), 0
+	for _, job := range abandonedJobs {
+		if age := int64(now - job.Updated); minAge < 0 || age < minAge {
+			minAge = age
+		}
+		if job.Status.IsDone() || job.Status == actions_model.StatusRunning {
+			foundDone++
+		}
+	}
 
-	updatedJobs, err := actions_model.CancelJobs(ctx, abandonedJobs, false)
-	if err != nil {
-		log.Warn("cancel abandoned jobs: %v", err)
+	updatedJobs, cancelErr := actions_model.CancelJobs(ctx, abandonedJobs, false)
+	span.SetAttributes(
+		attribute.Int64("jobs_found", int64(len(abandonedJobs))),
+		attribute.Int64("jobs_found_min_age_seconds", minAge),
+		attribute.Int64("jobs_found_started_or_done", int64(foundDone)),
+		attribute.Int64("jobs_cancelled", int64(len(updatedJobs))),
+	)
+	outcome = "done"
+	if cancelErr != nil {
+		log.Warn("cancel abandoned jobs: %v", cancelErr)
+		outcome = "partial"
+		span.RecordError(cancelErr)
+		span.SetStatus(codes.Error, cancelErr.Error())
 	}
 
 	NotifyWorkflowJobsAndRunsStatusUpdate(ctx, updatedJobs)

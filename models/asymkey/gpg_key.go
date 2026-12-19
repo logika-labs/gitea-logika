@@ -16,6 +16,8 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -224,18 +226,50 @@ func deleteGPGKey(ctx context.Context, keyID string) (int64, error) {
 
 // DeleteGPGKey deletes GPG key information in database.
 func DeleteGPGKey(ctx context.Context, doer *user_model.User, id int64) (err error) {
+	ctx, span := tracer.Start(ctx, "gpg_key_delete", trace.WithAttributes(
+		attribute.Int64("user_id", doer.ID),
+		attribute.Int64("key_id", id),
+	))
+	outcome := "failed"
+	defer func() { endOutcome(span, outcome, err) }()
 	key, err := GetGPGKeyForUserByID(ctx, doer.ID, id)
 	if err != nil {
 		if IsErrGPGKeyNotExist(err) {
+			outcome = "skipped_not_found"
 			return nil
 		}
 		return fmt.Errorf("GetPublicKeyByID: %w", err)
 	}
+	span.SetAttributes(attribute.Int64("key_owner_id", key.OwnerID))
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
-		_, err = deleteGPGKey(ctx, key.KeyID)
+	err = db.WithTx(ctx, func(ctx context.Context) error {
+		n, err := deleteGPGKey(ctx, key.KeyID)
+		span.SetAttributes(attribute.Int64("rows_deleted", n))
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where("key_id = ? OR primary_key_id = ?", key.KeyID, key.KeyID).Count(new(GPGKey))
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("gpg_key_rows_left", left))
+	outcome = "deleted"
+	return nil
+}
+
+// setStoredGPGKeyAttrs reads the GPG key back, so rules see what was written rather than what was meant.
+func setStoredGPGKeyAttrs(ctx context.Context, span trace.Span, id int64) {
+	stored, has, err := db.Get[GPGKey](ctx, builder.Eq{"id": id})
+	if err != nil || !has {
+		return
+	}
+	span.SetAttributes(
+		attribute.Int64("key_id", stored.ID),
+		attribute.Int64("key_owner_id_after", stored.OwnerID),
+		attribute.Bool("gpg_key_verified_after", stored.Verified),
+	)
 }
 
 func FindGPGKeyWithSubKeys(ctx context.Context, keyID string) ([]*GPGKey, error) {

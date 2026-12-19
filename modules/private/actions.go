@@ -21,5 +21,5 @@ func GenerateActionsRunnerToken(ctx context.Context, scope string) (*ResponseTex
 		Scope: scope,
 	})
 
-	return requestJSONResp(req, &ResponseText{})
+	return requestJSONResp(ctx, "actions/generate_actions_runner_token", req, &ResponseText{})
 }

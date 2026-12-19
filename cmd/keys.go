@@ -7,12 +7,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/private"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // NewKeysCommand returns the internal SSH key lookup sub-command.
@@ -53,22 +56,37 @@ func NewKeysCommand() *cli.Command {
 	}
 }
 
-func runKeys(ctx context.Context, c *cli.Command) error {
+func runKeys(ctx context.Context, c *cli.Command) (err error) {
+	loginUser, expectedUser := strings.TrimSpace(c.String("username")), strings.TrimSpace(c.String("expected"))
+	keyType := strings.TrimSpace(c.String("type"))
+	ctx, span := tracer.Start(ctx, "ssh_keys_lookup", trace.WithAttributes(
+		attribute.Bool("ssh_login_user_set", c.IsSet("username")),
+		attribute.String("ssh_login_user", loginUser),
+		attribute.String("ssh_expected_user", expectedUser),
+		attribute.String("ssh_key_algorithm", keyType),
+		attribute.Int64("ssh_key_content_length", int64(len(strings.TrimSpace(c.String("content"))))),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
+
 	if !c.IsSet("username") {
+		outcome = "refused_no_username"
 		return errors.New("No username provided")
 	}
 	// Check username matches the expected username
-	if strings.TrimSpace(c.String("username")) != strings.TrimSpace(c.String("expected")) {
+	if loginUser != expectedUser {
+		outcome = "skipped_other_user"
 		return nil
 	}
 
 	content := ""
 
 	if c.IsSet("type") && c.IsSet("content") {
-		content = fmt.Sprintf("%s %s", strings.TrimSpace(c.String("type")), strings.TrimSpace(c.String("content")))
+		content = fmt.Sprintf("%s %s", keyType, strings.TrimSpace(c.String("content")))
 	}
 
 	if content == "" {
+		outcome = "refused_no_key"
 		return errors.New("No key type and content provided")
 	}
 
@@ -77,8 +95,35 @@ func runKeys(ctx context.Context, c *cli.Command) error {
 	authorizedString, extra := private.AuthorizedPublicKeyForSSH(ctx, content)
 	// do not use handleCliResponseExtra or cli.NewExitError, if it exists immediately, it breaks some tests like Test_CmdKeys
 	if extra.Error != nil {
+		outcome = refusedByServer(span, extra)
+		// the server answers an unknown key, which sshd asks about for every key a client offers, as an internal error
+		switch msg := extra.Error.Error(); {
+		case strings.Contains(msg, "public key does not exist"):
+			outcome = "refused_unknown_key"
+		case strings.Contains(msg, "CalcFingerprint"):
+			outcome = "refused_key_format"
+		}
 		return extra.Error
 	}
-	_, _ = fmt.Fprintln(c.Root().Writer, strings.TrimSpace(authorizedString.Text))
+	line := strings.TrimSpace(authorizedString.Text)
+	span.SetAttributes(
+		attribute.Int64("authorized_key_id", authorizedKeyID(line)),
+		attribute.Bool("authorized_line_has_offered_key", strings.Contains(line, " "+content+" ")),
+	)
+	_, _ = fmt.Fprintln(c.Root().Writer, line)
 	return nil
+}
+
+// authorizedKeyID reads the key id back from the "serv key-<id>" command of an authorized_keys line, 0 when it has none
+func authorizedKeyID(line string) int64 {
+	_, after, ok := strings.Cut(line, " key-")
+	if !ok {
+		return 0
+	}
+	end := strings.IndexFunc(after, func(r rune) bool { return r < '0' || r > '9' })
+	if end < 0 {
+		end = len(after)
+	}
+	id, _ := strconv.ParseInt(after[:end], 10, 64)
+	return id
 }

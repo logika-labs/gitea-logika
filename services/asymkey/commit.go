@@ -21,17 +21,33 @@ import (
 
 	"github.com/42wim/sshsig"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ParseCommitWithSignature check if signature is good against keystore.
-func ParseCommitWithSignature(ctx context.Context, c *git.Commit) *asymkey_model.CommitVerification {
+func ParseCommitWithSignature(ctx context.Context, c *git.Commit) (verification *asymkey_model.CommitVerification) {
+	ctx, span := tracer.Start(ctx, "commit_verify", trace.WithAttributes(
+		attribute.String("commit_sha", c.ID.String()),
+		attribute.String("commit_signature_format", commitSignatureFormat(c)),
+	))
+	var lookupErr error
+	var committerID int64
+	defer func() {
+		logCommitVerification(span, c, committerID, verification)
+		endSpan(span, lookupErr)
+	}()
 	committer, err := user_model.GetUserByEmail(ctx, c.Committer.Email)
 	if err != nil && !user_model.IsErrUserNotExist(err) {
 		log.Error("GetUserByEmail: %v", err)
+		lookupErr = err
 		return &asymkey_model.CommitVerification{
 			Verified: false,
 			Reason:   "gpg.error.no_committer_account", // this error is not right, but such error should seldom happen
 		}
+	}
+	if committer != nil {
+		committerID = committer.ID
 	}
 	return ParseCommitWithSignatureCommitter(ctx, c, committer)
 }

@@ -18,12 +18,38 @@ import (
 	"gitea.dev/modules/globallock"
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Update updates pull request with base branch.
-func Update(pr *issues_model.PullRequest, doer *user_model.User, message string, rebase bool) error {
+func Update(pr *issues_model.PullRequest, doer *user_model.User, message string, rebase bool) (err error) {
 	ctx := graceful.GetManager().HammerContext() // don't abort the git operation even if the user's request is canceled
+	ctx, span := tracer.Start(ctx, "pull_head_update", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.Int("pr_flow", int(pr.Flow)),
+		attribute.Bool("rebase", rebase),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			outcome = "done"
+			if pr.HeadRepo != nil {
+				if after, err := git.GetBranchCommitID(ctx, pr.HeadRepo, pr.HeadBranch); err == nil {
+					span.SetAttributes(attribute.String("head_branch_sha_after", after))
+				}
+			}
+		} else if outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if pr.Flow == issues_model.PullRequestFlowAGit {
+		outcome = "refused_agit"
 		// TODO: update of agit flow pull request's head branch is unsupported
 		return errors.New("update of agit flow pull request's head branch is unsupported")
 	}
@@ -45,7 +71,10 @@ func Update(pr *issues_model.PullRequest, doer *user_model.User, message string,
 		diffCount, err := git.GetDivergingCommits(ctx, pr.BaseRepo, pr.BaseBranch, pr.GetGitHeadRefName())
 		if err != nil {
 			return err
-		} else if diffCount.Behind == 0 {
+		}
+		span.SetAttributes(attribute.Int("head_commits_behind", diffCount.Behind))
+		if diffCount.Behind == 0 {
+			outcome = "refused_up_to_date"
 			return fmt.Errorf("HeadBranch of PR %d is up to date", pr.Index)
 		}
 	}
@@ -66,7 +95,10 @@ func Update(pr *issues_model.PullRequest, doer *user_model.User, message string,
 	// TODO: The code is from https://github.com/go-gitea/gitea/pull/9784,
 	// it seems a simple copy-paste from https://github.com/go-gitea/gitea/pull/7082 without a real reason.
 	// TODO: DUPLICATE-PR-TASK: search and see another TODO comment for more details
-	defer addTestPullRequestTaskAfterWebOperation(pr, doer)
+	defer addTestPullRequestTaskAfterWebOperation(ctx, pr, doer)
+	if before, err := git.GetBranchCommitID(ctx, pr.HeadRepo, pr.HeadBranch); err == nil {
+		span.SetAttributes(attribute.String("head_branch_sha_before", before))
+	}
 
 	if rebase {
 		return updateHeadByRebaseOnToBase(ctx, pr, doer)
@@ -139,6 +171,19 @@ func CheckUserAllowedToUpdate(ctx context.Context, pull *issues_model.PullReques
 	if user == nil {
 		return ret, nil
 	}
+	ctx, span := tracer.Start(ctx, "pull_update_permission", trace.WithAttributes(
+		attribute.Int64("actor_id", user.ID),
+		attribute.Int64("pull_id", pull.ID),
+		attribute.Int("pr_flow", int(pull.Flow)),
+		attribute.Bool("allow_maintainer_edit", pull.AllowMaintainerEdit),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.Bool("merge_allowed", ret.MergeAllowed), attribute.Bool("rebase_allowed", ret.RebaseAllowed))
+		span.End()
+	}()
 	if err := pull.LoadBaseRepo(ctx); err != nil {
 		return ret, err
 	}
@@ -164,6 +209,7 @@ func CheckUserAllowedToUpdate(ctx context.Context, pull *issues_model.PullReques
 	if err != nil {
 		return ret, err
 	}
+	span.SetAttributes(attribute.Bool("actor_can_push_head", ret.MergeAllowed), attribute.Bool("actor_can_force_push_head", ret.RebaseAllowed))
 
 	// 4. if the pull creator allows maintainer to edit, we need to check whether
 	// user is a maintainer (has permission to merge into base branch) and inherit pull request poster's permission
@@ -176,6 +222,7 @@ func CheckUserAllowedToUpdate(ctx context.Context, pull *issues_model.PullReques
 		if err != nil {
 			return ret, err
 		}
+		span.SetAttributes(attribute.Bool("actor_can_merge_base", userAllowedToMergePR))
 		if userAllowedToMergePR {
 			// the user is maintainer (can merge PR), and this PR is allowed to be edited by maintainers,
 			// then the user should inherit the PR poster's push/rebase permission for the head branch
@@ -189,6 +236,7 @@ func CheckUserAllowedToUpdate(ctx context.Context, pull *issues_model.PullReques
 			if err != nil {
 				return ret, err
 			}
+			span.SetAttributes(attribute.Bool("poster_can_push_head", posterPushAllowed), attribute.Bool("poster_can_force_push_head", posterRebaseAllowed))
 			if !ret.MergeAllowed {
 				ret.MergeAllowed = posterPushAllowed
 			}

@@ -110,7 +110,10 @@ func MustInstalled() {
 }
 
 func LoadCommonSettings() {
-	if err := loadCommonSettingsFrom(CfgProvider); err != nil {
+	endConfigLoad := startConfigLoad(CfgProvider)
+	err := loadCommonSettingsFrom(CfgProvider)
+	endConfigLoad(err)
+	if err != nil {
 		log.Fatal("Unable to load settings from config: %v", err)
 	}
 }
@@ -220,6 +223,7 @@ func mustCurrentRunUserMatch(rootCfg ConfigProvider) {
 // LoadSettings initializes the settings for normal start up
 func LoadSettings() {
 	initAllLoggers()
+	defer startConfigLoadServices(CfgProvider)()
 
 	loadDBSetting(CfgProvider)
 	loadServiceFrom(CfgProvider)

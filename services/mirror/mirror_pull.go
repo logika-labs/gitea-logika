@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	system_model "gitea.dev/models/system"
 	"gitea.dev/modules/git"
@@ -25,6 +26,9 @@ import (
 	"gitea.dev/services/migrations"
 	notify_service "gitea.dev/services/notify"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // UpdateAddress writes new address to Git repository and database
@@ -108,6 +112,7 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 	remoteURL, remoteErr := git.ParseRemoteAddressURL(ctx, m.Repo, m.GetRemoteName())
 	if remoteErr != nil {
 		log.Error("SyncMirrors [repo: %-v]: GetRemoteURL Error %v", m.Repo, remoteErr)
+		failCurrent(ctx, remoteErr)
 		return nil, false
 	}
 	// re-validate on every sync: the host may now resolve to an internal IP (rebinding) or the
@@ -116,6 +121,7 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 	case "http", "https", "git":
 		if allowErr := migrations.IsMigrateURLAllowed(remoteURL.String(), m.Repo.MustOwner(ctx)); allowErr != nil {
 			log.Error("SyncMirrors [repo: %-v]: remote URL is not allowed: %v", m.Repo, allowErr)
+			failCurrent(ctx, allowErr)
 			return nil, false
 		}
 	}
@@ -157,20 +163,24 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 		// If there is still an error (or there always was an error)
 		if err != nil {
 			log.Error("SyncMirrors [repo: %-v]: failed to update mirror repository:\nStdout: %s\nStderr: %s\nErr: %v", m.Repo, stdoutMessage, stderrMessage, err)
+			failCurrent(ctx, err)
 			desc := fmt.Sprintf("Failed to update mirror repository (%s): %s", m.Repo.FullName(), stderrMessage)
 			if err := system_model.CreateRepositoryNotice(desc); err != nil {
 				log.Error("CreateRepositoryNotice: %v", err)
+				failCurrent(ctx, err)
 			}
 			return nil, false
 		}
 	}
 	if err := git.WriteCommitGraph(ctx, m.Repo); err != nil {
 		log.Error("SyncMirrors [repo: %-v]: %v", m.Repo, err)
+		failCurrent(ctx, err)
 	}
 
 	gitRepo, err := git.OpenRepository(ctx, m.Repo)
 	if err != nil {
 		log.Error("SyncMirrors [repo: %-v]: failed to OpenRepository: %v", m.Repo, err)
+		failCurrent(ctx, err)
 		return nil, false
 	}
 
@@ -179,8 +189,10 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 		lfsClient, err := lfs.NewClientFromEndpoint(remoteURL.String(), m.LFSEndpoint, migrations.NewMigrationHTTPTransport())
 		if err != nil {
 			log.Error("SyncMirrors [repo: %-v]: failed to initialize LFS client: %v", m.Repo.FullName(), err)
+			failCurrent(ctx, err)
 		} else if err = repo_module.StoreMissingLfsObjectsInRepository(ctx, m.Repo, gitRepo, lfsClient); err != nil {
 			log.Error("SyncMirrors [repo: %-v]: failed to synchronize LFS objects for repository: %v", m.Repo.FullName(), err)
+			failCurrent(ctx, err)
 		}
 	}
 
@@ -188,12 +200,14 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 	_, results, err := repo_module.SyncRepoBranchesWithRepo(ctx, m.Repo, gitRepo, 0)
 	if err != nil {
 		log.Error("SyncMirrors [repo: %-v]: failed to synchronize branches: %v", m.Repo, err)
+		failCurrent(ctx, err)
 	}
 
 	log.Trace("SyncMirrors [repo: %-v]: syncing releases with tags...", m.Repo)
 	tagResults, err := repo_module.SyncReleasesWithTags(ctx, m.Repo, gitRepo)
 	if err != nil {
 		log.Error("SyncMirrors [repo: %-v]: failed to synchronize tags to releases: %v", m.Repo, err)
+		failCurrent(ctx, err)
 	}
 	results = append(results, tagResults...)
 	gitRepo.Close()
@@ -201,6 +215,7 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 	log.Trace("SyncMirrors [repo: %-v]: updating size of repository", m.Repo)
 	if err := repo_module.UpdateRepoSize(ctx, m.Repo); err != nil {
 		log.Error("SyncMirrors [repo: %-v]: failed to update size for mirror repository: %v", m.Repo.FullName(), err)
+		failCurrent(ctx, err)
 	}
 
 	cmdRemoteUpdatePrune := func() *gitcmd.Command {
@@ -236,15 +251,18 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 			// If there is still an error (or there always was an error)
 			if err != nil {
 				log.Error("SyncMirrors [repo: %-v Wiki]: failed to update mirror repository wiki:\nStdout: %s\nStderr: %s\nErr: %v", m.Repo, stdoutMessage, stderrMessage, err)
+				failCurrent(ctx, err)
 				desc := fmt.Sprintf("Failed to update mirror repository wiki (%s): %s", m.Repo.FullName(), stderrMessage)
 				if err := system_model.CreateRepositoryNotice(desc); err != nil {
 					log.Error("CreateRepositoryNotice: %v", err)
+					failCurrent(ctx, err)
 				}
 				return nil, false
 			}
 
 			if err := git.WriteCommitGraph(ctx, m.Repo.WikiStorageRepo()); err != nil {
 				log.Error("SyncMirrors [repo: %-v]: %v", m.Repo, err)
+				failCurrent(ctx, err)
 			}
 		}
 		log.Trace("SyncMirrors [repo: %-v Wiki]: git remote update complete", m.Repo)
@@ -254,6 +272,7 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 	branches, _, err := git.GetBranchesByPath(ctx, m.Repo, 0, 0)
 	if err != nil {
 		log.Error("SyncMirrors [repo: %-v]: failed to GetBranches: %v", m.Repo, err)
+		failCurrent(ctx, err)
 		return nil, false
 	}
 
@@ -270,8 +289,28 @@ func getRepoPullMirrorLockKey(repoID int64) string {
 }
 
 // SyncPullMirror starts the sync of the pull mirror and schedules the next run.
-func SyncPullMirror(ctx context.Context, repoID int64) bool {
+func SyncPullMirror(ctx context.Context, repoID int64) (ok bool) {
 	log.Trace("SyncMirrors [repo_id: %v]", repoID)
+	ctx, span := tracer.Start(ctx, "mirror_pull_sync", trace.WithNewRoot(), trace.WithAttributes(attribute.Int64("repo_id", repoID)))
+	var refsCreated, refsUpdated, refsDeleted, refsPullSkipped, refsNotifyFailed int
+	defer func() {
+		if !ok {
+			failCurrent(ctx, nil)
+		}
+		span.SetAttributes(
+			attribute.Bool("sync_ok", ok),
+			attribute.Int("refs_created", refsCreated), attribute.Int("refs_updated", refsUpdated), attribute.Int("refs_deleted", refsDeleted),
+			attribute.Int("refs_pull_skipped", refsPullSkipped), attribute.Int("refs_notify_failed", refsNotifyFailed),
+		)
+		var after struct {
+			UpdatedUnix    int64
+			NextUpdateUnix int64
+		}
+		if has, err := db.GetEngine(ctx).Table("mirror").Where("repo_id = ?", repoID).Cols("updated_unix", "next_update_unix").Get(&after); err == nil && has {
+			span.SetAttributes(attribute.Int64("mirror_updated_unix_after", after.UpdatedUnix), attribute.Int64("mirror_next_update_unix_after", after.NextUpdateUnix))
+		}
+		span.End()
+	}()
 	defer func() {
 		err := recover()
 		if err == nil {
@@ -279,11 +318,13 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 		}
 		// There was a panic whilst syncMirrors...
 		log.Error("PANIC whilst SyncMirrors[repo_id: %d] Panic: %v\nStacktrace: %s", repoID, err, log.Stack(2))
+		failCurrent(ctx, fmt.Errorf("panic: %v", err))
 	}()
 
 	releaser, err := globallock.Lock(ctx, getRepoPullMirrorLockKey(repoID))
 	if err != nil {
 		log.Error("globallock.Lock(): %v", err)
+		failCurrent(ctx, err)
 		return false
 	}
 	defer releaser()
@@ -291,18 +332,22 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 	m, err := repo_model.GetMirrorByRepoID(ctx, repoID)
 	if err != nil {
 		log.Error("SyncMirrors [repo_id: %v]: unable to GetMirrorByRepoID: %v", repoID, err)
+		failCurrent(ctx, err)
 		return false
 	}
 	m.GetRepository(ctx) // force load repository of mirror
+	span.SetAttributes(attribute.Int64("mirror_interval_seconds", int64(m.Interval.Seconds())), attribute.Bool("mirror_lfs", m.LFS), attribute.Bool("mirror_prune", m.EnablePrune))
 
 	ctx, _, finished := process.GetManager().AddContext(ctx, fmt.Sprintf("Syncing Mirror %s/%s", m.Repo.OwnerName, m.Repo.Name))
 	defer finished()
 
 	log.Trace("SyncMirrors [repo: %-v]: Running Sync", m.Repo)
-	results, ok := runSync(ctx, m)
-	if !ok {
+	results, synced := runSync(ctx, m)
+	span.SetAttributes(attribute.Int("refs_changed", len(results)))
+	if !synced {
 		if err = repo_model.TouchMirror(ctx, m); err != nil {
 			log.Error("SyncMirrors [repo: %-v]: failed to TouchMirror: %v", m.Repo, err)
+			failCurrent(ctx, err)
 		}
 		return false
 	}
@@ -312,12 +357,14 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 	m.LastSyncUnix = m.UpdatedUnix
 	if err = repo_model.UpdateMirror(ctx, m); err != nil {
 		log.Error("SyncMirrors [repo: %-v]: failed to UpdateMirror with next update date: %v", m.Repo, err)
+		failCurrent(ctx, err)
 		return false
 	}
 
 	gitRepo, err := git.OpenRepository(ctx, m.Repo)
 	if err != nil {
 		log.Error("SyncMirrors [repo: %-v]: unable to OpenRepository: %v", m.Repo, err)
+		failCurrent(ctx, err)
 		return false
 	}
 	defer gitRepo.Close()
@@ -326,6 +373,7 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 	if len(results) > 0 {
 		if ok := checkAndUpdateEmptyRepository(ctx, m, results); !ok {
 			log.Error("SyncMirrors [repo: %-v]: checkAndUpdateEmptyRepository: %v", m.Repo, err)
+			failCurrent(ctx, err)
 			return false
 		}
 	}
@@ -333,6 +381,7 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 	for _, result := range results {
 		// Discard GitHub pull requests, i.e. refs/pull/*
 		if result.RefName.IsPull() {
+			refsPullSkipped++
 			continue
 		}
 
@@ -341,8 +390,11 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 			commitID, err := gitRepo.GetRefCommitID(ctx, result.RefName.String())
 			if err != nil {
 				log.Error("SyncMirrors [repo: %-v]: unable to GetRefCommitID [ref_name: %s]: %v", m.Repo, result.RefName, err)
+				failCurrent(ctx, err)
+				refsNotifyFailed++
 				continue
 			}
+			refsCreated++
 			objectFormat := git.ObjectFormatFromName(m.Repo.ObjectFormatName)
 			notify_service.SyncPushCommits(ctx, m.Repo.MustOwner(ctx), m.Repo, &repo_module.PushUpdateOptions{
 				RefFullName: result.RefName,
@@ -355,6 +407,7 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 
 		// Delete reference
 		if result.NewCommitID == "" {
+			refsDeleted++
 			notify_service.SyncDeleteRef(ctx, m.Repo.MustOwner(ctx), m.Repo, result.RefName)
 			continue
 		}
@@ -363,6 +416,8 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 		commits, err := gitRepo.CommitsBetween(ctx, newCommitID, oldCommitID, setting.UI.FeedMaxCommitNum)
 		if err != nil {
 			log.Error("SyncMirrors [repo: %-v]: unable to get CommitsBetween [new_commit_id: %s, old_commit_id: %s]: %v", m.Repo, newCommitID, oldCommitID, err)
+			failCurrent(ctx, err)
+			refsNotifyFailed++
 			continue
 		}
 		theCommits := repo_module.GitToPushCommits(commits)
@@ -370,8 +425,11 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 		newCommit, err := gitRepo.GetCommit(ctx, newCommitID.String())
 		if err != nil {
 			log.Error("SyncMirrors [repo: %-v]: unable to get commit %s: %v", m.Repo, newCommitID, err)
+			failCurrent(ctx, err)
+			refsNotifyFailed++
 			continue
 		}
+		refsUpdated++
 
 		theCommits.HeadCommit = repo_module.CommitToPushCommit(newCommit)
 		theCommits.CompareURL = m.Repo.ComposeCompareURL(oldCommitID.String(), newCommitID.String())
@@ -387,6 +445,7 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 	isEmpty, err := gitRepo.IsEmpty(ctx)
 	if err != nil {
 		log.Error("SyncMirrors [repo: %-v]: unable to check empty git repo: %v", m.Repo, err)
+		failCurrent(ctx, err)
 		return false
 	}
 	if !isEmpty {
@@ -394,11 +453,13 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 		commitDate, err := git.GetLatestCommitTime(ctx, m.Repo)
 		if err != nil {
 			log.Error("SyncMirrors [repo: %-v]: unable to GetLatestCommitDate: %v", m.Repo, err)
+			failCurrent(ctx, err)
 			return false
 		}
 
 		if err = repo_model.UpdateRepositoryUpdatedTime(ctx, m.RepoID, commitDate); err != nil {
 			log.Error("SyncMirrors [repo: %-v]: unable to update repository 'updated_unix': %v", m.Repo, err)
+			failCurrent(ctx, err)
 			return false
 		}
 	}
@@ -408,6 +469,7 @@ func SyncPullMirror(ctx context.Context, repoID int64) bool {
 		RepoID: m.Repo.ID,
 	}); err != nil {
 		log.Error("SyncMirrors [repo: %-v]: unable to add repo to license updater queue: %v", m.Repo, err)
+		failCurrent(ctx, err)
 		return false
 	}
 

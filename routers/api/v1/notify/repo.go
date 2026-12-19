@@ -11,9 +11,12 @@ import (
 	activities_model "gitea.dev/models/activities"
 	"gitea.dev/models/db"
 	"gitea.dev/modules/structs"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/notifications"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func statusStringToNotificationStatus(status string) activities_model.NotificationStatus {
@@ -103,6 +106,9 @@ func ListRepoNotifications(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/NotificationThreadList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "notify.ListRepoNotifications"))
+	defer span.End()
+
 	opts := getFindNotificationOptions(ctx)
 	if ctx.Written() {
 		return
@@ -125,6 +131,7 @@ func ListRepoNotifications(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logNotificationsListed(ctx, "notify.ListRepoNotifications", opts, nl, totalCount)
 
 	ctx.SetLinkHeader(totalCount, opts.PageSize)
 	ctx.SetTotalCountHeader(totalCount)
@@ -178,6 +185,8 @@ func ReadRepoNotifications(ctx *context.APIContext) {
 	// responses:
 	//   "205":
 	//     "$ref": "#/responses/NotificationThreadList"
+	span := utils.StartAPISpan(ctx, "api_notify_read_repo_notifications")
+	defer span.End()
 
 	lastRead := int64(0)
 	qLastRead := ctx.FormTrim("last_read_at")
@@ -218,6 +227,7 @@ func ReadRepoNotifications(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logBulkStatusChange(ctx, span, opts, nl, updated, targetStatus)
 	changed := make([]*structs.NotificationThread, 0, len(updated))
 	for _, notif := range updated {
 		_ = notif.LoadAttributes(ctx)

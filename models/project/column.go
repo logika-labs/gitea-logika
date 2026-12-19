@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -141,8 +143,27 @@ func createDefaultColumnsForProject(ctx context.Context, project *Project) error
 const maxProjectColumns = 127
 
 // NewColumn adds a new project column to a given project
-func NewColumn(ctx context.Context, column *Column) error {
+func NewColumn(ctx context.Context, column *Column) (err error) {
+	ctx, span := tracer.Start(ctx, "project_column_change", trace.WithAttributes(
+		attribute.String("column_change_mode", "create"),
+		attribute.Int64("project_id", column.ProjectID),
+		attribute.Int64("actor_id", column.CreatorID),
+		attribute.Int64("project_columns_max", maxProjectColumns),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setProjectColumns(ctx, span, column.ProjectID, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("column_id", column.ID), attribute.Int64("column_sorting_after", int64(column.Sorting)))
+			err = setProjectColumns(ctx, span, column.ProjectID, true)
+		}
+	}()
+
 	if err := validateColumnColor(column.Color); err != nil {
+		outcome = "refused_invalid_color"
 		return err
 	}
 	column.Title = util.EllipsisDisplayString(column.Title, 255)
@@ -156,11 +177,12 @@ func NewColumn(ctx context.Context, column *Column) error {
 		return err
 	}
 	if res.ColumnCount >= maxProjectColumns {
+		outcome = "refused_too_many_columns"
 		return util.ErrorWrap(util.ErrUnprocessableContent, "maximum number of columns reached")
 	}
 	// MaxInt8+1 would wrap the appended column to the front
 	column.Sorting = int8(min(util.Iif(res.ColumnCount > 0, res.MaxSorting+1, 0), math.MaxInt8))
-	_, err := db.GetEngine(ctx).Insert(column)
+	_, err = db.GetEngine(ctx).Insert(column)
 	return err
 }
 
@@ -175,17 +197,53 @@ func DeleteColumnByID(ctx context.Context, columnID int64) error {
 // leave the project without a landing column.
 var errColumnIsDefault = util.ErrorWrap(util.ErrUnprocessableContent, "cannot delete the default column")
 
-func deleteColumnByID(ctx context.Context, columnID int64) error {
+func deleteColumnByID(ctx context.Context, columnID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "project_column_change", trace.WithAttributes(
+		attribute.String("column_change_mode", "delete"),
+		attribute.Int64("column_id", columnID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	column, err := GetColumn(ctx, columnID)
 	if err != nil {
 		if IsErrProjectColumnNotExist(err) {
+			outcome = "skipped_not_found"
 			return nil
 		}
 
 		return err
 	}
+	span.SetAttributes(attribute.Int64("project_id", column.ProjectID), attribute.Bool("column_default_before", column.Default))
+	if err = setProjectColumns(ctx, span, column.ProjectID, false); err != nil {
+		return err
+	}
+	projectLinksBefore, err := countRows(ctx, "project_issue", "project_id = ?", column.ProjectID)
+	if err != nil {
+		return err
+	}
+	columnLinksBefore, err := countRows(ctx, "project_issue", "project_board_id = ?", columnID)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("project_issue_links_before", projectLinksBefore), attribute.Int64("column_issue_links_before", columnLinksBefore))
+	defer func() {
+		if err != nil || outcome != "done" {
+			return
+		}
+		var projectLinksAfter, columnLinksAfter int64
+		if projectLinksAfter, err = countRows(ctx, "project_issue", "project_id = ?", column.ProjectID); err != nil {
+			return
+		}
+		if columnLinksAfter, err = countRows(ctx, "project_issue", "project_board_id = ?", columnID); err != nil {
+			return
+		}
+		span.SetAttributes(attribute.Int64("project_issue_links_after", projectLinksAfter), attribute.Int64("column_issue_links_after", columnLinksAfter))
+		err = setProjectColumns(ctx, span, column.ProjectID, true)
+	}()
 
 	if column.Default {
+		outcome = "refused_default_column"
 		return errColumnIsDefault
 	}
 
@@ -241,13 +299,31 @@ func GetColumnByIDAndProjectID(ctx context.Context, columnID, projectID int64) (
 
 // UpdateColumn writes the column's title, sorting and color. Callers load the column
 // first, so every field carries a deliberate value, including a sorting of 0.
-func UpdateColumn(ctx context.Context, column *Column) error {
+func UpdateColumn(ctx context.Context, column *Column) (err error) {
+	ctx, span := tracer.Start(ctx, "project_column_change", trace.WithAttributes(
+		attribute.String("column_change_mode", "update"),
+		attribute.Int64("column_id", column.ID),
+		attribute.Int64("project_id", column.ProjectID),
+		attribute.Int64("column_sorting_requested", int64(column.Sorting)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	if err := validateColumnColor(column.Color); err != nil {
+		outcome = "refused_invalid_color"
 		return err
 	}
 	column.Title = util.EllipsisDisplayString(column.Title, 255)
-	_, err := db.GetEngine(ctx).ID(column.ID).Cols("title", "sorting", "color").Update(column)
-	return err
+	affected, err := db.GetEngine(ctx).ID(column.ID).Cols("title", "sorting", "color").Update(column)
+	if err != nil {
+		return err
+	}
+	var sortingAfter int64
+	if _, err = db.GetEngine(ctx).Table("project_board").Where("id = ?", column.ID).Cols("sorting").Get(&sortingAfter); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("column_rows_affected", affected), attribute.Int64("column_sorting_after", sortingAfter))
+	return nil
 }
 
 // getDefaultColumnWithFallback return default column if one exists
@@ -287,14 +363,32 @@ func (p *Project) getDefaultColumnWithFallback(ctx context.Context) (*Column, er
 // If one exists, it is returned
 // If none exists, the first column will be elevated to the default column of this project
 // If there is no column, it creates a default column and returns it
-func (p *Project) MustDefaultColumn(ctx context.Context) (*Column, error) {
+func (p *Project) MustDefaultColumn(ctx context.Context) (_ *Column, err error) {
+	ctx, span := tracer.Start(ctx, "project_column_change", trace.WithAttributes(
+		attribute.String("column_change_mode", "ensure_default"),
+		attribute.Int64("project_id", p.ID),
+	))
+	outcome := "found"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setProjectColumns(ctx, span, p.ID, false); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err == nil {
+			err = setProjectColumns(ctx, span, p.ID, true)
+		}
+	}()
+
 	c, err := p.getDefaultColumnWithFallback(ctx)
 	if err != nil && !IsErrProjectColumnNotExist(err) {
 		return nil, err
 	}
+	err = nil
 	if c != nil {
+		span.SetAttributes(attribute.Int64("column_id", c.ID))
 		return c, nil
 	}
+	outcome = "created"
 
 	// create a default column if none is found
 	column := Column{
@@ -306,15 +400,43 @@ func (p *Project) MustDefaultColumn(ctx context.Context) (*Column, error) {
 	if _, err := db.GetEngine(ctx).Insert(&column); err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int64("column_id", column.ID))
 	return &column, nil
 }
 
 // SetDefaultColumn represents a column for issues not assigned to one
-func SetDefaultColumn(ctx context.Context, projectID, columnID int64) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
-		if _, err := GetColumn(ctx, columnID); err != nil {
+func SetDefaultColumn(ctx context.Context, projectID, columnID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "project_column_change", trace.WithAttributes(
+		attribute.String("column_change_mode", "set_default"),
+		attribute.Int64("project_id", projectID),
+		attribute.Int64("column_id", columnID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		stored, err := GetColumn(ctx, columnID)
+		if err != nil {
+			if IsErrProjectColumnNotExist(err) {
+				outcome = "refused_column_not_exist"
+			}
 			return err
 		}
+		span.SetAttributes(attribute.Int64("column_project_id", stored.ProjectID), attribute.Bool("column_default_before", stored.Default))
+		if err = setProjectColumns(ctx, span, projectID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				return
+			}
+			var isDefault bool
+			if _, err = db.GetEngine(ctx).Table("project_board").Where("id = ?", columnID).Cols("`default`").Get(&isDefault); err != nil {
+				return
+			}
+			span.SetAttributes(attribute.Bool("column_default_after", isDefault))
+			err = setProjectColumns(ctx, span, projectID, true)
+		}()
 
 		if _, err := db.GetEngine(ctx).Where(builder.Eq{
 			"project_id": projectID,
@@ -323,7 +445,7 @@ func SetDefaultColumn(ctx context.Context, projectID, columnID int64) error {
 			return err
 		}
 
-		_, err := db.GetEngine(ctx).ID(columnID).
+		_, err = db.GetEngine(ctx).ID(columnID).
 			Where(builder.Eq{"project_id": projectID}).
 			Cols("`default`").Update(&Column{Default: true})
 		return err
@@ -331,9 +453,18 @@ func SetDefaultColumn(ctx context.Context, projectID, columnID int64) error {
 }
 
 // MoveColumnsOnProject sorts columns in a project
-func MoveColumnsOnProject(ctx context.Context, project *Project, sortedColumnIDs map[int64]int64) error {
+func MoveColumnsOnProject(ctx context.Context, project *Project, sortedColumnIDs map[int64]int64) (err error) {
+	ctx, span := tracer.Start(ctx, "project_column_change", trace.WithAttributes(
+		attribute.String("column_change_mode", "move"),
+		attribute.Int64("project_id", project.ID),
+		attribute.Int64("columns_requested", int64(len(sortedColumnIDs))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	for sorting := range sortedColumnIDs {
 		if sorting < math.MinInt8 || sorting > math.MaxInt8 {
+			outcome = "refused_sorting_out_of_range"
 			return util.ErrorWrap(util.ErrUnprocessableContent, "column sorting %d is out of range", sorting)
 		}
 	}
@@ -344,12 +475,15 @@ func MoveColumnsOnProject(ctx context.Context, project *Project, sortedColumnIDs
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("columns_found_in_project", int64(len(movedColumns))))
 		if len(movedColumns) != len(sortedColumnIDs) {
+			outcome = "refused_columns_not_exist"
 			return errors.New("some columns do not exist")
 		}
 
 		for _, column := range movedColumns {
 			if column.ProjectID != project.ID {
+				outcome = "refused_column_outside_project"
 				return fmt.Errorf("column[%d]'s projectID is not equal to project's ID [%d]", column.ProjectID, project.ID)
 			}
 		}
@@ -359,6 +493,17 @@ func MoveColumnsOnProject(ctx context.Context, project *Project, sortedColumnIDs
 				return err
 			}
 		}
+		var mismatched int64
+		for sorting, columnID := range sortedColumnIDs {
+			ok, err := sess.Table("project_board").Where("id = ? AND sorting = ?", columnID, sorting).Exist()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				mismatched++
+			}
+		}
+		span.SetAttributes(attribute.Int64("columns_sorting_mismatched_after", mismatched))
 		return nil
 	})
 }

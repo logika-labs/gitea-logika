@@ -29,6 +29,7 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared_actions "gitea.dev/routers/web/shared/actions"
 	shared_user "gitea.dev/routers/web/shared/user"
 	actions_service "gitea.dev/services/actions"
@@ -84,6 +85,9 @@ func MustEnableActions(ctx *context.Context) {
 }
 
 func List(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "actions_list", unit.TypeActions)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("actions.actions")
 	ctx.Data["PageIsActions"] = true
 
@@ -171,6 +175,9 @@ func prepareOtherWorkflows(ctx *context.Context, workflows []WorkflowInfo, scope
 }
 
 func WorkflowDispatchInputs(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "actions_dispatch_inputs", unit.TypeActions)
+	defer span.End()
+
 	ref := ctx.FormString("ref")
 	if ref == "" {
 		ctx.NotFound(nil)

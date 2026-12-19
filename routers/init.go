@@ -55,13 +55,29 @@ import (
 	"gitea.dev/services/uinotification"
 	"gitea.dev/services/webhook"
 	websocket_service "gitea.dev/services/websocket"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/routers")
+
+// failInit logs the failed step as its own span because log.Fatal ends the process right after.
+func failInit(ctx context.Context, step string, err error) {
+	_, span := tracer.Start(ctx, "server_init_step_failed", trace.WithAttributes(attribute.String("init_step", step), attribute.String("outcome", "failed")))
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+	span.End()
+}
 
 func mustInit(fn func() error) {
 	err := fn()
 	if err != nil {
 		ptr := reflect.ValueOf(fn).Pointer()
 		fi := runtime.FuncForPC(ptr)
+		failInit(context.Background(), fi.Name(), err)
 		log.Fatal("%s failed: %v", fi.Name(), err)
 	}
 }
@@ -71,15 +87,31 @@ func mustInitCtx(ctx context.Context, fn func(ctx context.Context) error) {
 	if err != nil {
 		ptr := reflect.ValueOf(fn).Pointer()
 		fi := runtime.FuncForPC(ptr)
+		failInit(ctx, fi.Name(), err)
 		log.Fatal("%s(ctx) failed: %v", fi.Name(), err)
 	}
 }
 
-func syncAppConfForGit(ctx context.Context) error {
+func syncAppConfForGit(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "app_conf_sync")
+	outcome := "unchanged"
+	defer func() {
+		if err != nil {
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	runtimeState := new(system.RuntimeState)
 	if err := system.AppState.Get(ctx, runtimeState); err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.Bool("app_path_changed", runtimeState.LastAppPath != setting.AppPath),
+		attribute.Bool("custom_conf_changed", runtimeState.LastCustomConf != setting.CustomConf),
+	)
 
 	updated := false
 	if runtimeState.LastAppPath != setting.AppPath {
@@ -94,6 +126,7 @@ func syncAppConfForGit(ctx context.Context) error {
 	}
 
 	if updated {
+		outcome = "resynced"
 		log.Info("re-sync repository hooks ...")
 		mustInitCtx(ctx, repo_service.SyncRepositoryHooks)
 

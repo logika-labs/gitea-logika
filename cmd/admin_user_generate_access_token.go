@@ -12,6 +12,8 @@ import (
 	user_model "gitea.dev/models/user"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newUserGenerateAccessTokenCommand() *cli.Command {
@@ -44,8 +46,14 @@ func newUserGenerateAccessTokenCommand() *cli.Command {
 	}
 }
 
-func runGenerateAccessToken(ctx context.Context, c *cli.Command) error {
+func runGenerateAccessToken(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_user_generate_access_token", trace.WithAttributes(
+		attribute.String("access_token_scope_requested", c.String("scopes")),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
 	if !c.IsSet("username") {
+		outcome = "refused_no_selector"
 		return errors.New("you must provide a username to generate a token for")
 	}
 
@@ -55,8 +63,10 @@ func runGenerateAccessToken(ctx context.Context, c *cli.Command) error {
 
 	user, err := user_model.GetUserByName(ctx, c.String("username"))
 	if err != nil {
+		outcome = refusalOf(err)
 		return err
 	}
+	span.SetAttributes(attribute.Int64("user_id", user.ID))
 
 	// construct token with name and user so we can make sure it is unique
 	t := &auth_model.AccessToken{
@@ -69,15 +79,19 @@ func runGenerateAccessToken(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 	if exist {
+		outcome = "refused_name_taken"
 		return errors.New("access token name has been used already")
 	}
 
 	// make sure the scopes are valid
 	accessTokenScope, err := auth_model.AccessTokenScope(c.String("scopes")).Normalize()
 	if err != nil {
+		outcome = "refused_invalid_token_scope"
 		return fmt.Errorf("invalid access token scope provided: %w", err)
 	}
+	span.SetAttributes(attribute.String("access_token_scope", string(accessTokenScope)))
 	if !accessTokenScope.HasPermissionScope() {
+		outcome = "refused_invalid_token_scope"
 		return errors.New("access token does not have any permission")
 	}
 	t.Scope = accessTokenScope
@@ -86,6 +100,7 @@ func runGenerateAccessToken(ctx context.Context, c *cli.Command) error {
 	if err := auth_model.NewAccessToken(ctx, t); err != nil {
 		return err
 	}
+	setStoredAccessToken(ctx, span, t.ID)
 
 	if c.Bool("raw") {
 		cprintln(c, t.Token)

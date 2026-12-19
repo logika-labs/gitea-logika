@@ -4,6 +4,7 @@
 package lfs
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,7 +14,15 @@ import (
 
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/storage"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/lfs")
 
 var (
 	// ErrHashMismatch occurs if the content has does not match OID
@@ -45,15 +54,43 @@ func (s *ContentStore) Get(pointer Pointer) (storage.Object, error) {
 }
 
 // Put takes a Meta object and an io.Reader and writes the content to the store.
-func (s *ContentStore) Put(pointer Pointer, r io.Reader) error {
+func (s *ContentStore) Put(pointer Pointer, r io.Reader) (err error) {
 	p := pointer.RelativePath()
 
 	// Wrap the provided reader with an inline hashing and size checker
 	wrappedRd := newHashingReader(pointer.Size, pointer.Oid, r)
+	_, span := tracer.Start(context.Background(), "lfs_content_put", trace.WithAttributes(
+		attribute.String("lfs_oid", pointer.Oid),
+		attribute.Int64("lfs_size_claimed", pointer.Size),
+	))
+	var written int64
+	defer func() {
+		outcome := "stored"
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrHashMismatch) || errors.Is(wrappedRd.lastError, ErrHashMismatch):
+			outcome = "refused_hash_mismatch"
+		case errors.Is(err, ErrSizeMismatch) || errors.Is(wrappedRd.lastError, ErrSizeMismatch):
+			outcome = "refused_size_mismatch"
+		default:
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("lfs_content_bytes_read", wrappedRd.currentSize),
+			attribute.Int64("lfs_content_bytes_written", written),
+		)
+		if wrappedRd.currentSize == pointer.Size {
+			span.SetAttributes(attribute.String("lfs_received_oid", hex.EncodeToString(wrappedRd.hash.Sum(nil))))
+		}
+		span.End()
+	}()
 
 	// now pass the wrapped reader to Save - if there is a size mismatch or hash mismatch then
 	// the errors returned by the newHashingReader should percolate up to here
-	written, err := s.ObjectStorage.Save(p, wrappedRd, pointer.Size)
+	written, err = s.ObjectStorage.Save(p, wrappedRd, pointer.Size)
 	if err != nil {
 		log.Error("Whilst putting LFS OID[%s]: Failed to copy to tmpPath: %s Error: %v", pointer.Oid, p, err)
 		return err
@@ -92,10 +129,28 @@ func (s *ContentStore) Exists(pointer Pointer) (bool, error) {
 }
 
 // Verify returns true if the object exists in the content store and size is correct.
-func (s *ContentStore) Verify(pointer Pointer) (bool, error) {
+func (s *ContentStore) Verify(pointer Pointer) (_ bool, err error) {
 	p := pointer.RelativePath()
+	_, span := tracer.Start(context.Background(), "lfs_content_verify", trace.WithAttributes(
+		attribute.String("lfs_oid", pointer.Oid),
+		attribute.Int64("lfs_size_claimed", pointer.Size),
+	))
+	outcome := "verified"
+	defer func() {
+		if err != nil {
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	fi, err := s.ObjectStorage.Stat(p)
+	if err == nil {
+		span.SetAttributes(attribute.Int64("lfs_size_stored", fi.Size()))
+	}
 	if os.IsNotExist(err) || (err == nil && fi.Size() != pointer.Size) {
+		outcome = util.Iif(err == nil, "refused_size_mismatch", "refused_missing")
 		return false, nil
 	} else if err != nil {
 		log.Error("Unable stat file: %s for LFS OID[%s] Error: %v", p, pointer.Oid, err)

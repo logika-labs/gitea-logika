@@ -13,6 +13,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -43,7 +45,18 @@ type PackageFile struct {
 }
 
 // TryInsertFile inserts a file. If the file exists already ErrDuplicatePackageFile is returned
-func TryInsertFile(ctx context.Context, pf *PackageFile) (*PackageFile, error) {
+func TryInsertFile(ctx context.Context, pf *PackageFile) (_ *PackageFile, err error) {
+	ctx, span := tracer.Start(ctx, "package_file_insert", trace.WithAttributes(
+		attribute.Int64("version_id", pf.VersionID),
+		attribute.Int64("blob_id", pf.BlobID),
+		attribute.String("file_name", pf.Name),
+		attribute.String("file_lower_name", pf.LowerName),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.Int64("file_id", pf.ID))
+		endSpan(span, err, outcome)
+	}()
 	e := db.GetEngine(ctx)
 
 	existing := &PackageFile{}
@@ -57,11 +70,14 @@ func TryInsertFile(ctx context.Context, pf *PackageFile) (*PackageFile, error) {
 		return nil, err
 	}
 	if has {
+		outcome = "skipped_duplicate"
+		span.SetAttributes(attribute.Int64("file_existing_id", existing.ID))
 		return existing, ErrDuplicatePackageFile
 	}
 	if _, err = e.Insert(pf); err != nil {
 		return nil, err
 	}
+	outcome = "inserted"
 	return pf, nil
 }
 
@@ -110,23 +126,56 @@ func GetFileForVersionByName(ctx context.Context, versionID int64, name, key str
 }
 
 // DeleteFileByID deletes a file
-func DeleteFileByID(ctx context.Context, fileID int64) error {
-	_, err := db.GetEngine(ctx).ID(fileID).Delete(&PackageFile{})
-	return err
+func DeleteFileByID(ctx context.Context, fileID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "package_file_delete", trace.WithAttributes(attribute.Int64("file_id", fileID)))
+	defer func() { endSpan(span, err, "done") }()
+	var blobID int64
+	if _, err := db.GetEngine(ctx).Table("package_file").Where("id = ?", fileID).Cols("blob_id").Get(&blobID); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("blob_id", blobID))
+	if err = setCount(ctx, span, "file_rows_before", "package_file", "id = ?", fileID); err != nil {
+		return err
+	}
+	if err = setCount(ctx, span, "blob_files_before", "package_file", "blob_id = ?", blobID); err != nil {
+		return err
+	}
+	deleted, err := db.GetEngine(ctx).ID(fileID).Delete(&PackageFile{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("file_rows_deleted", deleted))
+	if err = setCount(ctx, span, "file_rows_left", "package_file", "id = ?", fileID); err != nil {
+		return err
+	}
+	return setCount(ctx, span, "blob_files_remaining", "package_file", "blob_id = ?", blobID)
 }
 
 // DeleteFilesByPackageID deletes all files of a specific package
 // Versions must not be deleted prior to this call
-func DeleteFilesByPackageID(ctx context.Context, packageID int64) error {
+func DeleteFilesByPackageID(ctx context.Context, packageID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "package_files_delete", trace.WithAttributes(attribute.Int64("package_id", packageID)))
+	defer func() { endSpan(span, err, "done") }()
 	deleteStmt := builder.Delete(builder.In("version_id", builder.Select("package_version.id").From("package_version").Where(builder.Eq{"package_id": packageID}))).From("package_file")
-	_, err := db.GetEngine(ctx).Exec(deleteStmt)
-	return err
+	res, err := db.GetEngine(ctx).Exec(deleteStmt)
+	if err != nil {
+		return err
+	}
+	deleted, _ := res.RowsAffected()
+	span.SetAttributes(attribute.Int64("files_deleted", deleted))
+	return setCount(ctx, span, "files_remaining", "package_file", "version_id IN (SELECT id FROM package_version WHERE package_id = ?)", packageID)
 }
 
 // DeleteFilesByVersionID deletes all files of a specific version
-func DeleteFilesByVersionID(ctx context.Context, versionID int64) error {
-	_, err := db.GetEngine(ctx).Where("version_id = ?", versionID).Delete(&PackageFile{})
-	return err
+func DeleteFilesByVersionID(ctx context.Context, versionID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "package_files_delete", trace.WithAttributes(attribute.Int64("version_id", versionID)))
+	defer func() { endSpan(span, err, "done") }()
+	deleted, err := db.GetEngine(ctx).Where("version_id = ?", versionID).Delete(&PackageFile{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("files_deleted", deleted))
+	return setCount(ctx, span, "files_remaining", "package_file", "version_id = ?", versionID)
 }
 
 func UpdateFile(ctx context.Context, pf *PackageFile, cols []string) error {

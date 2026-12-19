@@ -21,6 +21,8 @@ import (
 	notify_service "gitea.dev/services/notify"
 	packages_service "gitea.dev/services/packages"
 	debian_service "gitea.dev/services/packages/debian"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -29,6 +31,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 }
 
 func GetRepositoryKey(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeDebian).End()
 	_, pub, err := debian_service.GetOrCreateKeyPair(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -44,6 +47,7 @@ func GetRepositoryKey(ctx *context.Context) {
 // https://wiki.debian.org/DebianRepository/Format#A.22Release.22_files
 // https://wiki.debian.org/DebianRepository/Format#A.22Packages.22_Indices
 func GetRepositoryFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeDebian).End()
 	pv, err := debian_service.GetOrCreateRepositoryVersion(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -77,6 +81,7 @@ func GetRepositoryFile(ctx *context.Context) {
 
 // https://wiki.debian.org/DebianRepository/Format#indices_acquisition_via_hashsums_.28by-hash.29
 func GetRepositoryFileByHash(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeDebian).End()
 	pv, err := debian_service.GetOrCreateRepositoryVersion(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -97,6 +102,8 @@ func GetRepositoryFileByHash(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, 0, pv.ID, "", "", len(pfs))
+	helper.SetPackageAttrs(ctx, attribute.String("package_hash_algorithm", algorithm), attribute.Int("package_hash_length", len(ctx.PathParam("hash"))))
 	if len(pfs) != 1 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return
@@ -116,6 +123,7 @@ func GetRepositoryFileByHash(ctx *context.Context) {
 }
 
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeDebian).End()
 	distribution := ctx.PathParam("distribution")
 	component := ctx.PathParam("component")
 	if !debian_module.IsValidDistributionOrComponent(distribution) || !debian_module.IsValidDistributionOrComponent(component) {
@@ -138,6 +146,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pck, err := debian_module.ParsePackage(buf)
 	if err != nil {
@@ -203,6 +212,7 @@ func UploadPackageFile(ctx *context.Context) {
 }
 
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeDebian).End()
 	name := ctx.PathParam("name")
 	version := ctx.PathParam("version")
 
@@ -237,6 +247,7 @@ func DownloadPackageFile(ctx *context.Context) {
 }
 
 func DeletePackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeDebian).End()
 	distribution := ctx.PathParam("distribution")
 	component := ctx.PathParam("component")
 	name := ctx.PathParam("name")

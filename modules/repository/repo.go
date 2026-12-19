@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 
 	"gitea.dev/models/db"
 	git_model "gitea.dev/models/git"
@@ -19,6 +20,9 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 /*
@@ -58,8 +62,25 @@ func SyncRepoTags(ctx context.Context, repoID int64) error {
 }
 
 // StoreMissingLfsObjectsInRepository downloads missing LFS objects
-func StoreMissingLfsObjectsInRepository(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, lfsClient lfs.Client) error {
+func StoreMissingLfsObjectsInRepository(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, lfsClient lfs.Client) (err error) {
 	contentStore := lfs.NewContentStore()
+	ctx, span := tracer.Start(ctx, "repo_lfs_missing_store", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("lfs_max_file_size", setting.LFS.MaxFileSize),
+	))
+	var found, known, linked, tooLarge, queued, downloaded, missingUpstream int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("lfs_pointers_found", found),
+			attribute.Int64("lfs_pointers_known", known),
+			attribute.Int64("lfs_pointers_linked", linked),
+			attribute.Int64("lfs_pointers_too_large", tooLarge),
+			attribute.Int64("lfs_pointers_queued", queued),
+			attribute.Int64("lfs_objects_downloaded", downloaded),
+			attribute.Int64("lfs_objects_missing_upstream", missingUpstream),
+		)
+		endSpan(span, "done", err)
+	}()
 
 	pointerChan := make(chan lfs.PointerBlob)
 	errChan := make(chan error, 1)
@@ -76,6 +97,7 @@ func StoreMissingLfsObjectsInRepository(ctx context.Context, repo *repo_model.Re
 		err := lfsClient.Download(ctx, ref, pointers, func(p lfs.Pointer, content io.ReadCloser, objectError error) error {
 			if errors.Is(objectError, lfs.ErrObjectNotExist) {
 				log.Warn("Ignoring missing upstream LFS object %-v: %v", p, objectError)
+				atomic.AddInt64(&missingUpstream, 1)
 				return nil
 			}
 
@@ -98,6 +120,7 @@ func StoreMissingLfsObjectsInRepository(ctx context.Context, repo *repo_model.Re
 				}
 				return err
 			}
+			atomic.AddInt64(&downloaded, 1)
 			return nil
 		})
 		if err != nil {
@@ -112,12 +135,14 @@ func StoreMissingLfsObjectsInRepository(ctx context.Context, repo *repo_model.Re
 
 	var batch []lfs.Pointer
 	for pointerBlob := range pointerChan {
+		found++
 		meta, err := git_model.GetLFSMetaObjectByOid(ctx, repo.ID, pointerBlob.Oid)
 		if err != nil && err != git_model.ErrLFSObjectNotExist {
 			log.Error("Repo[%-v]: Error querying LFS meta object %-v: %v", repo, pointerBlob.Pointer, err)
 			return err
 		}
 		if meta != nil {
+			known++
 			log.Trace("Repo[%-v]: Skipping unknown LFS meta object %-v", repo, pointerBlob.Pointer)
 			continue
 		}
@@ -137,12 +162,15 @@ func StoreMissingLfsObjectsInRepository(ctx context.Context, repo *repo_model.Re
 				log.Error("Repo[%-v]: Error creating LFS meta object %-v: %v", repo, pointerBlob.Pointer, err)
 				return err
 			}
+			linked++
 		} else {
 			if setting.LFS.MaxFileSize > 0 && pointerBlob.Size > setting.LFS.MaxFileSize {
 				log.Info("Repo[%-v]: LFS object %-v download denied because of LFS_MAX_FILE_SIZE=%d < size %d", repo, pointerBlob.Pointer, setting.LFS.MaxFileSize, pointerBlob.Size)
+				tooLarge++
 				continue
 			}
 
+			queued++
 			batch = append(batch, pointerBlob.Pointer)
 			if len(batch) >= lfsClient.BatchSize() {
 				if err := downloadObjects(batch); err != nil {
@@ -158,7 +186,7 @@ func StoreMissingLfsObjectsInRepository(ctx context.Context, repo *repo_model.Re
 		}
 	}
 
-	err := <-errChan
+	err = <-errChan
 	if err != nil {
 		log.Error("Repo[%-v]: Error enumerating LFS objects for repository: %v", repo, err)
 	}
@@ -184,13 +212,36 @@ func (shortRelease) TableName() string {
 // upstream. Hence, after each sync we want the release set to be
 // identical to the upstream tag set. This is much more efficient for
 // repositories like https://github.com/vim/vim (with over 13000 tags).
-func SyncReleasesWithTags(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository) ([]*SyncResult, error) {
+func SyncReleasesWithTags(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository) (_ []*SyncResult, err error) {
 	log.Debug("SyncReleasesWithTags: in Repo[%d:%s/%s]", repo.ID, repo.OwnerName, repo.Name)
+	ctx, span := tracer.Start(ctx, "repo_tags_sync", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("tag_releases_before", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE repo_id = ? AND is_tag = ?", repo.ID, true)),
+	))
+	var added, deleted, updated int
+	var tagNames []string
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("tag_releases_created", int64(added)),
+			attribute.Int64("tag_releases_deleted", int64(deleted)),
+			attribute.Int64("tag_releases_updated", int64(updated)),
+		)
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("tag_releases_after", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE repo_id = ? AND is_tag = ?", repo.ID, true)),
+				attribute.Int64("tags_missing_release_after", tagsMissingRelease(ctx, repo.ID, tagNames)),
+			)
+		}
+		endSpan(span, "done", err)
+	}()
 	tags, _, err := gitRepo.GetTagInfos(ctx, 0, 0)
 	if err != nil {
 		return nil, fmt.Errorf("unable to GetTagInfos in pull-mirror Repo[%d:%s/%s]: %w", repo.ID, repo.OwnerName, repo.Name, err)
 	}
-	var added, deleted, updated int
+	span.SetAttributes(attribute.Int64("tags_git", int64(len(tags))))
+	for _, tag := range tags {
+		tagNames = append(tagNames, tag.Name)
+	}
 	var syncResults []*SyncResult
 	err = db.WithTx(ctx, func(ctx context.Context) error {
 		dbReleases, err := db.Find[shortRelease](ctx, repo_model.FindReleasesOptions{

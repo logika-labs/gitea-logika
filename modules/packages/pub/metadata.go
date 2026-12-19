@@ -6,16 +6,23 @@ package pub
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"io"
 	"regexp"
 	"strings"
 
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/pub")
 
 var (
 	ErrMissingPubspecFile  = util.NewInvalidArgumentErrorf("Pubspec file is missing")
@@ -55,8 +62,21 @@ type pubspecPackage struct {
 	Documentation string `yaml:"documentation"`
 }
 
-// ParsePackage parses the Pub package file
-func ParsePackage(r io.Reader) (*Package, error) {
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "pub")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r)
+}
+
+// doParsePackage parses the Pub package file
+func doParsePackage(r io.Reader) (*Package, error) {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, err

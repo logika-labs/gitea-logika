@@ -6,12 +6,17 @@ package repo
 import (
 	"net/http"
 
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/setting"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	files_service "gitea.dev/services/repository/files"
 )
 
 func DiffPreviewPost(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "editor_preview", unit.TypeCode)
+	defer span.End()
+
 	newContent := ctx.FormString("content")
 	treePath := files_service.CleanGitTreePath(ctx.Repo.TreePath)
 	if treePath == "" {

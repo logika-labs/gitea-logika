@@ -22,6 +22,10 @@ import (
 	gitea_context "gitea.dev/services/context"
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func hookPostReceiveCollectPushUpdates(opts *private.HookOptions, repo *repo_model.Repository) []*repo_module.PushUpdateOptions {
@@ -49,7 +53,7 @@ func hookPostReceiveCollectPushUpdates(opts *private.HookOptions, repo *repo_mod
 	return updates
 }
 
-func hookPostReceiveSyncDatabaseBranches(ctx *gitea_context.PrivateContext, opts *private.HookOptions, repo *repo_model.Repository, updates []*repo_module.PushUpdateOptions) {
+func hookPostReceiveSyncDatabaseBranches(ctx *gitea_context.PrivateContext, op *privateOp, opts *private.HookOptions, repo *repo_model.Repository, updates []*repo_module.PushUpdateOptions) {
 	branchNames := make([]string, 0, len(updates))
 	for _, update := range updates {
 		if !update.RefFullName.IsBranch() {
@@ -68,18 +72,28 @@ func hookPostReceiveSyncDatabaseBranches(ctx *gitea_context.PrivateContext, opts
 	gitRepo, err := git.RepositoryFromRequestContextOrOpen(ctx, repo)
 	if err != nil {
 		log.Error("failed to open git repo: %v", err)
+		op.recordPrivateError(fmt.Errorf("open git repo: %w", err))
 		return
 	}
 
 	if err = repo_service.SyncBranchesToDB(ctx, repo, opts.UserID, gitRepo, branchNames); err != nil {
 		log.Error("failed to sync branch to DB: %v", err)
+		op.recordPrivateError(fmt.Errorf("sync branches to DB: %w", err))
 	}
 }
 
 // HookPostReceive updates services and users
 func HookPostReceive(ctx *gitea_context.PrivateContext) {
 	opts := web.GetForm[*private.HookOptions](ctx)
+	op := startPrivateOp(ctx, "private_hook_post_receive",
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Int64("actor_id", opts.UserID),
+		attribute.Bool("is_wiki", opts.IsWiki),
+		attribute.Int("hook_ref_count", len(opts.RefFullNames)),
+	)
+	defer op.end()
 	if opts.IsWiki {
+		op.setPrivateOutcome("skipped_wiki")
 		setting.PanicInDevOrTesting("wiki hook-post-receive is not supported")
 		return
 	}
@@ -89,22 +103,26 @@ func HookPostReceive(ctx *gitea_context.PrivateContext) {
 	repo := ctx.Repo.Repository
 	wasEmpty := repo.IsEmpty
 	updates := hookPostReceiveCollectPushUpdates(opts, repo)
-	hookPostReceiveUpdateRepoByOptions(ctx, opts, repo) // push options are only honored while the repo is still empty
-	hookPostReceiveSyncDatabaseBranches(ctx, opts, repo, updates)
+	op.setPrivateAttrs(attribute.Int("push_update_count", len(updates)), attribute.Bool("repo_was_empty", wasEmpty), attribute.Bool("repo_is_fork", repo.IsFork), attribute.String("repo_default_branch", repo.DefaultBranch))
+	hookPostReceiveUpdateRepoByOptions(ctx, op, opts, repo) // push options are only honored while the repo is still empty
+	hookPostReceiveSyncDatabaseBranches(ctx, op, opts, repo, updates)
 
 	// handle async updates (e.g.: notification, cache management, repo update time, etc.)
 	if err := repo_service.PushUpdates(updates...); err != nil {
 		log.Error("failed to push updates: %v", err)
+		op.recordPrivateError(fmt.Errorf("queue push updates: %w", err))
 	}
 
+	op.setPrivateOutcome("done")
 	if wasEmpty && !repo.IsFork {
+		op.setPrivateOutcome("done_no_trailer")
 		ctx.JSON(http.StatusOK, private.HookPostReceiveResult{})
 		return
 	}
 	hookPostReceiveRespondWithTrailer(ctx, opts, repo)
 }
 
-func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, opts *private.HookOptions, repo *repo_model.Repository) {
+func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, op *privateOp, opts *private.HookOptions, repo *repo_model.Repository) {
 	isPrivate := opts.GitPushOptions.Bool(private.GitPushOptionRepoPrivate)
 	isTemplate := opts.GitPushOptions.Bool(private.GitPushOptionRepoTemplate)
 	// Handle Push Options
@@ -112,9 +130,38 @@ func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, opts 
 		return
 	}
 
+	_, span := tracer.Start(op.spanCtx, "private_hook_post_receive.push_options", trace.WithAttributes(
+		attribute.Bool("repo_is_empty", repo.IsEmpty),
+		attribute.Bool("repo_is_private_before", repo.IsPrivate),
+		attribute.Bool("repo_is_template_before", repo.IsTemplate),
+		attribute.Bool("force_private", setting.Repository.ForcePrivate),
+	))
+	if isPrivate.Has() {
+		span.SetAttributes(attribute.Bool("push_option_private", isPrivate.Value()))
+	}
+	if isTemplate.Has() {
+		span.SetAttributes(attribute.Bool("push_option_template", isTemplate.Value()))
+	}
+	span.SetAttributes(
+		attribute.String("push_option_private_raw", opts.GitPushOptions[private.GitPushOptionRepoPrivate]),
+		attribute.String("push_option_template_raw", opts.GitPushOptions[private.GitPushOptionRepoTemplate]),
+	)
+	outcome := "skipped_not_admin"
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Bool("repo_is_private_after", repo.IsPrivate),
+			attribute.Bool("repo_is_template_after", repo.IsTemplate),
+		)
+		span.End()
+	}()
+
 	if !loadContextDoerPermission(ctx, opts.UserID, opts.UserExtDoerData) {
+		outcome = "failed"
+		span.SetStatus(codes.Error, "load pusher permission failed")
 		return
 	}
+	span.SetAttributes(attribute.Bool("actor_is_repo_admin", ctx.Repo.Permission.IsAdmin()), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin))
 
 	if !ctx.Repo.Permission.IsAdmin() {
 		return
@@ -124,8 +171,10 @@ func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, opts 
 	// case). On a populated repo a bare "git push -o repo.private=..." would
 	// silently flip visibility, bypassing the audit log, webhooks and notifications.
 	if !repo.IsEmpty {
+		outcome = "skipped_not_empty"
 		return
 	}
+	outcome = "applied"
 
 	// The repo is empty and being initialized by this push, so there is no
 	// dependent state (webhooks, notifications, visibility fan-out) to reconcile
@@ -135,6 +184,9 @@ func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, opts 
 		repo.IsPrivate = isPrivate.Value()
 		if err := repo_model.UpdateRepositoryColsNoAutoTime(ctx, repo, "is_private"); err != nil {
 			log.Error("failed to update repo is_private: %v", err)
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 		} else {
 			audit.RecordAs(ctx, ctx.Doer, audit_model.RepositoryVisibility, repo, "visibility", repo.IsPrivate)
 		}
@@ -143,6 +195,9 @@ func hookPostReceiveUpdateRepoByOptions(ctx *gitea_context.PrivateContext, opts 
 		repo.IsTemplate = isTemplate.Value()
 		if err := repo_model.UpdateRepositoryColsNoAutoTime(ctx, repo, "is_template"); err != nil {
 			log.Error("failed to update repo is_template: %v", err)
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 		}
 	}
 }

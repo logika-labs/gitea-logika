@@ -4,14 +4,23 @@
 package openid
 
 import (
+	"context"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
 	"gitea.dev/modules/egress"
+	"gitea.dev/modules/util"
 
 	"github.com/yohcop/openid-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/auth/openid")
 
 // For the demo, we use in-memory infinite storage nonce and discovery
 // cache. In your app, do not use this as it will eat up memory and
@@ -35,7 +44,26 @@ var (
 
 // Verify handles response from OpenID provider
 func Verify(fullURL string) (id string, err error) {
-	return openIDInstance().Verify(fullURL, discoveryCache, nonceStore)
+	var mode string
+	if u, parseErr := url.Parse(fullURL); parseErr == nil {
+		mode = u.Query().Get("openid.mode")
+	}
+	outcome := "verified"
+	_, span := tracer.Start(context.Background(), "openid_verify", trace.WithAttributes(attribute.String("openid_mode", mode)))
+	defer func() {
+		span.SetAttributes(attribute.Int64("openid_id_length", int64(len(id))), attribute.String("outcome", outcome))
+		if outcome == "failed" {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	id, err = openIDInstance().Verify(fullURL, discoveryCache, nonceStore)
+	if err != nil {
+		// the user turned the provider's prompt down: their choice, not a fault
+		outcome = util.Iif(mode == "cancel", "refused_cancelled", "failed")
+	}
+	return id, err
 }
 
 // Normalize normalizes an OpenID URI

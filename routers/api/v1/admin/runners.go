@@ -5,7 +5,10 @@ package admin
 
 import (
 	"gitea.dev/routers/api/v1/shared"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // https://docs.github.com/en/rest/actions/self-hosted-runners?apiVersion=2022-11-28#create-a-registration-token-for-an-organization
@@ -21,8 +24,11 @@ func CreateRegistrationToken(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/RegistrationToken"
+	span := utils.StartAPISpan(ctx, "api_admin_create_registration_token")
+	defer span.End()
 
 	shared.GetRegistrationToken(ctx, 0, 0)
+	utils.LogRunnerToken(ctx, 0, 0)
 }
 
 // ListRunners get all runners
@@ -45,6 +51,9 @@ func ListRunners(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.ListRunners"))
+	defer span.End()
+
 	shared.ListRunners(ctx, 0, 0)
 }
 
@@ -68,6 +77,9 @@ func GetRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.GetRunner"))
+	defer span.End()
+
 	shared.GetRunner(ctx, 0, 0, ctx.PathParamInt64("runner_id"))
 }
 
@@ -91,7 +103,12 @@ func DeleteRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_admin_delete_runner")
+	defer span.End()
+
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_before")
 	shared.DeleteRunner(ctx, 0, 0, ctx.PathParamInt64("runner_id"))
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_after")
 }
 
 // UpdateRunner update a global runner
@@ -122,5 +139,11 @@ func UpdateRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_update_runner")
+	defer span.End()
+
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_before")
+	utils.LogRunnerDisabledRequested(ctx)
 	shared.UpdateRunner(ctx, 0, 0, ctx.PathParamInt64("runner_id"))
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_after")
 }

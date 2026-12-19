@@ -9,6 +9,10 @@ import (
 
 	"gitea.dev/models/db"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"xorm.io/builder"
 )
 
 // ProjectIssue saves relation from issue to a project
@@ -111,7 +115,30 @@ func moveIssuesToAnotherColumn(ctx context.Context, oldColumn, newColumn *Column
 }
 
 // DeleteAllProjectIssueByIssueIDsAndProjectIDs delete all project's issues by issue's and project's ids
-func DeleteAllProjectIssueByIssueIDsAndProjectIDs(ctx context.Context, issueIDs, projectIDs []int64) error {
-	_, err := db.GetEngine(ctx).In("project_id", projectIDs).In("issue_id", issueIDs).Delete(&ProjectIssue{})
-	return err
+func DeleteAllProjectIssueByIssueIDsAndProjectIDs(ctx context.Context, issueIDs, projectIDs []int64) (err error) {
+	ctx, span := tracer.Start(ctx, "project_issues_remove", trace.WithAttributes(
+		attribute.Int64("issues_requested", int64(len(issueIDs))),
+		attribute.Int64("projects_requested", int64(len(projectIDs))),
+	))
+	defer func() { endSpan(span, err, "done") }()
+
+	cond := builder.In("project_id", projectIDs).And(builder.In("issue_id", issueIDs))
+	before, err := db.GetEngine(ctx).Where(cond).Count(&ProjectIssue{})
+	if err != nil {
+		return err
+	}
+	deleted, err := db.GetEngine(ctx).Where(cond).Delete(&ProjectIssue{})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where(cond).Count(&ProjectIssue{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("project_issue_links_before", before),
+		attribute.Int64("project_issue_links_deleted", deleted),
+		attribute.Int64("project_issue_links_left", left),
+	)
+	return nil
 }

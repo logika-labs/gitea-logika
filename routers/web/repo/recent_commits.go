@@ -6,7 +6,9 @@ package repo
 import (
 	"net/http"
 
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
@@ -16,6 +18,9 @@ const (
 
 // RecentCommits renders the page to show recent commit frequency on repository
 func RecentCommits(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "recent_commits", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.activity.navbar.recent_commits")
 
 	ctx.Data["PageIsActivity"] = true

@@ -145,7 +145,7 @@ func WithTx(parentCtx context.Context, f func(ctx context.Context) error) error 
 		err := f(withContextEngine(parentCtx, sess))
 		if err != nil {
 			// rollback immediately, in case the caller ignores returned error and tries to commit the transaction.
-			_ = sess.Close()
+			failTxSpan(parentCtx, "rollback", sess.Close())
 		}
 		return err
 	}
@@ -161,10 +161,15 @@ func WithTx2[T any](parentCtx context.Context, f func(ctx context.Context) (T, e
 	return ret, errRet
 }
 
-func txWithNoCheck(parentCtx context.Context, f func(ctx context.Context) error) error {
+func txWithNoCheck(parentCtx context.Context, f func(ctx context.Context) error) (err error) {
 	sess := xormEngine.NewSession()
-	defer sess.Close()
+	defer func() {
+		if closeErr := sess.Close(); err != nil {
+			failTxSpan(parentCtx, "rollback", closeErr)
+		}
+	}()
 	if err := sess.Begin(); err != nil {
+		failTxSpan(parentCtx, "begin", err)
 		return err
 	}
 
@@ -172,7 +177,9 @@ func txWithNoCheck(parentCtx context.Context, f func(ctx context.Context) error)
 		return err
 	}
 
-	return sess.Commit()
+	err = sess.Commit()
+	failTxSpan(parentCtx, "commit", err)
+	return err
 }
 
 // Insert inserts records into database

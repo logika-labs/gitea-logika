@@ -24,6 +24,9 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/services/migrations"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var stripExitStatus = regexp.MustCompile(`exit status \d+ - `)
@@ -74,8 +77,24 @@ func RemovePushMirrorRemote(ctx context.Context, m *repo_model.PushMirror) error
 }
 
 // SyncPushMirror starts the sync of the push mirror and schedules the next run.
-func SyncPushMirror(ctx context.Context, mirrorID int64) bool {
+func SyncPushMirror(ctx context.Context, mirrorID int64) (ok bool) {
 	log.Trace("SyncPushMirror [mirror: %d]", mirrorID)
+	ctx, span := tracer.Start(ctx, "mirror_push_sync", trace.WithNewRoot(), trace.WithAttributes(attribute.Int64("push_mirror_id", mirrorID)))
+	refusedRemote := false
+	defer func() {
+		if !ok && !refusedRemote {
+			failCurrent(ctx, nil)
+		}
+		span.SetAttributes(attribute.Bool("sync_ok", ok), attribute.Bool("sync_remote_not_allowed", refusedRemote))
+		var after struct {
+			LastError      string
+			LastUpdateUnix int64 `xorm:"last_update"`
+		}
+		if has, err := db.GetEngine(ctx).Table("push_mirror").Where("id = ?", mirrorID).Cols("last_error", "last_update").Get(&after); err == nil && has {
+			span.SetAttributes(attribute.Bool("mirror_last_error_set_after", after.LastError != ""), attribute.Int64("mirror_last_update_unix_after", after.LastUpdateUnix))
+		}
+		span.End()
+	}()
 	defer func() {
 		err := recover()
 		if err == nil {
@@ -83,6 +102,7 @@ func SyncPushMirror(ctx context.Context, mirrorID int64) bool {
 		}
 		// There was a panic whilst syncPushMirror...
 		log.Error("PANIC whilst syncPushMirror[%d] Panic: %v\nStacktrace: %s", mirrorID, err, log.Stack(2))
+		failCurrent(ctx, fmt.Errorf("panic: %v", err))
 	}()
 
 	// TODO: Handle "!exist" better
@@ -93,6 +113,7 @@ func SyncPushMirror(ctx context.Context, mirrorID int64) bool {
 	}
 
 	_ = m.GetRepository(ctx)
+	span.SetAttributes(attribute.Int64("repo_id", m.RepoID), attribute.Bool("sync_on_commit", m.SyncOnCommit), attribute.Int64("mirror_interval_seconds", int64(m.Interval.Seconds())))
 
 	m.LastError = ""
 
@@ -103,7 +124,12 @@ func SyncPushMirror(ctx context.Context, mirrorID int64) bool {
 	err = runPushSync(ctx, m)
 	if err != nil {
 		err = util.SanitizeErrorCredentialURLs(err)
-		log.Error("SyncPushMirror [mirror: %d][repo: %-v]: %v", m.ID, m.Repo, err)
+		if refusedRemote = errors.Is(err, errRemoteNotAllowed); refusedRemote { // the site's allow/block lists refuse it: the owner's to fix, kept in last_error
+			log.Warn("SyncPushMirror [mirror: %d][repo: %-v]: %v", m.ID, m.Repo, err)
+		} else {
+			log.Error("SyncPushMirror [mirror: %d][repo: %-v]: %v", m.ID, m.Repo, err)
+			failCurrent(ctx, err)
+		}
 		m.LastError = stripExitStatus.ReplaceAllLiteralString(err.Error(), "")
 	}
 
@@ -111,6 +137,7 @@ func SyncPushMirror(ctx context.Context, mirrorID int64) bool {
 
 	if err := repo_model.UpdatePushMirror(ctx, m); err != nil {
 		log.Error("UpdatePushMirror [%d]: %v", m.ID, err)
+		failCurrent(ctx, err)
 		return false
 	}
 
@@ -131,7 +158,7 @@ func runPushSync(ctx context.Context, m *repo_model.PushMirror) error {
 		switch remoteURL.URL.Scheme {
 		case "http", "https", "git":
 			if err := migrations.IsMigrateURLAllowed(remoteURL.String(), nil); err != nil {
-				return fmt.Errorf("remote address is not allowed: %w", err)
+				return fmt.Errorf("%w: %w", errRemoteNotAllowed, err)
 			}
 		}
 

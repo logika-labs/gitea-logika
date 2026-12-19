@@ -8,13 +8,21 @@ import (
 	"archive/zip"
 	"bufio"
 	"compress/gzip"
+	"context"
 	"io"
 	"path"
 	"regexp"
 	"strings"
 
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/cran")
 
 const (
 	PropertyType     = "cran.type"
@@ -65,9 +73,22 @@ type ReaderReaderAt interface {
 	io.ReaderAt
 }
 
-// ParsePackage reads the package metadata from a CRAN package
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r ReaderReaderAt, size int64) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "cran")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r, size)
+}
+
+// doParsePackage reads the package metadata from a CRAN package
 // .zip and .tar.gz/.tgz files are supported.
-func ParsePackage(r ReaderReaderAt, size int64) (*Package, error) {
+func doParsePackage(r ReaderReaderAt, size int64) (*Package, error) {
 	magicBytes := make([]byte, 2)
 	if _, err := r.ReadAt(magicBytes, 0); err != nil {
 		return nil, err

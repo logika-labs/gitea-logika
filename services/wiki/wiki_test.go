@@ -248,6 +248,18 @@ func TestRepository_DeleteWikiPage(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestRepository_ChangeDefaultWikiBranchAndDeleteWiki(t *testing.T) {
+	unittest.PrepareTestEnv(t)
+	repo := unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})
+	require.NoError(t, ChangeDefaultWikiBranch(t.Context(), repo, "main"))
+	defBranch, err := git.GetDefaultBranch(t.Context(), repo.WikiStorageRepo())
+	require.NoError(t, err)
+	assert.Equal(t, "main", defBranch)
+
+	require.NoError(t, DeleteWiki(t.Context(), repo))
+	assert.False(t, repo_service.HasWiki(t.Context(), repo))
+}
+
 func TestPrepareWikiFileName(t *testing.T) {
 	unittest.PrepareTestEnv(t)
 	repo := unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})

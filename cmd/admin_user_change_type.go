@@ -12,6 +12,8 @@ import (
 	user_service "gitea.dev/services/user"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func microcmdUserChangeType() *cli.Command {
@@ -35,9 +37,15 @@ func microcmdUserChangeType() *cli.Command {
 	}
 }
 
-func runChangeUserType(ctx context.Context, c *cli.Command) error {
+func runChangeUserType(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_user_change_type", trace.WithAttributes(
+		attribute.String("user_type_requested", c.String("user-type")),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
 	targetType, err := parseUserTypeFlag(c.String("user-type"))
 	if err != nil {
+		outcome = "refused_invalid_flags"
 		return err
 	}
 
@@ -49,12 +57,16 @@ func runChangeUserType(ctx context.Context, c *cli.Command) error {
 
 	user, err := user_model.GetUserByName(ctx, c.String("username"))
 	if err != nil {
+		outcome = refusalOf(err)
 		return err
 	}
+	span.SetAttributes(attribute.Int64("user_id", user.ID), attribute.String("user_type_before", user.Type.DisplayName()))
 
 	if err := user_service.UpdateUser(ctx, user, &user_service.UpdateOptions{UserType: optional.Some(targetType)}); err != nil {
+		outcome = refusalOf(err)
 		return err
 	}
+	setStoredUser(ctx, span, user.ID)
 
 	cprintf(c, "%s's type has been successfully changed to %s!\n", user.Name, targetType.DisplayName())
 	return nil

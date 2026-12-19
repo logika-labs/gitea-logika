@@ -4,6 +4,8 @@
 package cache
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -13,7 +15,13 @@ import (
 
 	"gitea.com/go-chi/cache" //nolint:depguard // we wrap this package here
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/cache")
 
 // RedisCacher represents a redis cache adapter implementation.
 type RedisCacher struct {
@@ -68,6 +76,13 @@ func (c *RedisCacher) Put(key string, val any, expire int64) error {
 func (c *RedisCacher) Get(key string) any {
 	val, err := c.c.Get(graceful.GetManager().HammerContext(), c.prefix+key).Result()
 	if err != nil {
+		if !errors.Is(err, redis.Nil) {
+			// the caller falls back to computing the value as on a miss
+			_, span := tracer.Start(context.Background(), "cache_backend_error", trace.WithAttributes(attribute.String("cache_op", "get")))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			span.End()
+		}
 		return nil
 	}
 	return val
@@ -104,8 +119,15 @@ func (c *RedisCacher) Decr(key string) error {
 
 // IsExist returns true if cached value exists.
 func (c *RedisCacher) IsExist(key string) bool {
-	if c.c.Exists(graceful.GetManager().HammerContext(), c.prefix+key).Val() == 1 {
+	exists := c.c.Exists(graceful.GetManager().HammerContext(), c.prefix+key)
+	if exists.Val() == 1 {
 		return true
+	}
+	if err := exists.Err(); err != nil {
+		_, span := tracer.Start(context.Background(), "cache_backend_error", trace.WithAttributes(attribute.String("cache_op", "is_exist")))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		span.End()
 	}
 
 	if !c.occupyMode {

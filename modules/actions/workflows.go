@@ -22,6 +22,9 @@ import (
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -185,10 +188,35 @@ func DetectWorkflows(
 	payload api.Payloader,
 	detectSchedule bool,
 ) (workflows, schedules, filtered []*DetectedWorkflow, invalid map[string]error, err error) {
+	var files, filesParsed, filesUnreadable, eventsConsidered int
+	ctx, span := tracer.Start(ctx, "actions_workflows_detect", trace.WithAttributes(
+		attribute.String("actions_trigger_event", string(triggedEvent)),
+		attribute.Bool("actions_detect_schedule", detectSchedule),
+	))
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("actions_workflow_files", int64(files)),
+			attribute.Int64("actions_workflow_files_parsed", int64(filesParsed)),
+			attribute.Int64("actions_workflow_files_unreadable", int64(filesUnreadable)),
+			attribute.Int64("actions_workflow_events", int64(eventsConsidered)),
+			attribute.Int64("actions_workflows_matched", int64(len(workflows))),
+			attribute.Int64("actions_workflows_filtered", int64(len(filtered))),
+			attribute.Int64("actions_schedules_detected", int64(len(schedules))),
+			attribute.StringSlice("actions_workflows_matched_names", detectedNames(workflows)),
+			attribute.String("outcome", util.Iif(err == nil, "detected", "failed")),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	_, entries, err := ListWorkflows(ctx, gitRepo, commit)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	files = len(entries)
 
 	invalid = map[string]error{}
 	for _, entry := range entries {
@@ -200,12 +228,15 @@ func DetectWorkflows(
 		// one workflow may have multiple events
 		events, static, err := readWorkflowEvents(content)
 		if err != nil {
+			filesUnreadable++
 			log.Warn("ignore invalid workflow %q: %v", entry.Name(), err)
 			if static {
 				invalid[entry.Name()] = err
 			}
 			continue
 		}
+		filesParsed++
+		eventsConsidered += len(events)
 		for _, evt := range events {
 			log.Trace("detect workflow %q for event %#v matching %q", entry.Name(), evt, triggedEvent)
 			if evt.IsSchedule() {
@@ -237,6 +268,14 @@ func DetectWorkflows(
 	}
 
 	return workflows, schedules, filtered, invalid, nil
+}
+
+func detectedNames(wfs []*DetectedWorkflow) []string {
+	names := make([]string, 0, len(wfs))
+	for _, wf := range wfs {
+		names = append(names, wf.EntryName)
+	}
+	return names
 }
 
 func DetectScheduledWorkflows(ctx context.Context, gitRepo *git.Repository, commit *git.Commit) ([]*DetectedWorkflow, error) {

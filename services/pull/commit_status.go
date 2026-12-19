@@ -20,6 +20,9 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/glob"
 	"gitea.dev/modules/log"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // MergeRequiredContextsCommitStatus returns a commit status state for given required contexts
@@ -93,36 +96,55 @@ func IsPullCommitStatusPass(ctx context.Context, pr *issues_model.PullRequest) (
 		}
 	}
 
-	state, err := GetPullRequestCommitStatusState(ctx, pr)
+	state, details, err := getPullRequestCommitStatusState(ctx, pr)
 	if err != nil {
 		return false, err
 	}
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.String("commit_status_sha", details.sha),
+		attribute.Int("commit_statuses_found", details.found),
+		attribute.Int("commit_statuses_not_success", details.notSuccess),
+		attribute.StringSlice("required_status_contexts", details.required),
+		attribute.String("commit_status_state", string(state)),
+	)
 	return state.IsSuccess(), nil
+}
+
+type commitStatusDetails struct {
+	sha        string
+	found      int
+	notSuccess int
+	required   []string
 }
 
 // GetPullRequestCommitStatusState returns pull request merged commit status state
 func GetPullRequestCommitStatusState(ctx context.Context, pr *issues_model.PullRequest) (commitstatus.CommitStatusState, error) {
+	state, _, err := getPullRequestCommitStatusState(ctx, pr)
+	return state, err
+}
+
+func getPullRequestCommitStatusState(ctx context.Context, pr *issues_model.PullRequest) (_ commitstatus.CommitStatusState, details commitStatusDetails, _ error) {
 	// Ensure HeadRepo is loaded
 	if err := pr.LoadHeadRepo(ctx); err != nil {
-		return "", fmt.Errorf("LoadHeadRepo: %w", err)
+		return "", details, fmt.Errorf("LoadHeadRepo: %w", err)
 	}
 
 	// check if all required status checks are successful
 	headGitRepo, closer, err := git.RepositoryFromContextOrOpen(ctx, pr.HeadRepo)
 	if err != nil {
-		return "", fmt.Errorf("OpenRepository: %w", err)
+		return "", details, fmt.Errorf("OpenRepository: %w", err)
 	}
 	defer closer.Close()
 
 	if pr.Flow == issues_model.PullRequestFlowGithub {
 		if exist, err := git_model.IsBranchExist(ctx, pr.HeadRepo.ID, pr.HeadBranch); err != nil {
-			return "", fmt.Errorf("IsBranchExist: %w", err)
+			return "", details, fmt.Errorf("IsBranchExist: %w", err)
 		} else if !exist {
-			return "", errors.New("Head branch does not exist, can not merge")
+			return "", details, errors.New("Head branch does not exist, can not merge")
 		}
 	}
 	if pr.Flow == issues_model.PullRequestFlowAGit && !git.IsReferenceExist(ctx, pr.HeadRepo, pr.GetGitHeadRefName()) {
-		return "", errors.New("Head branch does not exist, can not merge")
+		return "", details, errors.New("Head branch does not exist, can not merge")
 	}
 
 	var sha string
@@ -132,28 +154,34 @@ func GetPullRequestCommitStatusState(ctx context.Context, pr *issues_model.PullR
 		sha, err = headGitRepo.GetRefCommitID(ctx, pr.GetGitHeadRefName())
 	}
 	if err != nil {
-		return "", err
+		return "", details, err
 	}
 
 	if err := pr.LoadBaseRepo(ctx); err != nil {
-		return "", fmt.Errorf("LoadBaseRepo: %w", err)
+		return "", details, fmt.Errorf("LoadBaseRepo: %w", err)
 	}
 
 	commitStatuses, err := git_model.GetLatestCommitStatus(ctx, pr.BaseRepo.ID, sha, db.ListOptionsAll)
 	if err != nil {
-		return "", fmt.Errorf("GetLatestCommitStatus: %w", err)
+		return "", details, fmt.Errorf("GetLatestCommitStatus: %w", err)
 	}
 
 	pb, err := git_model.GetFirstMatchProtectedBranchRule(ctx, pr.BaseRepoID, pr.BaseBranch)
 	if err != nil {
-		return "", fmt.Errorf("LoadProtectedBranch: %w", err)
+		return "", details, fmt.Errorf("LoadProtectedBranch: %w", err)
 	}
 	requiredContexts, err := EffectiveRequiredContexts(ctx, pr.BaseRepo, pb)
 	if err != nil {
-		return "", err
+		return "", details, err
 	}
 
-	return MergeRequiredContextsCommitStatus(commitStatuses, requiredContexts), nil
+	details.sha, details.found, details.required = sha, len(commitStatuses), requiredContexts
+	for _, st := range commitStatuses {
+		if !st.State.IsSuccess() {
+			details.notSuccess++
+		}
+	}
+	return MergeRequiredContextsCommitStatus(commitStatuses, requiredContexts), details, nil
 }
 
 // EffectiveRequiredContexts returns the required status-check contexts to enforce, drawn from:

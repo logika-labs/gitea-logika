@@ -8,8 +8,11 @@ import (
 
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Shows a list of all Label templates
@@ -22,6 +25,9 @@ func ListLabelTemplates(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/LabelTemplateList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.ListLabelTemplates"))
+	defer span.End()
+
 	result := make([]string, len(repo_module.LabelTemplateFiles))
 	for i := range repo_module.LabelTemplateFiles {
 		result[i] = repo_module.LabelTemplateFiles[i].DisplayName
@@ -48,6 +54,9 @@ func GetLabelTemplate(ctx *context.APIContext) {
 	//     "$ref": "#/responses/LabelTemplateInfo"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.GetLabelTemplate"))
+	defer span.End()
+
 	name := util.PathJoinRelX(ctx.PathParam("name"))
 
 	labels, err := repo_module.LoadTemplateLabelsByDisplayName(name)

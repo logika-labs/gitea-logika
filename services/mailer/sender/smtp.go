@@ -16,6 +16,10 @@ import (
 
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 // SMTPSender Sender SMTP mail sender
@@ -25,7 +29,20 @@ var _ Sender = &SMTPSender{}
 
 // Send send email
 func (s *SMTPSender) Send(from string, to []string, msg io.WriterTo) error {
+	return s.sendWithSpan(noop.Span{}, from, to, msg)
+}
+
+func (s *SMTPSender) sendWithSpan(span trace.Span, from string, to []string, msg io.WriterTo) error {
 	opts := setting.MailService
+	tlsUsed, authMechanism, rcptAccepted := false, "none", int64(0)
+	defer func() {
+		span.SetAttributes(
+			attribute.Bool("mail_smtp_tls", tlsUsed),
+			attribute.String("mail_smtp_auth", authMechanism),
+			attribute.Bool("mail_smtp_user_set", len(opts.User) > 0),
+			attribute.Int64("mail_smtp_rcpt_accepted", rcptAccepted),
+		)
+	}()
 
 	var network string
 	var address string
@@ -61,6 +78,7 @@ func (s *SMTPSender) Send(from string, to []string, msg io.WriterTo) error {
 
 	if opts.Protocol == "smtps" {
 		conn = tls.Client(conn, tlsconfig)
+		tlsUsed = true
 	}
 
 	host := "localhost"
@@ -92,6 +110,7 @@ func (s *SMTPSender) Send(from string, to []string, msg io.WriterTo) error {
 			if err = client.StartTLS(tlsconfig); err != nil {
 				return fmt.Errorf("failed to start TLS connection: %w", err)
 			}
+			tlsUsed = true
 		} else {
 			log.Warn("StartTLS requested, but SMTP server does not support it; falling back to regular SMTP")
 		}
@@ -105,21 +124,23 @@ func (s *SMTPSender) Send(from string, to []string, msg io.WriterTo) error {
 
 		var auth smtp.Auth
 
+		var mechanism string
 		if strings.Contains(options, "CRAM-MD5") {
-			auth = smtp.CRAMMD5Auth(opts.User, opts.Passwd)
+			auth, mechanism = smtp.CRAMMD5Auth(opts.User, opts.Passwd), "CRAM-MD5"
 		} else if strings.Contains(options, "PLAIN") {
-			auth = smtp.PlainAuth("", opts.User, opts.Passwd, host)
+			auth, mechanism = smtp.PlainAuth("", opts.User, opts.Passwd, host), "PLAIN"
 		} else if strings.Contains(options, "LOGIN") {
 			// Patch for AUTH LOGIN
-			auth = LoginAuth(opts.User, opts.Passwd)
+			auth, mechanism = LoginAuth(opts.User, opts.Passwd), "LOGIN"
 		} else if strings.Contains(options, "NTLM") {
-			auth = NtlmAuth(opts.User, opts.Passwd)
+			auth, mechanism = NtlmAuth(opts.User, opts.Passwd), "NTLM"
 		}
 
 		if auth != nil {
 			if err = client.Auth(auth); err != nil {
 				return fmt.Errorf("failed to authenticate SMTP: %w", err)
 			}
+			authMechanism = mechanism
 		}
 	}
 
@@ -143,6 +164,7 @@ func (s *SMTPSender) Send(from string, to []string, msg io.WriterTo) error {
 		if err = client.Rcpt(smtpTo); err != nil {
 			return fmt.Errorf("failed to issue RCPT command: %w", err)
 		}
+		rcptAccepted++
 	}
 
 	w, err := client.Data()

@@ -9,6 +9,8 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/session"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Ensure the struct implements the interface.
@@ -38,6 +40,7 @@ func (s *Session) Verify(req *http.Request, w http.ResponseWriter, store DataSto
 	if !ok {
 		return nil, nil //nolint:nilnil // the auth method is not applicable
 	}
+	noteAuth(store, attribute.Int64("session_user_id_before", uid))
 
 	// Get user object
 	user, err := user_model.GetUserByID(req.Context(), uid)
@@ -47,28 +50,43 @@ func (s *Session) Verify(req *http.Request, w http.ResponseWriter, store DataSto
 			// Return the err as-is to keep current signed-in session, in case the err is something like context.Canceled. Otherwise non-existing user (nil, nil) will make the caller clear the signed-in session.
 			return nil, err
 		}
+		noteAuth(store, attribute.String("auth_refusal", "session_user_not_found"))
 		return nil, nil //nolint:nilnil // the auth method is not applicable
 	}
 
 	// sessions can't be enumerated per user, so one opened before a conversion to bot is rejected here
 	if !user.IsIndividual() {
 		log.Trace("Session Authorization: user %-v is not an individual, ignoring the session", user)
+		noteAuth(store, attribute.String("auth_refusal", "user_not_individual"))
 		return nil, nil //nolint:nilnil // the auth method is not applicable
 	}
 
 	log.Trace("Session Authorization: Logged in user %-v", user)
+	noteAuth(store, attribute.String("credential_kind", "session"))
 	return user, nil
 }
 
-func ClearSessionKeysForSignIn(sess SessionStore) {
-	_ = sess.Delete("openid_verified_uri")
-	_ = sess.Delete("openid_signin_remember")
-	_ = sess.Delete("openid_determined_email")
-	_ = sess.Delete("openid_determined_username")
-	_ = sess.Delete("twofaUid")
-	_ = sess.Delete("twofaRemember")
-	_ = sess.Delete("webauthnAssertion")
-	_ = sess.Delete("linkAccount")
-	_ = sess.Delete("linkAccountData")
-	_ = sess.Delete("openidPendingURI")
+// ClearSessionKeysForSignIn drops the keys of an unfinished sign-in and returns how many are still set after
+func ClearSessionKeysForSignIn(sess SessionStore) (keysLeft int) {
+	keys := []string{
+		"openid_verified_uri",
+		"openid_signin_remember",
+		"openid_determined_email",
+		"openid_determined_username",
+		"twofaUid",
+		"twofaRemember",
+		"webauthnAssertion",
+		"linkAccount",
+		"linkAccountData",
+		"openidPendingURI",
+	}
+	for _, key := range keys {
+		_ = sess.Delete(key) // a failed delete shows in the count below
+	}
+	for _, key := range keys {
+		if sess.Get(key) != nil {
+			keysLeft++
+		}
+	}
+	return keysLeft
 }

@@ -15,6 +15,9 @@ import (
 	"gitea.dev/modules/options"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type OptionFile struct {
@@ -118,11 +121,34 @@ func LoadRepoConfig() error {
 }
 
 // InitializeLabels adds a label set to a repository using a template
-func InitializeLabels(ctx context.Context, id int64, labelTemplate string, isOrg bool) error {
+func InitializeLabels(ctx context.Context, id int64, labelTemplate string, isOrg bool) (err error) {
+	idAttr, labelTable := attribute.Int64("repo_id", id), "SELECT COUNT(*) FROM `label` WHERE repo_id = ?"
+	if isOrg {
+		idAttr, labelTable = attribute.Int64("org_id", id), "SELECT COUNT(*) FROM `label` WHERE org_id = ?"
+	}
+	ctx, span := tracer.Start(ctx, "repo_labels_initialize", trace.WithAttributes(
+		idAttr,
+		attribute.String("label_template", labelTemplate),
+		attribute.Int64("labels_before", countSQL(ctx, labelTable, id)),
+	))
+	var created int64
+	outcome := "done"
+	defer func() {
+		span.SetAttributes(attribute.Int64("labels_created", created))
+		if err == nil {
+			span.SetAttributes(attribute.Int64("labels_after", countSQL(ctx, labelTable, id)))
+		}
+		endSpan(span, outcome, err)
+	}()
+	_, templateKnown := labelTemplateFileMap[labelTemplate]
 	list, err := LoadTemplateLabelsByDisplayName(labelTemplate)
 	if err != nil {
+		if !templateKnown {
+			outcome = "refused_unknown_template" // the client named a template this instance doesn't have
+		}
 		return err
 	}
+	span.SetAttributes(attribute.Int64("labels_in_template", int64(len(list))))
 
 	labels := make([]*issues_model.Label, len(list))
 	for i := range list {
@@ -143,6 +169,7 @@ func InitializeLabels(ctx context.Context, id int64, labelTemplate string, isOrg
 		if err = issues_model.NewLabel(ctx, label); err != nil {
 			return err
 		}
+		created++
 	}
 	return nil
 }

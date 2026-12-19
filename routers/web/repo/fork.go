@@ -13,6 +13,7 @@ import (
 	git_model "gitea.dev/models/git"
 	"gitea.dev/models/organization"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/optional"
@@ -21,9 +22,12 @@ import (
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -99,6 +103,9 @@ func getForkRepository(ctx *context.Context) *repo_model.Repository {
 		ctx.Data["CanForkRepoInNewOwner"] = true
 	} else {
 		ctx.Data["CanForkRepoInNewOwner"] = false
+		if ctx.Req.Method == http.MethodPost { // the fork page shares this, its view doesn't log the decision
+			repotrace.CurrentRepoHandler(ctx).Refuse("no_valid_owner", attribute.Bool("fork_exists_for_actor", repo_model.HasForkedRepo(ctx, ctx.Doer.ID, forkRepo.ID)), attribute.Int64("fork_target_orgs", int64(len(orgs))))
+		}
 		ctx.Flash.Error(ctx.Tr("repo.fork_no_valid_owners"), true)
 		return nil
 	}
@@ -121,6 +128,9 @@ func getForkRepository(ctx *context.Context) *repo_model.Repository {
 
 // Fork render repository fork page
 func Fork(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "fork", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("new_fork")
 	getForkRepository(ctx)
 	if ctx.Written() {
@@ -132,6 +142,9 @@ func Fork(ctx *context.Context) {
 
 // ForkPost response for forking a repository
 func ForkPost(ctx *context.Context) {
+	span := repotrace.StartUserAction(ctx, "fork")
+	defer span.End()
+
 	form := web.GetForm[*forms.CreateRepoForm](ctx)
 	ctx.Data["Title"] = ctx.Tr("new_fork")
 
@@ -156,11 +169,13 @@ func ForkPost(ctx *context.Context) {
 	traverseParentRepo := forkRepo
 	for {
 		if !repository.CanUserForkBetweenOwners(ctxUser.ID, traverseParentRepo.OwnerID) {
+			span.Refuse("same_owner", attribute.Int64("fork_parent_owner_id", traverseParentRepo.OwnerID), attribute.Bool("fork_into_same_owner_allowed", setting.Repository.AllowForkIntoSameOwner))
 			ctx.JSONError(ctx.Tr("repo.settings.new_owner_has_same_repo"))
 			return
 		}
 		repo := repo_model.GetForkedRepo(ctx, ctxUser.ID, traverseParentRepo.ID)
 		if repo != nil {
+			span.Outcome("skipped_fork_exists", attribute.Int64("fork_repo_id", repo.ID), attribute.Int64("fork_owner_id_after", repo.OwnerID))
 			ctx.JSONRedirect(ctxUser.HomeLink() + "/" + url.PathEscape(repo.Name))
 			return
 		}
@@ -181,6 +196,7 @@ func ForkPost(ctx *context.Context) {
 			ctx.ServerError("CanCreateOrgRepo", err)
 			return
 		} else if !isAllowedToFork {
+			span.Refuse("org_create_not_allowed", attribute.Bool("actor_can_create_in_org", false))
 			ctx.HTTPError(http.StatusForbidden)
 			return
 		}
@@ -199,8 +215,13 @@ func ForkPost(ctx *context.Context) {
 }
 
 func ForkRepoTo(ctx *context.Context, owner *user_model.User, forkOpts repo_service.ForkRepoOptions) *repo_model.Repository {
+	h := repotrace.CurrentRepoHandler(ctx)
+	h.Span.SetAttributes(attribute.Int64("fork_owner_id_requested", owner.ID))
 	repo, err := repo_service.ForkRepository(ctx, ctx.Doer, owner, forkOpts)
 	if err != nil {
+		if reason := repoCreateRefusal(err); reason != "" {
+			h.Refuse(reason)
+		}
 		ctx.Data["Err_RepoName"] = true
 		var errNameReserved db.ErrNameReserved
 		var errNamePatternNotAllowed db.ErrNamePatternNotAllowed
@@ -233,5 +254,6 @@ func ForkRepoTo(ctx *context.Context, owner *user_model.User, forkOpts repo_serv
 		}
 		return nil
 	}
+	logRepoAfter(ctx, repo.ID)
 	return repo
 }

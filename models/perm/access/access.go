@@ -16,6 +16,8 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -89,6 +91,7 @@ func updateUserAccess(accessMap map[int64]*userAccess, user *user_model.User, mo
 // with existing records. It minimizes DB operations by performing selective inserts, updates, and deletes
 // instead of removing all existing records and re-adding them.
 func refreshAccesses(ctx context.Context, repo *repo_model.Repository, accessMap map[int64]*userAccess) (err error) {
+	span := trace.SpanFromContext(ctx)
 	minModeToKeep := perm.AccessModeRead
 	if err := repo.LoadOwner(ctx); err != nil {
 		return fmt.Errorf("LoadOwner: %w", err)
@@ -112,6 +115,7 @@ func refreshAccesses(ctx context.Context, repo *repo_model.Repository, accessMap
 
 	var toDelete []int64
 	var toInsert, toUpdate []Access
+	wanted := 0
 
 	// Determine changes
 	for userID, ua := range accessMap {
@@ -121,6 +125,7 @@ func refreshAccesses(ctx context.Context, repo *repo_model.Repository, accessMap
 				toDelete = append(toDelete, userID)
 			}
 		} else {
+			wanted++
 			desiredMode := ua.Mode
 			if existingMode, exists := existingMap[userID]; exists {
 				if existingMode != desiredMode {
@@ -159,6 +164,18 @@ func refreshAccesses(ctx context.Context, repo *repo_model.Repository, accessMap
 		}
 	}
 
+	rowsAfter, err := db.GetEngine(ctx).Where(builder.Eq{"repo_id": repo.ID}).Count(new(Access))
+	if err != nil {
+		return fmt.Errorf("count accesses: %w", err)
+	}
+	span.SetAttributes(
+		attribute.Int64("access_rows_before", int64(len(existingAccesses))),
+		attribute.Int64("access_rows_wanted", int64(wanted)),
+		attribute.Int64("access_rows_inserted", int64(len(toInsert))),
+		attribute.Int64("access_rows_updated", int64(len(toUpdate))),
+		attribute.Int64("access_rows_deleted", int64(len(toDelete))),
+		attribute.Int64("access_rows_after", rowsAfter),
+	)
 	return nil
 }
 
@@ -181,6 +198,14 @@ func refreshCollaboratorAccesses(ctx context.Context, repoID int64, accessMap ma
 // except the team whose ID is given. It is used to assign a team ID when
 // remove repository from that team.
 func RecalculateTeamAccesses(ctx context.Context, repo *repo_model.Repository, ignTeamID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_access_recalculate", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.Bool("owner_is_org", true),
+		attribute.Int64("team_id_ignored", ignTeamID),
+	))
+	defer func() { endSpan(span, err) }()
 	accessMap := make(map[int64]*userAccess, 20)
 
 	if err = repo.LoadOwner(ctx); err != nil {
@@ -198,6 +223,8 @@ func RecalculateTeamAccesses(ctx context.Context, repo *repo_model.Repository, i
 		return err
 	}
 
+	ownerTeamMembers := 0
+	defer func() { span.SetAttributes(attribute.Int64("owner_team_member_count", int64(ownerTeamMembers))) }()
 	for _, t := range teams {
 		if t.ID == ignTeamID {
 			continue
@@ -214,6 +241,9 @@ func RecalculateTeamAccesses(ctx context.Context, repo *repo_model.Repository, i
 		if err = t.LoadMembers(ctx); err != nil {
 			return fmt.Errorf("getMembers '%d': %w", t.ID, err)
 		}
+		if t.IsOwnerTeam() {
+			ownerTeamMembers = len(t.Members)
+		}
 		for _, m := range t.Members {
 			updateUserAccess(accessMap, m, t.AccessMode)
 		}
@@ -225,6 +255,13 @@ func RecalculateTeamAccesses(ctx context.Context, repo *repo_model.Repository, i
 // RecalculateUserAccess recalculates new access for a single user
 // Usable if we know access only affected one user
 func RecalculateUserAccess(ctx context.Context, repo *repo_model.Repository, uid int64) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_access_user_recalculate", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("user_id", uid),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+	))
+	defer func() { endSpan(span, err) }()
 	minMode := perm.AccessModeRead
 	if !repo.IsPrivate {
 		minMode = perm.AccessModeWrite
@@ -237,6 +274,7 @@ func RecalculateUserAccess(ctx context.Context, repo *repo_model.Repository, uid
 		return err
 	} else if collaborator != nil {
 		accessMode = collaborator.Mode
+		span.SetAttributes(attribute.Int64("collaborator_access_mode", int64(collaborator.Mode)))
 	}
 
 	if err = repo.LoadOwner(ctx); err != nil {
@@ -252,15 +290,22 @@ func RecalculateUserAccess(ctx context.Context, repo *repo_model.Repository, uid
 			return err
 		}
 
+		teamMaxMode := perm.AccessModeNone
 		for _, t := range teams {
+			teamMaxMode = max(teamMaxMode, t.AccessMode)
 			if t.IsOwnerTeam() {
 				t.AccessMode = perm.AccessModeOwner
 			}
 
 			accessMode = max(accessMode, t.AccessMode)
 		}
+		span.SetAttributes(attribute.Int64("team_max_access_mode", int64(teamMaxMode)), attribute.Int("team_count", len(teams)))
 	}
 
+	before, _, err := db.Get[Access](ctx, builder.Eq{"repo_id": repo.ID, "user_id": uid})
+	if err != nil {
+		return err
+	}
 	// Delete old user accesses and insert new one for repository.
 	if _, err = e.Delete(&Access{RepoID: repo.ID, UserID: uid}); err != nil {
 		return fmt.Errorf("delete old user accesses: %w", err)
@@ -269,14 +314,36 @@ func RecalculateUserAccess(ctx context.Context, repo *repo_model.Repository, uid
 			return fmt.Errorf("insert new user accesses: %w", err)
 		}
 	}
+	after, _, err := db.Get[Access](ctx, builder.Eq{"repo_id": repo.ID, "user_id": uid})
+	if err != nil {
+		return err
+	}
+	var modeBefore, modeAfter perm.AccessMode
+	if before != nil {
+		modeBefore = before.Mode
+	}
+	if after != nil {
+		modeAfter = after.Mode
+	}
+	span.SetAttributes(
+		attribute.Int64("access_mode_before", int64(modeBefore)),
+		attribute.Int64("access_mode_after", int64(modeAfter)),
+	)
 	return nil
 }
 
 // RecalculateAccesses recalculates all accesses for repository.
-func RecalculateAccesses(ctx context.Context, repo *repo_model.Repository) error {
+func RecalculateAccesses(ctx context.Context, repo *repo_model.Repository) (err error) {
 	if repo.Owner.IsOrganization() {
 		return RecalculateTeamAccesses(ctx, repo, 0)
 	}
+	ctx, span := tracer.Start(ctx, "repo_access_recalculate", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.Bool("owner_is_org", false),
+	))
+	defer func() { endSpan(span, err) }()
 
 	accessMap := make(map[int64]*userAccess, 20)
 	if err := refreshCollaboratorAccesses(ctx, repo.ID, accessMap); err != nil {

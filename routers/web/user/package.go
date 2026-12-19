@@ -32,10 +32,13 @@ import (
 	"gitea.dev/modules/web"
 	packages_helper "gitea.dev/routers/api/packages/helper"
 	shared_user "gitea.dev/routers/web/shared/user"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	packages_service "gitea.dev/services/packages"
 	container_service "gitea.dev/services/packages/container"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -431,6 +434,33 @@ func PackageSettings(ctx *context.Context) {
 	ctx.HTML(http.StatusOK, tplPackagesSettings)
 }
 
+// startPackageWriteOp opens web_user_write for a change to the package the route assigned, with the access the actor holds on it.
+func startPackageWriteOp(ctx *context.Context, action string) *webop.Op {
+	pd := ctx.Package.Descriptor
+	return webop.StartWebOp(ctx, "web_user_write",
+		attribute.String("user_web_action", action),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("package_id", pd.Package.ID),
+		attribute.Int64("package_owner_id", pd.Owner.ID),
+		attribute.String("package_type", string(pd.Package.Type)),
+		attribute.Int64("access_mode", int64(ctx.Package.AccessMode)),
+	)
+}
+
+// setTerraformLockAfter reads the state's lock back after the change.
+func setTerraformLockAfter(ctx *context.Context, op *webop.Op, pd *packages_model.PackageDescriptor) {
+	if pd.Package.Type != packages_model.TypeTerraformState {
+		return
+	}
+	lock, err := terraform_module.GetLock(ctx, pd.Package.ID)
+	if err != nil {
+		op.Error(err)
+		return
+	}
+	op.SetWebAttrs(attribute.Bool("terraform_locked_after", lock.IsLocked()))
+}
+
 // PackageSettingsPost updates the package settings
 func PackageSettingsPost(ctx *context.Context) {
 	form := web.GetForm[*forms.PackageSettingForm](ctx)
@@ -445,13 +475,22 @@ func PackageSettingsPost(ctx *context.Context) {
 }
 
 func packageSettingsPostActionLink(ctx *context.Context, form *forms.PackageSettingForm) {
+	op := webop.StartWebOp(ctx, "web_user_write",
+		attribute.String("user_web_action", "package_link"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("package_id", ctx.Package.Descriptor.Package.ID), attribute.Int64("package_owner_id", ctx.Package.Descriptor.Owner.ID), attribute.Int64("access_mode", int64(ctx.Package.AccessMode)))
 	pd := ctx.Package.Descriptor
 	if form.RepoName == "" { // remove the link
 		if err := packages_model.SetRepositoryLink(ctx, pd.Package.ID, 0); err != nil {
+			op.Fail(err)
 			ctx.JSONError(ctx.Tr("packages.settings.unlink.error"))
 			return
 		}
 
+		op.Outcome("unlinked")
 		ctx.Flash.Success(ctx.Tr("packages.settings.unlink.success"))
 		ctx.JSONRedirect("")
 		return
@@ -460,26 +499,39 @@ func packageSettingsPostActionLink(ctx *context.Context, form *forms.PackageSett
 	repo, err := repo_model.GetRepositoryByName(ctx, pd.Owner.ID, form.RepoName)
 	if err != nil {
 		if repo_model.IsErrRepoNotExist(err) {
+			op.Outcome("refused_not_found")
 			ctx.JSONError(ctx.Tr("packages.settings.link.repo_not_found", form.RepoName))
 		} else {
+			op.Fail(err)
 			ctx.ServerError("GetRepositoryByOwnerAndName", err)
 		}
 		return
 	}
 
+	op.SetWebAttrs(attribute.Int64("repo_id", repo.ID), attribute.Int64("owner_id", repo.OwnerID))
 	if err := packages_model.SetRepositoryLink(ctx, pd.Package.ID, repo.ID); err != nil {
+		op.Fail(err)
 		ctx.JSONError(ctx.Tr("packages.settings.link.error"))
 		return
 	}
 
+	op.Outcome("linked")
 	ctx.Flash.Success(ctx.Tr("packages.settings.link.success"))
 	ctx.JSONRedirect("")
 }
 
 func packageSettingsPostActionDelete(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_user_write",
+		attribute.String("user_web_action", "package_delete"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("package_id", ctx.Package.Descriptor.Package.ID), attribute.Int64("package_owner_id", ctx.Package.Descriptor.Owner.ID), attribute.Int64("access_mode", int64(ctx.Package.AccessMode)))
 	pd := ctx.Package.Descriptor
 
 	if ctx.FormString("package_name") != pd.Package.Name {
+		op.Outcome("refused_confirmation_mismatch")
 		ctx.Flash.Error(ctx.Tr("packages.settings.delete.invalid_package_name"))
 		ctx.Redirect(pd.PackageSettingsLink())
 		return
@@ -487,14 +539,18 @@ func packageSettingsPostActionDelete(ctx *context.Context) {
 	if err := packages_service.RemovePackage(ctx, ctx.Doer, pd.Package); err != nil {
 		errTr := util.ErrorAsTranslatable(err)
 		if errTr == nil {
+			op.Fail(err)
 			ctx.ServerError("RemovePackage", err)
 			return
 		}
+		op.Outcome("refused_invalid")
+		op.Error(err)
 		ctx.Flash.Error(errTr.Translate(ctx.Locale))
 		ctx.Redirect(pd.PackageSettingsLink())
 		return
 	}
 
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("packages.settings.delete.success"))
 	ctx.Redirect(ctx.Package.Owner.HomeLink() + "/-/packages")
 }
@@ -502,19 +558,34 @@ func packageSettingsPostActionDelete(ctx *context.Context) {
 // PackageVersionDelete deletes a package version
 func PackageVersionDelete(ctx *context.Context) {
 	pd := ctx.Package.Descriptor
+	op := startPackageWriteOp(ctx, "package_version_delete")
+	defer op.End()
 	if pd.Version == nil {
+		op.Outcome("refused_not_found")
 		ctx.NotFound(nil)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("package_version_id", pd.Version.ID))
 
 	if err := packages_service.RemovePackageVersion(ctx, ctx.Doer, pd.Version); err != nil {
 		errTr := util.ErrorAsTranslatable(err)
 		if errTr == nil {
+			op.Fail(err)
 			ctx.ServerError("RemovePackageVersion", err)
 			return
 		}
+		op.Outcome("refused_invalid")
+		op.Error(err)
 		ctx.Flash.Error(errTr.Translate(ctx.Locale))
 	} else {
+		if _, err := packages_model.GetVersionByID(ctx, pd.Version.ID); err == nil {
+			op.SetWebAttrs(attribute.Bool("package_version_exists_after", true))
+		} else if errors.Is(err, packages_model.ErrPackageNotExist) {
+			op.SetWebAttrs(attribute.Bool("package_version_exists_after", false))
+		} else {
+			op.Error(err)
+		}
+		op.Outcome("done")
 		ctx.Flash.Success(ctx.Tr("packages.settings.delete.version.success"))
 	}
 
@@ -554,17 +625,26 @@ func DownloadPackageFile(ctx *context.Context) {
 // ActionPackageTerraformLock locks a terraform state
 func ActionPackageTerraformLock(ctx *context.Context) {
 	pd := ctx.Package.Descriptor
+	op := startPackageWriteOp(ctx, "terraform_lock")
+	defer func() {
+		setTerraformLockAfter(ctx, op, pd)
+		op.End()
+	}()
 	if pd.Package.Type != packages_model.TypeTerraformState {
+		op.Outcome("refused_not_found")
 		ctx.NotFound(nil)
 		return
 	}
 
 	existingLock, err := terraform_module.GetLock(ctx, pd.Package.ID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetLock", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Bool("terraform_locked_before", existingLock.IsLocked()))
 	if existingLock.IsLocked() {
+		op.Outcome("refused_already_locked")
 		ctx.Flash.Error(ctx.Tr("packages.terraform.lock.error.already_locked"))
 		ctx.Redirect(pd.VersionWebLink())
 		return
@@ -579,9 +659,11 @@ func ActionPackageTerraformLock(ctx *context.Context) {
 	}
 
 	if err := terraform_module.SetLock(ctx, pd.Package.ID, lockInfo); err != nil {
+		op.Fail(err)
 		ctx.ServerError("SetLock", err)
 		return
 	}
+	op.Outcome("done")
 
 	ctx.Flash.Success(ctx.Tr("packages.terraform.lock.success"))
 	ctx.Redirect(pd.VersionWebLink())
@@ -590,15 +672,28 @@ func ActionPackageTerraformLock(ctx *context.Context) {
 // ActionPackageTerraformUnlock unlocks a terraform state
 func ActionPackageTerraformUnlock(ctx *context.Context) {
 	pd := ctx.Package.Descriptor
+	op := startPackageWriteOp(ctx, "terraform_unlock")
+	defer func() {
+		setTerraformLockAfter(ctx, op, pd)
+		op.End()
+	}()
 	if pd.Package.Type != packages_model.TypeTerraformState {
+		op.Outcome("refused_not_found")
 		ctx.NotFound(nil)
 		return
 	}
+	if before, err := terraform_module.GetLock(ctx, pd.Package.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("terraform_locked_before", before.IsLocked()))
+	}
 
 	if err := terraform_module.RemoveLock(ctx, pd.Package.ID); err != nil {
+		op.Fail(err)
 		ctx.ServerError("RemoveLock", err)
 		return
 	}
+	op.Outcome("done")
 
 	ctx.Flash.Success(ctx.Tr("packages.terraform.unlock.success"))
 	ctx.Redirect(pd.VersionWebLink())

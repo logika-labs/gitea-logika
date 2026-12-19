@@ -30,10 +30,14 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/forms"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -171,6 +175,7 @@ func GetActionIssue(ctx *context.Context) *issues_model.Issue {
 		return nil
 	}
 	issue.Repo = ctx.Repo.Repository
+	setIssueSpanAttrs(ctx, issue)
 	if !ctx.Repo.Permission.CanReadIssuesOrPulls(issue.IsPull) {
 		ctx.NotFound(nil)
 		return nil
@@ -201,6 +206,7 @@ func getActionIssues(ctx *context.Context) issues_model.IssueList {
 		ctx.ServerError("GetIssuesByIDs", err)
 		return nil
 	}
+	setIssuesSpanAttrs(ctx, issues)
 	// Check access rights for all issues
 	issueUnitEnabled := ctx.Repo.Permission.CanRead(unit.TypeIssues)
 	prUnitEnabled := ctx.Repo.Permission.CanRead(unit.TypePullRequests)
@@ -223,15 +229,19 @@ func getActionIssues(ctx *context.Context) issues_model.IssueList {
 
 // GetIssueInfo get an issue of a repository
 func GetIssueInfo(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "repo_page_view", attribute.String("repo_page", "issue_info"))
+	defer span.End()
 	issue, err := issues_model.GetIssueWithAttrsByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
 		if issues_model.IsErrIssueNotExist(err) {
 			ctx.HTTPError(http.StatusNotFound)
 		} else {
+			span.Fail(err)
 			ctx.HTTPError(http.StatusInternalServerError, "GetIssueByIndex", err.Error())
 		}
 		return
 	}
+	setIssueSpanAttrs(ctx, issue)
 
 	if issue.IsPull {
 		// Need to check if Pulls are enabled and we can read Pulls
@@ -255,23 +265,28 @@ func GetIssueInfo(ctx *context.Context) {
 
 // UpdateIssueTitle change issue's title
 func UpdateIssueTitle(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "title")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	if !ctx.IsSigned || (!issue.IsPoster(ctx.Doer.ID) && !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)) {
+		span.Refuse("not_poster_or_writer")
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	title := ctx.FormTrim("title")
 	if len(title) == 0 {
+		span.Refuse("empty_title")
 		ctx.HTTPError(http.StatusNoContent)
 		return
 	}
 
 	if err := issue_service.ChangeTitle(ctx, issue, ctx.Doer, title); err != nil {
+		span.Fail(err)
 		ctx.ServerError("ChangeTitle", err)
 		return
 	}
@@ -283,12 +298,15 @@ func UpdateIssueTitle(ctx *context.Context) {
 
 // UpdateIssueRef change issue's ref (branch)
 func UpdateIssueRef(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "ref")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	if !ctx.IsSigned || (!issue.IsPoster(ctx.Doer.ID) && !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)) || issue.IsPull {
+		span.Refuse(util.Iif(issue.IsPull, "pull_has_no_ref", "not_poster_or_writer"))
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
@@ -296,6 +314,7 @@ func UpdateIssueRef(ctx *context.Context) {
 	ref := ctx.FormTrim("ref")
 
 	if err := issue_service.ChangeIssueRef(ctx, issue, ctx.Doer, ref); err != nil {
+		span.Fail(err)
 		ctx.ServerError("ChangeRef", err)
 		return
 	}
@@ -307,26 +326,32 @@ func UpdateIssueRef(ctx *context.Context) {
 
 // UpdateIssueContent change issue's content
 func UpdateIssueContent(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "content")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	if !ctx.IsSigned || (ctx.Doer.ID != issue.PosterID && !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)) {
+		span.Refuse("not_poster_or_writer")
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	if err := issue_service.ChangeContent(ctx, issue, ctx.Doer, ctx.Req.FormValue("content"), ctx.FormInt("content_version")); err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {
+			span.Refuse("blocked_user")
 			ctx.JSONError(ctx.Tr("repo.issues.edit.blocked_user"))
 		} else if errors.Is(err, issues_model.ErrIssueAlreadyChanged) {
+			span.Refuse("content_changed_meanwhile")
 			if issue.IsPull {
 				ctx.JSONError(ctx.Tr("repo.pulls.edit.already_changed"))
 			} else {
 				ctx.JSONError(ctx.Tr("repo.issues.edit.already_changed"))
 			}
 		} else {
+			span.Fail(err)
 			ctx.ServerError("ChangeContent", err)
 		}
 		return
@@ -335,6 +360,7 @@ func UpdateIssueContent(ctx *context.Context) {
 	// when update the request doesn't intend to update attachments (eg: change checkbox state), ignore attachment updates
 	if !ctx.FormBool("ignore_attachments") {
 		if err := updateAttachments(ctx, issue, ctx.FormStrings("files[]")); err != nil {
+			span.Fail(err)
 			ctx.ServerError("UpdateAttachments", err)
 			return
 		}
@@ -358,23 +384,29 @@ func UpdateIssueContent(ctx *context.Context) {
 
 // UpdateIssueDeadline updates an issue deadline
 func UpdateIssueDeadline(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "deadline")
+	defer span.End()
 	issue, err := issues_model.GetIssueByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
 		if issues_model.IsErrIssueNotExist(err) {
 			ctx.NotFound(err)
 		} else {
+			span.Fail(err)
 			ctx.HTTPError(http.StatusInternalServerError, "GetIssueByIndex", err.Error())
 		}
 		return
 	}
+	setIssueSpanAttrs(ctx, issue)
 
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
+		span.Refuse("not_writer")
 		ctx.HTTPError(http.StatusForbidden, "", "Not repo writer")
 		return
 	}
 
 	deadlineUnix, _ := common.ParseDeadlineDateToEndOfDay(ctx.FormString("deadline"))
 	if err := issues_model.UpdateIssueDeadline(ctx, issue, deadlineUnix, ctx.Doer); err != nil {
+		span.Fail(err)
 		ctx.HTTPError(http.StatusInternalServerError, "UpdateIssueDeadline", err.Error())
 		return
 	}
@@ -384,12 +416,15 @@ func UpdateIssueDeadline(ctx *context.Context) {
 
 // UpdateIssueMilestone change issue's milestone
 func UpdateIssueMilestone(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "milestone")
+	defer span.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	milestoneID := ctx.FormInt64("id")
+	span.Span.SetAttributes(attribute.Int64("milestone_id", milestoneID))
 	for _, issue := range issues {
 		oldMilestoneID := issue.MilestoneID
 		if oldMilestoneID == milestoneID {
@@ -400,6 +435,9 @@ func UpdateIssueMilestone(ctx *context.Context) {
 			var err error
 			issue.Milestone, err = issues_model.GetMilestoneByRepoID(ctx, ctx.Repo.Repository.ID, milestoneID)
 			if err != nil {
+				if !issues_model.IsErrMilestoneNotExist(err) {
+					span.Fail(err)
+				}
 				ctx.ServerError("GetMilestoneByRepoID", err)
 				return
 			}
@@ -407,6 +445,7 @@ func UpdateIssueMilestone(ctx *context.Context) {
 			issue.Milestone = nil
 		}
 		if err := issue_service.ChangeMilestoneAssign(ctx, issue, ctx.Doer, oldMilestoneID); err != nil {
+			span.Fail(err)
 			ctx.ServerError("ChangeMilestoneAssign", err)
 			return
 		}
@@ -417,6 +456,8 @@ func UpdateIssueMilestone(ctx *context.Context) {
 
 // UpdateIssueAssignee change issue's or pull's assignee
 func UpdateIssueAssignee(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "assignee")
+	defer span.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
@@ -424,11 +465,13 @@ func UpdateIssueAssignee(ctx *context.Context) {
 
 	assigneeID := ctx.FormInt64("id")
 	action := ctx.FormString("action")
+	span.Span.SetAttributes(attribute.Int64("assignee_id", assigneeID), attribute.String("assignee_action", action))
 
 	for _, issue := range issues {
 		switch action {
 		case "clear":
 			if err := issue_service.DeleteNotPassedAssignee(ctx, issue, ctx.Doer, []*user_model.User{}); err != nil {
+				span.Fail(err)
 				ctx.ServerError("ClearAssignees", err)
 				return
 			}
@@ -441,16 +484,20 @@ func UpdateIssueAssignee(ctx *context.Context) {
 
 			valid, err := access_model.CanBeAssigned(ctx, assignee, issue.Repo)
 			if err != nil {
+				span.Fail(err)
 				ctx.ServerError("canBeAssigned", err)
 				return
 			}
+			span.Span.SetAttributes(attribute.Bool("assignee_can_be_assigned", valid))
 			if !valid {
+				span.Refuse("assignee_without_access")
 				ctx.ServerError("canBeAssigned", repo_model.ErrUserDoesNotHaveAccessToRepo{UserID: assigneeID, RepoName: issue.Repo.Name})
 				return
 			}
 
 			_, _, err = issue_service.ToggleAssigneeWithNotify(ctx, issue, ctx.Doer, assigneeID)
 			if err != nil {
+				span.Fail(err)
 				ctx.ServerError("ToggleAssignee", err)
 				return
 			}
@@ -460,7 +507,16 @@ func UpdateIssueAssignee(ctx *context.Context) {
 }
 
 func canSelfChangeOrAccessContent(ctx *context.Context, refIssue *issues_model.Issue, contentPosterID int64, accessMode perm.AccessMode) bool {
-	if !issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, refIssue, contentPosterID, accessMode) {
+	allowed := issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, refIssue, contentPosterID, accessMode)
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.Int64("content_poster_id", contentPosterID),
+		attribute.Int64("content_access_required", int64(accessMode)),
+		attribute.Bool("issue_is_locked", refIssue.IsLocked),
+		attribute.Int64("unit_access_mode", repotrace.UnitMode(ctx, issueUnit(refIssue.IsPull))),
+		attribute.Bool("content_access_allowed", allowed),
+	)
+	if !allowed {
+		repotrace.CurrentRepoHandler(ctx).Refuse("no_content_access")
 		ctx.HTTPError(http.StatusForbidden)
 		return false
 	}
@@ -469,8 +525,11 @@ func canSelfChangeOrAccessContent(ctx *context.Context, refIssue *issues_model.I
 
 // ChangeIssueReaction create a reaction for issue
 func ChangeIssueReaction(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "reaction")
+	defer span.End()
 	form := web.GetForm[*forms.ReactionForm](ctx)
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.HTTPError(http.StatusBadRequest, ctx.GetErrMsg())
 		return
 	}
@@ -487,15 +546,18 @@ func ChangeIssueReaction(ctx *context.Context) {
 		reaction, err := issue_service.CreateIssueReaction(ctx, ctx.Doer, issue, form.Content)
 		if err != nil {
 			if issues_model.IsErrForbiddenIssueReaction(err) || errors.Is(err, user_model.ErrBlockedUser) {
+				span.Refuse(util.Iif(errors.Is(err, user_model.ErrBlockedUser), "blocked_user", "reaction_not_allowed"))
 				ctx.ServerError("ChangeIssueReaction", err)
 				return
 			}
+			span.Fail(err)
 			log.Info("CreateIssueReaction: %s", err)
 			break
 		}
 		// Reload new reactions
 		issue.Reactions = nil
 		if err = issue.LoadAttributes(ctx); err != nil {
+			span.Fail(err)
 			log.Info("issue.LoadAttributes: %s", err)
 			break
 		}
@@ -503,6 +565,7 @@ func ChangeIssueReaction(ctx *context.Context) {
 		log.Trace("Reaction for issue created: %d/%d/%d", ctx.Repo.Repository.ID, issue.ID, reaction.ID)
 	case "unreact":
 		if err := issues_model.DeleteIssueReaction(ctx, ctx.Doer.ID, issue.ID, form.Content); err != nil {
+			span.Fail(err)
 			ctx.ServerError("DeleteIssueReaction", err)
 			return
 		}
@@ -510,6 +573,7 @@ func ChangeIssueReaction(ctx *context.Context) {
 		// Reload new reactions
 		issue.Reactions = nil
 		if err := issue.LoadAttributes(ctx); err != nil {
+			span.Fail(err)
 			log.Info("issue.LoadAttributes: %s", err)
 			break
 		}
@@ -543,6 +607,8 @@ func ChangeIssueReaction(ctx *context.Context) {
 
 // GetIssueAttachments returns attachments for the issue
 func GetIssueAttachments(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "repo_page_view", attribute.String("repo_page", "issue_attachments"))
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return

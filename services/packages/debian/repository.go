@@ -80,7 +80,10 @@ func generateKeypair() (string, string, error) {
 }
 
 // BuildAllRepositoryFiles (re)builds all repository files for every available distributions, components and architectures
-func BuildAllRepositoryFiles(ctx context.Context, ownerID int64) error {
+func BuildAllRepositoryFiles(ctx context.Context, ownerID int64) (err error) {
+	ctx, span := packages_service.StartIndexBuild(ctx, packages_model.TypeDebian, ownerID, "all")
+	defer func() { packages_service.FinishIndexBuild(span, err) }()
+
 	pv, err := GetOrCreateRepositoryVersion(ctx, ownerID)
 	if err != nil {
 		return err
@@ -126,7 +129,10 @@ func BuildAllRepositoryFiles(ctx context.Context, ownerID int64) error {
 }
 
 // BuildSpecificRepositoryFiles builds index files for the repository
-func BuildSpecificRepositoryFiles(ctx context.Context, ownerID int64, distribution, component, architecture string) error {
+func BuildSpecificRepositoryFiles(ctx context.Context, ownerID int64, distribution, component, architecture string) (err error) {
+	ctx, span := packages_service.StartIndexBuild(ctx, packages_model.TypeDebian, ownerID, "specific")
+	defer func() { packages_service.FinishIndexBuild(span, err) }()
+
 	pv, err := GetOrCreateRepositoryVersion(ctx, ownerID)
 	if err != nil {
 		return err

@@ -15,6 +15,11 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/repository"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var notifiers []Notifier
@@ -58,14 +63,32 @@ func DeleteWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model
 	}
 }
 
-func shouldSendCommentChangeNotification(ctx context.Context, comment *issues_model.Comment) bool {
+var tracer = otel.Tracer("gitea.dev/services/notify")
+
+func shouldSendCommentChangeNotification(ctx context.Context, comment *issues_model.Comment, change string) bool {
+	_, span := tracer.Start(ctx, "notify_comment_change", trace.WithAttributes(
+		attribute.String("comment_change", change),
+		attribute.Int64("comment_id", comment.ID),
+		attribute.Int64("issue_id", comment.IssueID),
+		attribute.Int64("comment_review_id", comment.ReviewID),
+		attribute.Bool("comment_is_review_request", comment.Type == issues_model.CommentTypeReviewRequest),
+	))
+	defer span.End()
 	if err := comment.LoadReview(ctx); err != nil {
 		log.Error("LoadReview: %v", err)
-		return false
-	} else if comment.Review != nil && comment.Review.Type == issues_model.ReviewTypePending {
-		// Pending review comments updating should not triggered
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		span.SetAttributes(attribute.String("outcome", "failed"))
 		return false
 	}
+	pending := comment.Review != nil && comment.Review.Type == issues_model.ReviewTypePending
+	span.SetAttributes(attribute.Bool("comment_review_loaded", comment.Review != nil), attribute.Bool("comment_review_pending", pending))
+	if pending {
+		// Pending review comments updating should not triggered
+		span.SetAttributes(attribute.String("outcome", "skipped_pending_review"))
+		return false
+	}
+	span.SetAttributes(attribute.String("outcome", "dispatched"))
 	return true
 }
 
@@ -75,7 +98,7 @@ func CreateIssueComment(ctx context.Context, doer *user_model.User, repo *repo_m
 ) {
 	defer recoverPanic()
 
-	if !shouldSendCommentChangeNotification(ctx, comment) {
+	if !shouldSendCommentChangeNotification(ctx, comment, "create") {
 		return
 	}
 
@@ -211,7 +234,7 @@ func PullReviewDismiss(ctx context.Context, doer *user_model.User, review *issue
 func UpdateComment(ctx context.Context, doer *user_model.User, c *issues_model.Comment, oldContent string) {
 	defer recoverPanic()
 
-	if !shouldSendCommentChangeNotification(ctx, c) {
+	if !shouldSendCommentChangeNotification(ctx, c, "update") {
 		return
 	}
 
@@ -224,7 +247,7 @@ func UpdateComment(ctx context.Context, doer *user_model.User, c *issues_model.C
 func DeleteComment(ctx context.Context, doer *user_model.User, c *issues_model.Comment) {
 	defer recoverPanic()
 
-	if !shouldSendCommentChangeNotification(ctx, c) {
+	if !shouldSendCommentChangeNotification(ctx, c, "delete") {
 		return
 	}
 

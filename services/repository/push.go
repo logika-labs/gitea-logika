@@ -25,6 +25,9 @@ import (
 	issue_service "gitea.dev/services/issue"
 	notify_service "gitea.dev/services/notify"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // pushQueue represents a queue to handle update pull request tests
@@ -59,7 +62,7 @@ func pushQueueHandler(items ...[]*repo_module.PushUpdateOptions) [][]*repo_modul
 }
 
 // pushQueueHandleUpdates generates push action history feeds for push updating multiple refs
-func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) error {
+func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) (err error) {
 	if len(optsList) == 0 {
 		return nil
 	}
@@ -67,10 +70,36 @@ func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) error {
 	ctx, _, finished := process.GetManager().AddContext(graceful.GetManager().HammerContext(), fmt.Sprintf("PushUpdates: %s/%s", optsList[0].RepoUserName, optsList[0].RepoName))
 	defer finished()
 
+	ctx, span := tracer.Start(ctx, "repo_push_update", trace.WithNewRoot(), trace.WithAttributes(
+		attribute.Int64("actor_id", optsList[0].PusherID),
+		attribute.Int("refs_received", len(optsList)),
+	))
+	var branchesCreated, branchesUpdated, branchesDeleted, refsOther, refsInvalid, tagCommitsMissing int
+	var addTags, delTags []string
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("branches_created", branchesCreated),
+			attribute.Int("branches_updated", branchesUpdated),
+			attribute.Int("branches_deleted", branchesDeleted),
+			attribute.Int("tags_added", len(addTags)),
+			attribute.Int("tags_deleted", len(delTags)),
+			attribute.Int("tag_commits_missing", tagCommitsMissing),
+			attribute.Int("refs_other", refsOther),
+			attribute.Int("refs_invalid", refsInvalid),
+		)
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
+
 	repo, err := repo_model.GetRepositoryByOwnerAndName(ctx, optsList[0].RepoUserName, optsList[0].RepoName)
 	if err != nil {
 		return fmt.Errorf("GetRepositoryByOwnerAndName failed: %w", err)
 	}
+	span.SetAttributes(attribute.Int64("repo_id", repo.ID), attribute.Int64("owner_id", repo.OwnerID))
 
 	gitRepo, err := git.OpenRepository(ctx, repo)
 	if err != nil {
@@ -82,14 +111,15 @@ func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) error {
 		return fmt.Errorf("failed to update size for repository: %v", err)
 	}
 
-	addTags := make([]string, 0, len(optsList))
-	delTags := make([]string, 0, len(optsList))
+	addTags = make([]string, 0, len(optsList))
+	delTags = make([]string, 0, len(optsList))
 	var pusher *user_model.User
 	objectFormat := git.ObjectFormatFromName(repo.ObjectFormatName)
 
 	for _, opts := range optsList {
 		log.Trace("pushUpdates: %-v %s %s %s", repo, opts.OldCommitID, opts.NewCommitID, opts.RefFullName)
 		if opts.IsNewRef() && opts.IsDelRef() {
+			refsInvalid++
 			setting.PanicInDevOrTesting("invalid push update (add+del): %+v", opts)
 			continue
 		}
@@ -116,8 +146,10 @@ func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) error {
 				newCommit, err := gitRepo.GetCommit(ctx, opts.NewCommitID)
 				if err != nil {
 					// in case there is dirty data, for example, the "github.com/git/git" repository has tags pointing to non-existing commits
+					tagCommitsMissing++
 					if !errors.Is(err, util.ErrNotExist) {
 						log.Error("Unable to get tag commit: gitRepo.GetCommit(ctx, %s) in %s/%s[%d]: %v", opts.NewCommitID, repo.OwnerName, repo.Name, repo.ID, err)
+						failSpan(span, err)
 					}
 				} else {
 					commits := repo_module.NewPushCommits()
@@ -142,70 +174,11 @@ func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) error {
 					return err
 				}
 			}
-
-			if !opts.IsDelRef() {
-				branch := opts.RefFullName.BranchName()
-
-				log.Trace("TriggerTask '%s/%s' by %s", repo.Name, branch, pusher.Name)
-
-				newCommit, err := gitRepo.GetCommit(ctx, opts.NewCommitID)
-				if err != nil {
-					return fmt.Errorf("gitRepo.GetCommit(ctx, %s) in %s/%s[%d]: %w", opts.NewCommitID, repo.OwnerName, repo.Name, repo.ID, err)
-				}
-
-				// Push new branch.
-				var l []*git.Commit
-				if opts.IsNewRef() {
-					l, err = pushNewBranch(ctx, repo, gitRepo, pusher, opts, newCommit)
-				} else {
-					l, err = pushUpdateBranch(ctx, repo, gitRepo, pusher, opts, newCommit)
-				}
-				if err != nil {
-					return err
-				}
-
-				// sync branch related database data
-				if branch == repo.DefaultBranch {
-					if err := DelRepoDivergenceFromCache(ctx, repo.ID); err != nil {
-						log.Error("DelRepoDivergenceFromCache: %v", err)
-					}
-					if err := AddRepoToLicenseUpdaterQueue(&LicenseUpdaterOptions{RepoID: repo.ID}); err != nil {
-						log.Error("AddRepoToLicenseUpdaterQueue: %v", err)
-					}
-				} else {
-					if err := DelDivergenceFromCache(repo.ID, branch); err != nil {
-						log.Error("DelDivergenceFromCache: %v", err)
-					}
-				}
-
-				commits := repo_module.GitToPushCommits(l)
-				commits.HeadCommit = repo_module.CommitToPushCommit(newCommit)
-
-				if err := issue_service.UpdateIssuesCommit(ctx, pusher, repo, commits.Commits, opts.RefName()); err != nil {
-					log.Error("updateIssuesCommit: %v", err)
-				}
-
-				commits.CompareURL = getCompareURL(ctx, repo, gitRepo, objectFormat, commits.Commits, opts)
-
-				if len(commits.Commits) > setting.UI.FeedMaxCommitNum {
-					commits.Commits = commits.Commits[:setting.UI.FeedMaxCommitNum]
-				}
-
-				notify_service.PushCommits(ctx, pusher, repo, opts, commits)
-
-				// Cache for big repository
-				if err := CacheRef(graceful.GetManager().HammerContext(), gitRepo, opts.RefFullName); err != nil {
-					log.Error("repo_module.CacheRef %s/%s failed: %v", repo.ID, branch, err)
-				}
-			} else {
-				pushDeleteBranch(ctx, repo, pusher, opts)
-			}
-
-			// Even if user delete a branch on a repository which he didn't watch, he will be watch that.
-			if err = repo_model.WatchIfAuto(ctx, opts.PusherID, repo.ID, true); err != nil {
-				log.Warn("Fail to perform auto watch on user %v for repo %v: %v", opts.PusherID, repo.ID, err)
+			if err = pushUpdateOneBranch(ctx, repo, gitRepo, pusher, opts, objectFormat, &branchesCreated, &branchesUpdated, &branchesDeleted); err != nil {
+				return err
 			}
 		} else {
+			refsOther++
 			log.Trace("Non-tag and non-branch commits pushed.")
 		}
 	}
@@ -221,6 +194,109 @@ func pushQueueHandleUpdates(optsList []*repo_module.PushUpdateOptions) error {
 		return fmt.Errorf("UpdateRepositoryUpdatedTime: %w", err)
 	}
 
+	outcome = "done"
+	return nil
+}
+
+func pushUpdateOneBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, pusher *user_model.User, opts *repo_module.PushUpdateOptions, objectFormat git.ObjectFormat, created, updated, deleted *int) (err error) {
+	refChange := "updated"
+	if opts.IsDelRef() {
+		refChange = "deleted"
+	} else if opts.IsNewRef() {
+		refChange = "created"
+	}
+	ctx, span := tracer.Start(ctx, "repo_push_update.branch", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("branch_name", opts.RefFullName.BranchName()),
+		attribute.String("ref_change", refChange),
+		attribute.String("old_commit_sha", opts.OldCommitID),
+		attribute.String("new_commit_sha", opts.NewCommitID),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
+	switch refChange {
+	case "deleted":
+		*deleted++
+	case "created":
+		*created++
+	default:
+		*updated++
+	}
+
+	if !opts.IsDelRef() {
+		branch := opts.RefFullName.BranchName()
+
+		log.Trace("TriggerTask '%s/%s' by %s", repo.Name, branch, pusher.Name)
+
+		newCommit, err := gitRepo.GetCommit(ctx, opts.NewCommitID)
+		if err != nil {
+			return fmt.Errorf("gitRepo.GetCommit(ctx, %s) in %s/%s[%d]: %w", opts.NewCommitID, repo.OwnerName, repo.Name, repo.ID, err)
+		}
+
+		// Push new branch.
+		var l []*git.Commit
+		if opts.IsNewRef() {
+			l, err = pushNewBranch(ctx, repo, gitRepo, pusher, opts, newCommit)
+		} else {
+			l, err = pushUpdateBranch(ctx, repo, gitRepo, pusher, opts, newCommit)
+		}
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int("commits_listed", len(l)))
+
+		// sync branch related database data
+		if branch == repo.DefaultBranch {
+			if err := DelRepoDivergenceFromCache(ctx, repo.ID); err != nil {
+				log.Error("DelRepoDivergenceFromCache: %v", err)
+				failSpan(span, err)
+			}
+			if err := AddRepoToLicenseUpdaterQueue(&LicenseUpdaterOptions{RepoID: repo.ID}); err != nil {
+				log.Error("AddRepoToLicenseUpdaterQueue: %v", err)
+				failSpan(span, err)
+			}
+		} else {
+			if err := DelDivergenceFromCache(repo.ID, branch); err != nil {
+				log.Error("DelDivergenceFromCache: %v", err)
+				failSpan(span, err)
+			}
+		}
+
+		commits := repo_module.GitToPushCommits(l)
+		commits.HeadCommit = repo_module.CommitToPushCommit(newCommit)
+
+		if err := issue_service.UpdateIssuesCommit(ctx, pusher, repo, commits.Commits, opts.RefName()); err != nil {
+			log.Error("updateIssuesCommit: %v", err)
+			failSpan(span, err)
+		}
+
+		commits.CompareURL = getCompareURL(ctx, repo, gitRepo, objectFormat, commits.Commits, opts)
+
+		if len(commits.Commits) > setting.UI.FeedMaxCommitNum {
+			commits.Commits = commits.Commits[:setting.UI.FeedMaxCommitNum]
+		}
+
+		notify_service.PushCommits(ctx, pusher, repo, opts, commits)
+
+		// Cache for big repository
+		if err := CacheRef(graceful.GetManager().HammerContext(), gitRepo, opts.RefFullName); err != nil {
+			log.Error("repo_module.CacheRef %s/%s failed: %v", repo.ID, branch, err)
+			failSpan(span, err)
+		}
+	} else {
+		pushDeleteBranch(ctx, repo, pusher, opts)
+	}
+
+	// Even if user delete a branch on a repository which he didn't watch, he will be watch that.
+	if err = repo_model.WatchIfAuto(ctx, opts.PusherID, repo.ID, true); err != nil {
+		log.Warn("Fail to perform auto watch on user %v for repo %v: %v", opts.PusherID, repo.ID, err)
+		failSpan(span, err)
+		err = nil
+	}
 	return nil
 }
 
@@ -278,10 +354,14 @@ func pushUpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo 
 	isForcePush, err := newCommit.IsForcePush(ctx, gitRepo, opts.OldCommitID)
 	if err != nil {
 		log.Error("IsForcePush %s:%s failed: %v", repo.FullName(), branch, err)
+		failSpan(trace.SpanFromContext(ctx), err)
+	} else {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("is_force_push", isForcePush))
 	}
 
 	// only update branch can trigger pull request task because the pull request hasn't been created yet when creating a branch
 	go pull_service.AddTestPullRequestTask(pull_service.TestPullRequestOptions{
+		CausedBy:    trace.SpanContextFromContext(ctx),
 		RepoID:      repo.ID,
 		Doer:        pusher,
 		Branch:      branch,
@@ -300,17 +380,42 @@ func pushDeleteBranch(ctx context.Context, repo *repo_model.Repository, pusher *
 	if err := pull_service.AdjustPullsCausedByBranchDeleted(ctx, pusher, repo, opts.RefFullName.BranchName()); err != nil {
 		// close all related pulls
 		log.Error("close related pull request failed: %v", err)
+		failSpan(trace.SpanFromContext(ctx), err)
 	}
 }
 
 // PushUpdateAddDeleteTags updates a number of added and delete tags
 func PushUpdateAddDeleteTags(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, pusher *user_model.User, addTags, delTags []string) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		if err := repo_model.PushUpdateDeleteTags(ctx, repo, delTags); err != nil {
 			return err
 		}
 		return pushUpdateAddTags(ctx, repo, gitRepo, pusher, addTags)
-	})
+	}); err != nil {
+		return err
+	}
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.Int64("added_tags_published_after", countPublishedTags(ctx, repo.ID, addTags)),
+		attribute.Int64("deleted_tags_published_after", countPublishedTags(ctx, repo.ID, delTags)),
+	)
+	return nil
+}
+
+// countPublishedTags counts non-draft release or tag rows carrying the given tag names
+func countPublishedTags(ctx context.Context, repoID int64, tags []string) int64 {
+	if len(tags) == 0 {
+		return 0
+	}
+	lower := make([]string, 0, len(tags))
+	for _, t := range tags {
+		lower = append(lower, strings.ToLower(t))
+	}
+	n, err := db.GetEngine(ctx).Table("release").Where("repo_id = ? AND is_draft = ?", repoID, false).In("lower_tag_name", lower).Count()
+	if err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+		return -1
+	}
+	return n
 }
 
 // pushUpdateAddTags updates a number of add tags
@@ -402,6 +507,7 @@ func pushUpdateAddTags(ctx context.Context, repo *repo_model.Repository, gitRepo
 			return fmt.Errorf("Insert: %w", err)
 		}
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("tag_releases_created", len(newReleases)), attribute.Int("tag_releases_updated", len(tags)-len(newReleases)))
 
 	return nil
 }

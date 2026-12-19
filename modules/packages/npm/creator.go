@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha1"
 	"crypto/sha512"
 	"encoding/base64"
@@ -19,11 +20,17 @@ import (
 	"time"
 
 	"gitea.dev/modules/json"
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/npm")
 
 var (
 	// ErrInvalidPackage indicates an invalid package
@@ -262,7 +269,22 @@ type packageUpload struct {
 // ParseUpload decodes a npm PUT body. Exactly one of the returned pointers
 // is non-nil on success; a body without `_attachments` is a deprecate request,
 // otherwise it is a "publish".
-func ParseUpload(r io.Reader) (*Package, *PackageDeprecation, error) {
+func ParseUpload(r io.Reader) (p *Package, dep *PackageDeprecation, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "npm")))
+	defer func() {
+		switch {
+		case dep != nil:
+			parsetrace.EndAs(span, "parsed_deprecation", dep.PackageName, "", err)
+		case p != nil:
+			parsetrace.End(span, p.Name, p.Version, err)
+		default:
+			parsetrace.End(span, "", "", err)
+		}
+	}()
+	return parseUpload(r)
+}
+
+func parseUpload(r io.Reader) (*Package, *PackageDeprecation, error) {
 	body, err := io.ReadAll(r)
 	if err != nil {
 		return nil, nil, err

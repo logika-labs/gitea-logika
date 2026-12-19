@@ -5,6 +5,7 @@ package log
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -24,14 +25,19 @@ func exportEvent(event *Event) {
 	if logger == nil || event.Level < WARN {
 		return
 	}
+	level := event.Level
+	// an operator's deprecated config option is not a code fault: config_load reports it in deprecated_options
+	if level == ERROR && strings.HasPrefix(event.MsgSimpleText, "Deprecation: ") && strings.HasPrefix(event.Filename, "modules/setting/") {
+		level = WARN
+	}
 	var record otellog.Record
 	record.SetTimestamp(event.Time)
-	record.SetSeverityText(event.Level.String())
+	record.SetSeverityText(level.String())
 	record.SetBody(attribute.StringValue(event.MsgSimpleText))
 	switch {
-	case event.Level >= FATAL:
+	case level >= FATAL:
 		record.SetSeverity(otellog.SeverityFatal)
-	case event.Level >= ERROR:
+	case level >= ERROR:
 		record.SetSeverity(otellog.SeverityError)
 	default:
 		record.SetSeverity(otellog.SeverityWarn)

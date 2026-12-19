@@ -4,6 +4,7 @@
 package cmd
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gitea.dev/modules/graceful"
 	"gitea.dev/modules/log"
@@ -21,6 +23,17 @@ import (
 	"gitea.dev/modules/util"
 
 	"github.com/caddyserver/certmagic"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// If HTTP Challenge enabled, needs to be serving on port 80. For TLSALPN needs 443.
+// Due to docker port mapping this can't be checked programmatically
+// TODO: these are placeholders until we add options for each in settings with appropriate warning
+var (
+	acmeEnableHTTPChallenge    = true
+	acmeEnableTLSALPNChallenge = true
 )
 
 func getCARoot(path string) (*x509.CertPool, error) {
@@ -42,11 +55,21 @@ func getCARoot(path string) (*x509.CertPool, error) {
 }
 
 func runACME(listenAddr string, m http.Handler) error {
-	// If HTTP Challenge enabled, needs to be serving on port 80. For TLSALPN needs 443.
-	// Due to docker port mapping this can't be checked programmatically
-	// TODO: these are placeholders until we add options for each in settings with appropriate warning
-	enableHTTPChallenge := true
-	enableTLSALPNChallenge := true
+	tlsConfig, myACME, err := manageACMECertificate()
+	if err != nil {
+		return err
+	}
+	return serveACME(listenAddr, m, tlsConfig, myACME)
+}
+
+// manageACMECertificate obtains or renews the certificate before serving: one unit of work, apart from the server's life
+func manageACMECertificate() (_ *tls.Config, _ *certmagic.ACMEIssuer, err error) {
+	_, span := tracer.Start(graceful.GetManager().ShutdownContext(), "web_acme_certificate", trace.WithAttributes(
+		attribute.Bool("acme_ca_root_set", setting.AcmeCARoot != ""),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
+
 	altHTTPPort := 0
 	altTLSALPNPort := 0
 
@@ -64,6 +87,8 @@ func runACME(listenAddr string, m http.Handler) error {
 		certPool, err = getCARoot(setting.AcmeCARoot)
 		if err != nil {
 			log.Warn("Failed to parse CA Root certificate, using default CA trust: %v", err)
+			span.RecordError(err)
+			span.SetAttributes(attribute.Bool("acme_ca_root_fallback", true))
 		}
 	}
 	// FIXME: this path is not right, it uses "AppWorkPath" incorrectly, and writes the data into "AppWorkPath/https"
@@ -84,8 +109,8 @@ func runACME(listenAddr string, m http.Handler) error {
 		Email:                   setting.AcmeEmail,
 		Agreed:                  setting.AcmeTOS,
 		Profile:                 setting.AcmeProfile,
-		DisableHTTPChallenge:    !enableHTTPChallenge,
-		DisableTLSALPNChallenge: !enableTLSALPNChallenge,
+		DisableHTTPChallenge:    !acmeEnableHTTPChallenge,
+		DisableTLSALPNChallenge: !acmeEnableTLSALPNChallenge,
 		ListenHost:              setting.HTTPAddr,
 		AltTLSALPNPort:          altTLSALPNPort,
 		AltHTTPPort:             altHTTPPort,
@@ -100,22 +125,30 @@ func runACME(listenAddr string, m http.Handler) error {
 	// takes HTTPS down on restart (https://github.com/go-gitea/gitea/issues/38519).
 	// Prefer keeping the existing cert and retrying renewals asynchronously.
 	ctx := graceful.GetManager().ShutdownContext()
-	err := magic.ManageSync(ctx, []string{setting.AppDomain})
-	if err != nil {
+	if err := magic.ManageSync(ctx, []string{setting.AppDomain}); err != nil {
 		cert, cacheErr := magic.CacheManagedCertificate(ctx, setting.AppDomain)
+		if cacheErr == nil && cert.Leaf != nil {
+			span.SetAttributes(attribute.Int64("acme_cached_cert_valid_hours", int64(time.Until(cert.Leaf.NotAfter).Hours())))
+		}
 		if cacheErr != nil || cert.Expired() {
-			return errors.Join(err, cacheErr)
+			return nil, nil, errors.Join(err, cacheErr)
 		}
 		log.Error("ACME certificate manage failed; continuing with existing certificate: %v", err)
+		outcome = "fallback_cached_cert"
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "ACME certificate manage failed, serving the cached certificate: "+err.Error())
 		if err := magic.ManageAsync(ctx, []string{setting.AppDomain}); err != nil {
 			log.Error("Failed to start async ACME management: %v", err)
+			span.RecordError(err)
 		}
 	}
 
 	// certmagic only advertises its own ACME challenge protocol, applyTLSSettings appends ours
-	tlsConfig := applyTLSSettings(magic.TLSConfig())
+	return applyTLSSettings(magic.TLSConfig()), myACME, nil
+}
 
-	if enableHTTPChallenge {
+func serveACME(listenAddr string, m http.Handler, tlsConfig *tls.Config, myACME *certmagic.ACMEIssuer) error {
+	if acmeEnableHTTPChallenge {
 		go func() {
 			_, _, finished := process.GetManager().AddTypedContext(graceful.GetManager().HammerContext(), "Web: ACME HTTP challenge server", process.SystemProcessType, true)
 			defer finished()

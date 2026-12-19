@@ -5,6 +5,7 @@ package project
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -16,8 +17,44 @@ import (
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
+
+// startColumnAssign opens a project_issue_column_assign span with the issue's placement before the change
+func startColumnAssign(ctx context.Context, action string, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column) (context.Context, trace.Span) {
+	return tracer.Start(ctx, "project_issue_column_assign", trace.WithAttributes(
+		attribute.String("issue_column_action", action),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("project_id", column.ProjectID),
+		attribute.Int64("column_id", column.ID),
+		attribute.Bool("column_is_default", column.Default),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("issue_column_placed_before", issueColumnInProject(ctx, issue.ID, column.ProjectID)),
+		attribute.Int64("issue_projects_before", countRows(ctx, "project_issue", "issue_id = ?", issue.ID)),
+	))
+}
+
+func endColumnAssign(ctx context.Context, span trace.Span, issue *issues_model.Issue, column *project_model.Column, err error) {
+	outcome := "done"
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrIssueNotInProject):
+		outcome = "refused_not_in_project"
+	case errors.Is(err, util.ErrNotExist):
+		outcome = "refused_not_in_column"
+	default:
+		outcome = "failed"
+		failSpan(span, err)
+	}
+	span.SetAttributes(
+		attribute.String("outcome", outcome),
+		attribute.Int64("issue_column_placed_after", issueColumnInProject(ctx, issue.ID, column.ProjectID)),
+		attribute.Int64("issue_projects_after", countRows(ctx, "project_issue", "issue_id = ?", issue.ID)),
+	)
+	span.End()
+}
 
 // ErrIssueNotInProject unwraps as ErrUnprocessableContent, not ErrNotExist: ctx.ServerError
 // diverts ErrNotExist to a 404, which would hide this from the web caller's logs.
@@ -25,7 +62,9 @@ var ErrIssueNotInProject = util.ErrorWrap(util.ErrUnprocessableContent, "all iss
 
 // AddIssueToColumn assigns the issue to the column's project if needed, then places it in
 // the column. One transaction, so a failure cannot strand it in the default column.
-func AddIssueToColumn(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column) error {
+func AddIssueToColumn(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column) (err error) {
+	ctx, span := startColumnAssign(ctx, "add", doer, issue, column)
+	defer func() { endColumnAssign(ctx, span, issue, column, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		projectIDs, err := issue.ProjectIDs(ctx)
 		if err != nil {
@@ -37,13 +76,19 @@ func AddIssueToColumn(ctx context.Context, doer *user_model.User, issue *issues_
 				return err
 			}
 		}
-		return MoveIssueToColumn(ctx, doer, issue, column, optional.None[int64]())
+		return moveIssueToColumn(ctx, doer, issue, column, optional.None[int64]())
 	})
 }
 
 // MoveIssueToColumn places an issue already in the project into a column, appending it
 // when sorting is absent.
-func MoveIssueToColumn(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column, sorting optional.Option[int64]) error {
+func MoveIssueToColumn(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column, sorting optional.Option[int64]) (err error) {
+	ctx, span := startColumnAssign(ctx, "move", doer, issue, column)
+	defer func() { endColumnAssign(ctx, span, issue, column, err) }()
+	return moveIssueToColumn(ctx, doer, issue, column, sorting)
+}
+
+func moveIssueToColumn(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column, sorting optional.Option[int64]) error {
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		position := sorting.Value()
 		if !sorting.Has() {
@@ -59,7 +104,9 @@ func MoveIssueToColumn(ctx context.Context, doer *user_model.User, issue *issues
 
 // RemoveIssueFromColumn detaches the issue from the column's project, reporting a
 // not-exist error when it is not in that column.
-func RemoveIssueFromColumn(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column) error {
+func RemoveIssueFromColumn(ctx context.Context, doer *user_model.User, issue *issues_model.Issue, column *project_model.Column) (err error) {
+	ctx, span := startColumnAssign(ctx, "remove", doer, issue, column)
+	defer func() { endColumnAssign(ctx, span, issue, column, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		exists, err := project_model.IsIssueInColumn(ctx, issue.ID, column)
 		if err != nil {
@@ -78,7 +125,28 @@ func RemoveIssueFromColumn(ctx context.Context, doer *user_model.User, issue *is
 }
 
 // MoveIssuesOnProjectColumn moves or keeps issues in a column and sorts them inside that column
-func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, column *project_model.Column, sortedIssueIDs map[int64]int64) error {
+func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, column *project_model.Column, sortedIssueIDs map[int64]int64) (err error) {
+	ctx, span := tracer.Start(ctx, "project_issues_column_move", trace.WithAttributes(
+		attribute.Int64("project_id", column.ProjectID),
+		attribute.Int64("column_id", column.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int("issues_requested", len(sortedIssueIDs)),
+	))
+	commented := 0
+	defer func() {
+		outcome := "done"
+		if errors.Is(err, ErrIssueNotInProject) {
+			outcome = "refused_not_in_project"
+		} else if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int("column_comments_created", commented))
+		if err == nil {
+			setColumnMoveAfterAttrs(ctx, span, column, sortedIssueIDs)
+		}
+		span.End()
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		issueIDs := make([]int64, 0, len(sortedIssueIDs))
 		for _, issueID := range sortedIssueIDs {
@@ -91,6 +159,7 @@ func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, colum
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("issues_in_project_found", count))
 		if int(count) != len(sortedIssueIDs) {
 			return ErrIssueNotInProject
 		}
@@ -140,6 +209,7 @@ func MoveIssuesOnProjectColumn(ctx context.Context, doer *user_model.User, colum
 				}); err != nil {
 					return err
 				}
+				commented++
 			}
 
 			// Update the column and sorting for this specific issue in this specific project.
@@ -169,7 +239,22 @@ func LoadIssuesAssigneesForProject(ctx context.Context, projectID int64) (users 
 }
 
 // LoadIssuesFromProject load issues assigned to each project column inside the given project
-func LoadIssuesFromProject(ctx context.Context, project *project_model.Project, opts *issues_model.IssuesOptions) (results map[int64]issues_model.IssueList, _ error) {
+func LoadIssuesFromProject(ctx context.Context, project *project_model.Project, opts *issues_model.IssuesOptions) (results map[int64]issues_model.IssueList, err error) {
+	ctx, span := tracer.Start(ctx, "project_board_issues_load", trace.WithAttributes(attribute.Int64("project_id", project.ID)))
+	var found, placed int
+	defer func() {
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("board_issues_found", found),
+			attribute.Int("board_issues_placed", placed),
+		)
+		span.End()
+	}()
 	issueList, err := issues_model.Issues(ctx, opts.Copy(func(o *issues_model.IssuesOptions) {
 		o.ProjectIDs = []int64{project.ID}
 		o.SortType = "project-column-sorting"
@@ -177,6 +262,7 @@ func LoadIssuesFromProject(ctx context.Context, project *project_model.Project, 
 	if err != nil {
 		return nil, err
 	}
+	found = len(issueList)
 	if len(issueList) == 0 {
 		// if no issue, return directly, then no need to create a default column for an empty project
 		return results, nil
@@ -205,14 +291,42 @@ func LoadIssuesFromProject(ctx context.Context, project *project_model.Project, 
 			results[projectColumnID] = make(issues_model.IssueList, 0)
 		}
 		results[projectColumnID] = append(results[projectColumnID], issue)
+		placed++
 	}
 	return results, nil
 }
 
 // LoadLinkedPullRequests returns, per issue, the pull requests referencing it that the doer can read
-func LoadLinkedPullRequests(ctx context.Context, issuesMap map[int64]issues_model.IssueList, doer *user_model.User) (map[int64][]*issues_model.Issue, error) {
-	linkedPrsMap := make(map[int64][]*issues_model.Issue)
+func LoadLinkedPullRequests(ctx context.Context, issuesMap map[int64]issues_model.IssueList, doer *user_model.User) (_ map[int64][]*issues_model.Issue, err error) {
+	ctx, span := tracer.Start(ctx, "project_linked_pulls_load", trace.WithAttributes(
+		attribute.Int64("actor_id", doerID(doer)),
+		attribute.Bool("actor_is_admin", doer != nil && doer.IsAdmin),
+	))
+	var found, shown int
+	privateRepos := make(map[int64]bool)
 	canReadPulls := make(map[int64]bool)
+	defer func() {
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		denied := 0
+		for _, canRead := range canReadPulls {
+			if !canRead {
+				denied++
+			}
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("linked_pulls_found", found),
+			attribute.Int("linked_pulls_shown", shown),
+			attribute.Int("linked_pull_repos_denied", denied),
+			attribute.Int("linked_pull_repos_private", len(privateRepos)),
+		)
+		span.End()
+	}()
+	linkedPrsMap := make(map[int64][]*issues_model.Issue)
 	for _, issuesList := range issuesMap {
 		for _, issue := range issuesList {
 			var referencedIDs []int64
@@ -233,6 +347,10 @@ func LoadLinkedPullRequests(ctx context.Context, issuesMap map[int64]issues_mode
 				return nil, err
 			}
 			for _, pr := range linkedPrs {
+				found++
+				if pr.Repo != nil && pr.Repo.IsPrivate {
+					privateRepos[pr.RepoID] = true
+				}
 				canRead, ok := canReadPulls[pr.RepoID]
 				if !ok {
 					perm, err := access_model.GetDoerRepoPermission(ctx, pr.Repo, doer)
@@ -244,6 +362,7 @@ func LoadLinkedPullRequests(ctx context.Context, issuesMap map[int64]issues_mode
 				}
 				if canRead {
 					linkedPrsMap[issue.ID] = append(linkedPrsMap[issue.ID], pr)
+					shown++
 				}
 			}
 		}
@@ -279,16 +398,56 @@ func loadNumOpenIssues(ctx context.Context, p *project_model.Project) error {
 	return nil
 }
 
-func LoadIssueNumbersForProjects(ctx context.Context, projects []*project_model.Project, doer *user_model.User) error {
+func LoadIssueNumbersForProjects(ctx context.Context, projects []*project_model.Project, doer *user_model.User) (err error) {
+	ctx, span := startIssueCounts(ctx, doer)
+	defer func() { endIssueCounts(ctx, span, projects, err) }()
 	for _, project := range projects {
-		if err := LoadIssueNumbersForProject(ctx, project, doer); err != nil {
+		if err := loadIssueNumbersForProject(ctx, project, doer); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func LoadIssueNumbersForProject(ctx context.Context, project *project_model.Project, doer *user_model.User) error {
+func LoadIssueNumbersForProject(ctx context.Context, project *project_model.Project, doer *user_model.User) (err error) {
+	ctx, span := startIssueCounts(ctx, doer)
+	defer func() { endIssueCounts(ctx, span, []*project_model.Project{project}, err) }()
+	return loadIssueNumbersForProject(ctx, project, doer)
+}
+
+func startIssueCounts(ctx context.Context, doer *user_model.User) (context.Context, trace.Span) {
+	return tracer.Start(ctx, "project_issue_counts_load", trace.WithAttributes(attribute.Int64("actor_id", doerID(doer))))
+}
+
+// endIssueCounts logs the counts shown beside the project's linked issues counted apart, without any visibility filter
+func endIssueCounts(ctx context.Context, span trace.Span, projects []*project_model.Project, err error) {
+	outcome := "done"
+	if err != nil {
+		outcome = "failed"
+		failSpan(span, err)
+	}
+	var counted, links, repoCounted, repoLinks int64
+	for _, p := range projects {
+		n := countRows(ctx, "project_issue", "project_id = ? AND issue_id IN (SELECT id FROM issue)", p.ID)
+		counted += p.NumIssues
+		links += n
+		if p.OwnerID == 0 {
+			repoCounted += p.NumIssues
+			repoLinks += n
+		}
+	}
+	span.SetAttributes(
+		attribute.String("outcome", outcome),
+		attribute.Int("projects_counted", len(projects)),
+		attribute.Int64("project_issues_counted", counted),
+		attribute.Int64("project_issue_links", links),
+		attribute.Int64("repo_project_issues_counted", repoCounted),
+		attribute.Int64("repo_project_issue_links", repoLinks),
+	)
+	span.End()
+}
+
+func loadIssueNumbersForProject(ctx context.Context, project *project_model.Project, doer *user_model.User) error {
 	// for repository project, just get the numbers
 	if project.OwnerID == 0 {
 		if err := loadNumClosedIssues(ctx, project); err != nil {

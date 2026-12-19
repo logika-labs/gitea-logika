@@ -7,14 +7,22 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/bzip2"
+	"context"
 	"io"
 	"strings"
 
 	"gitea.dev/modules/json"
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 	"gitea.dev/modules/zstd"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/conda")
 
 var (
 	ErrInvalidStructure = util.NewInvalidArgumentErrorf("package structure is invalid")
@@ -89,15 +97,41 @@ type ReaderAndReaderAt interface {
 	io.ReaderAt
 }
 
-// ParsePackageBZ2 parses the Conda package file compressed with bzip2
-func ParsePackageBZ2(r io.Reader) (*Package, error) {
+// ParsePackageBZ2 parses the metadata of an uploaded package
+func ParsePackageBZ2(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "conda")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackageBZ2(r)
+}
+
+// doParsePackageBZ2 parses the Conda package file compressed with bzip2
+func doParsePackageBZ2(r io.Reader) (*Package, error) {
 	gzr := bzip2.NewReader(r)
 
 	return parsePackageTar(gzr)
 }
 
-// ParsePackageConda parses the Conda package file compressed with zip and zstd
-func ParsePackageConda(r io.ReaderAt, size int64) (*Package, error) {
+// ParsePackageConda parses the metadata of an uploaded package
+func ParsePackageConda(r io.ReaderAt, size int64) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "conda")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackageConda(r, size)
+}
+
+// doParsePackageConda parses the Conda package file compressed with zip and zstd
+func doParsePackageConda(r io.ReaderAt, size int64) (*Package, error) {
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return nil, err

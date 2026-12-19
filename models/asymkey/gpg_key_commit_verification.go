@@ -58,6 +58,8 @@ func verifySign(s *packet.Signature, h hash.Hash, k *GPGKey) error {
 	// Decode key
 	pkey, err := base64DecPubKey(k.Content)
 	if err != nil {
+		// a stored key that can't be read is our fault, yet the caller shows it as an unverified signature
+		log.Error("Unable to decode stored GPG key %s (id %d): %v", k.KeyID, k.ID, err)
 		return err
 	}
 	return pkey.VerifySignature(h, s)

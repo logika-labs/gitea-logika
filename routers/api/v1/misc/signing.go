@@ -5,8 +5,11 @@ package misc
 
 import (
 	"gitea.dev/modules/git"
+	"gitea.dev/routers/api/v1/utils"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func getSigningKey(ctx *context.APIContext, expectedFormat string) {
@@ -38,6 +41,8 @@ func SigningKeyGPG(ctx *context.APIContext) {
 	//     description: "GPG armored public key"
 	//     schema:
 	//       type: string
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.SigningKeyGPG"))
+	defer span.End()
 
 	// swagger:operation GET /repos/{owner}/{repo}/signing-key.gpg repository repoSigningKey
 	// ---
@@ -75,6 +80,8 @@ func SigningKeySSH(ctx *context.APIContext) {
 	//     description: "ssh public key"
 	//     schema:
 	//       type: string
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "misc.SigningKeySSH"))
+	defer span.End()
 
 	// swagger:operation GET /repos/{owner}/{repo}/signing-key.pub repository repoSigningKeySSH
 	// ---

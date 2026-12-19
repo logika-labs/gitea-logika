@@ -22,6 +22,8 @@ import (
 	"gitea.dev/modules/translation"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -368,24 +370,41 @@ func DeleteRunner(ctx context.Context, id int64) error {
 }
 
 // DeleteEphemeralRunner deletes a ephemeral runner by given ID.
-func DeleteEphemeralRunner(ctx context.Context, id int64) error {
+func DeleteEphemeralRunner(ctx context.Context, id int64) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_runner_ephemeral_delete", trace.WithAttributes(attribute.Int64("runner_id", id)))
+	outcome := "failed"
+	defer func() { endSpan(span, err, outcome) }()
 	runner, err := GetRunnerByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
+			outcome = "skipped_not_found"
 			return nil
 		}
 		return err
 	}
+	span.SetAttributes(attribute.Bool("runner_ephemeral", runner.Ephemeral))
 	if !runner.Ephemeral {
+		outcome = "skipped_not_ephemeral"
 		return nil
 	}
 
-	_, err = db.DeleteByID[ActionRunner](ctx, id)
+	affected, err := db.DeleteByID[ActionRunner](ctx, id)
+	span.SetAttributes(attribute.Int64("runner_rows_deleted", affected))
+	outcome = "deleted"
 	return err
 }
 
 // CreateRunner creates new runner.
-func CreateRunner(ctx context.Context, t *ActionRunner) error {
+func CreateRunner(ctx context.Context, t *ActionRunner) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_runner_create", trace.WithAttributes(
+		attribute.Int64("runner_owner_id_requested", t.OwnerID),
+		attribute.Int64("runner_repo_id", t.RepoID),
+		attribute.Bool("runner_ephemeral", t.Ephemeral),
+	))
+	defer func() {
+		span.SetAttributes(attribute.Int64("runner_id", t.ID), attribute.Int64("runner_owner_id", t.OwnerID))
+		endSpan(span, err, "done")
+	}()
 	if t.OwnerID != 0 && t.RepoID != 0 {
 		// It's trying to create a runner that belongs to a repository, but OwnerID has been set accidentally.
 		// Remove OwnerID to avoid confusion; it's not worth returning an error here.

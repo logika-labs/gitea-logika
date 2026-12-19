@@ -6,16 +6,20 @@ package repo
 import (
 	"net/http"
 
-	"gitea.dev/routers/common"
+	"gitea.dev/models/unit"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	issue_service "gitea.dev/services/issue"
 )
 
 // IssueSuggestions returns a list of issue suggestions
 func IssueSuggestions(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issue_suggestions", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	keyword := ctx.Req.FormValue("q")
 
-	isPull, ok := common.ParseIssueFilterTypeIsPullWithPermission(ctx.Repo.Permission, "")
+	isPull, ok := issueTypeFilter(ctx, "")
 	if !ok {
 		ctx.HTTPError(http.StatusForbidden, "no permission to read issues or pulls")
 		return

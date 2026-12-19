@@ -13,6 +13,8 @@ import (
 	"gitea.dev/modules/timeutil"
 
 	"github.com/go-enry/go-enry/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // LanguageStat describes language statistics of a repository
@@ -140,8 +142,16 @@ func GetTopLanguageStats(ctx context.Context, repo *Repository, limit int) (Lang
 }
 
 // UpdateLanguageStats updates the language statistics for repository
-func UpdateLanguageStats(ctx context.Context, repo *Repository, commitID string, stats map[string]int64) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func UpdateLanguageStats(ctx context.Context, repo *Repository, commitID string, stats map[string]int64) (err error) {
+	ctx, span := startLanguageStatsWrite(ctx, "update", repo.ID)
+	span.SetAttributes(attribute.String("commit_sha", commitID), attribute.Int("languages_requested", len(stats)))
+	outcome := "failed"
+	var updated, inserted, deleted int
+	defer func() {
+		span.SetAttributes(attribute.Int("languages_updated", updated), attribute.Int("languages_inserted", inserted), attribute.Int("languages_deleted", deleted))
+		endLanguageStatsWrite(ctx, span, repo.ID, commitID, outcome, err)
+	}()
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		sess := db.GetEngine(ctx)
 
 		oldstats, err := GetLanguageStats(ctx, repo)
@@ -168,6 +178,7 @@ func UpdateLanguageStats(ctx context.Context, repo *Repository, commitID string,
 					if _, err := sess.ID(s.ID).Cols("`commit_id`", "`size`", "`is_primary`").Update(s); err != nil {
 						return err
 					}
+					updated++
 					upd = true
 					break
 				}
@@ -183,6 +194,7 @@ func UpdateLanguageStats(ctx context.Context, repo *Repository, commitID string,
 				}); err != nil {
 					return err
 				}
+				inserted++
 			}
 		}
 		// Delete old languages
@@ -196,19 +208,55 @@ func UpdateLanguageStats(ctx context.Context, repo *Repository, commitID string,
 			if _, err := sess.In("`id`", statsToDelete).Delete(&LanguageStat{}); err != nil {
 				return err
 			}
+			deleted = len(statsToDelete)
 		}
 
 		// Update indexer status
 		return UpdateIndexerStatus(ctx, repo, RepoIndexerTypeStats, commitID)
 	})
+	if err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
+}
+
+func startLanguageStatsWrite(ctx context.Context, op string, repoID int64) (context.Context, trace.Span) {
+	return tracer.Start(ctx, "repo_language_stats_write", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("language_stats_op", op),
+		attribute.Int64("language_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `language_stat` WHERE repo_id = ?", repoID)),
+	))
+}
+
+func endLanguageStatsWrite(ctx context.Context, span trace.Span, repoID int64, commitID, outcome string, err error) {
+	if err == nil {
+		span.SetAttributes(
+			attribute.Int64("language_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `language_stat` WHERE repo_id = ?", repoID)),
+			attribute.Int64("language_primary_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `language_stat` WHERE repo_id = ? AND is_primary = ?", repoID, true)),
+			attribute.String("indexer_stats_sha_after", readSQLString(ctx, "SELECT commit_sha FROM `repo_indexer_status` WHERE repo_id = ? AND indexer_type = ?", repoID, RepoIndexerTypeStats)),
+		)
+		if commitID != "" {
+			span.SetAttributes(attribute.Int64("language_rows_other_commit_after", countSQL(ctx, "SELECT COUNT(*) FROM `language_stat` WHERE repo_id = ? AND commit_id <> ?", repoID, commitID)))
+		}
+	}
+	endSpan(span, outcome, err)
 }
 
 // CopyLanguageStat Copy originalRepo language stat information to destRepo (use for forked repo)
-func CopyLanguageStat(ctx context.Context, originalRepo, destRepo *Repository) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func CopyLanguageStat(ctx context.Context, originalRepo, destRepo *Repository) (err error) {
+	ctx, span := startLanguageStatsWrite(ctx, "copy", destRepo.ID)
+	span.SetAttributes(attribute.Int64("source_repo_id", originalRepo.ID))
+	outcome := "failed"
+	defer func() { endLanguageStatsWrite(ctx, span, destRepo.ID, "", outcome, err) }()
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		RepoLang := make(LanguageStatList, 0, 6)
 		if err := db.GetEngine(ctx).Where("`repo_id` = ?", originalRepo.ID).Desc("`size`").Find(&RepoLang); err != nil {
 			return err
+		}
+		span.SetAttributes(attribute.Int("languages_requested", len(RepoLang)))
+		if len(RepoLang) > 0 {
+			span.SetAttributes(attribute.String("indexer_stats_sha_requested", RepoLang[0].CommitID))
 		}
 		if len(RepoLang) > 0 {
 			for i := range RepoLang {
@@ -227,4 +275,9 @@ func CopyLanguageStat(ctx context.Context, originalRepo, destRepo *Repository) e
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }

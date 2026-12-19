@@ -10,9 +10,11 @@ import (
 	"strings"
 
 	pull_model "gitea.dev/models/pull"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/base"
 	"gitea.dev/modules/fileicon"
 	"gitea.dev/modules/git"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/gitdiff"
 	files_service "gitea.dev/services/repository/files"
@@ -22,6 +24,9 @@ import (
 
 // TreeList get all files' entries of a repository
 func TreeList(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "tree_list", unit.TypeCode)
+	defer span.End()
+
 	tree, err := ctx.Repo.Commit.SubTree(ctx, ctx.Repo.GitRepo, "/")
 	if err != nil {
 		ctx.ServerError("Repo.Commit.SubTree", err)
@@ -145,6 +150,9 @@ func transformDiffTreeForWeb(renderedIconPool *fileicon.RenderedIconPool, diffTr
 }
 
 func TreeViewNodes(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "tree_nodes", unit.TypeCode)
+	defer span.End()
+
 	renderedIconPool := fileicon.NewRenderedIconPool()
 	results, err := files_service.GetTreeViewNodes(ctx, ctx.Repo.RepoLink, renderedIconPool, ctx.Repo.GitRepo, ctx.Repo.Commit, ctx.Repo.TreePath, ctx.FormString("sub_path"))
 	if err != nil {

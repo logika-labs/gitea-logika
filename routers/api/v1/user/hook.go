@@ -11,6 +11,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	webhook_service "gitea.dev/services/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListHooks list the authenticated user's webhooks
@@ -32,6 +34,8 @@ func ListHooks(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/HookList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.ListHooks"))
+	defer span.End()
 
 	utils.ListOwnerHooks(
 		ctx,
@@ -56,6 +60,8 @@ func GetHook(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/Hook"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.GetHook"))
+	defer span.End()
 
 	hook, err := utils.GetOwnerHook(ctx, ctx.Doer.ID, ctx.PathParamInt64("id"))
 	if err != nil {
@@ -93,6 +99,8 @@ func CreateHook(ctx *context.APIContext) {
 	// responses:
 	//   "201":
 	//     "$ref": "#/responses/Hook"
+	span := utils.StartAPISpan(ctx, "api_user_create_hook")
+	defer span.End()
 
 	utils.AddOwnerHook(
 		ctx,
@@ -124,6 +132,8 @@ func EditHook(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/Hook"
+	span := utils.StartAPISpan(ctx, "api_user_edit_hook")
+	defer span.End()
 
 	utils.EditOwnerHook(
 		ctx,
@@ -150,6 +160,8 @@ func DeleteHook(ctx *context.APIContext) {
 	// responses:
 	//   "204":
 	//     "$ref": "#/responses/empty"
+	span := utils.StartAPISpan(ctx, "api_user_delete_hook")
+	defer span.End()
 
 	utils.DeleteOwnerHook(
 		ctx,

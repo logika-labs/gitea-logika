@@ -12,6 +12,7 @@ import (
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
@@ -21,6 +22,9 @@ const (
 
 // Packages displays a list of all packages in the repository
 func Packages(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "packages", unit.TypePackages)
+	defer span.End()
+
 	page := max(ctx.FormInt("page"), 1)
 	query := ctx.FormTrim("q")
 	packageType := ctx.FormTrim("type")

@@ -14,54 +14,67 @@ import (
 	actions_model "gitea.dev/models/actions"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const jobSummaryRouteBase = "/_apis/pipelines/workflows/{run_id}/jobs/{job_id}/steps/{step_index}/summary"
 
 func uploadJobSummary(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("actions_job_summary_upload").end()
 	task, _, ok := validateRunID(ctx)
 	if !ok {
 		return
 	}
 
 	jobID := ctx.PathParamInt64("job_id")
+	ctx.setArtifactAttrs(attribute.Int64("job_id", jobID), attribute.Int64("task_job_id", task.Job.ID))
 	if jobID <= 0 || task.Job.ID != jobID {
+		ctx.artifactOutcome("refused_job_mismatch")
 		ctx.HTTPError(http.StatusBadRequest, "job_id mismatch")
 		return
 	}
 
 	stepIndex, err := strconv.ParseInt(ctx.PathParam("step_index"), 10, 64)
 	if err != nil || stepIndex < 0 {
+		ctx.artifactOutcome("refused_invalid_step")
 		ctx.HTTPError(http.StatusBadRequest, "invalid step_index")
 		return
 	}
 	steps, err := actions_model.GetTaskStepsByTaskID(ctx, task.ID)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error getting task steps: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error getting task steps")
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int64("step_index", stepIndex), attribute.Int("task_step_count", len(steps)))
 	if !slices.ContainsFunc(steps, func(s *actions_model.ActionTaskStep) bool { return s.Index == stepIndex }) {
+		ctx.artifactOutcome("refused_invalid_step")
 		ctx.HTTPError(http.StatusBadRequest, "step_index mismatch")
 		return
 	}
 
 	contentType, ok := normalizeJobSummaryContentType(ctx.Req.Header.Get("Content-Type"))
 	if !ok {
+		ctx.artifactOutcome("refused_content_type")
 		ctx.HTTPError(http.StatusBadRequest, "invalid summary content type")
 		return
 	}
 
 	body, err := io.ReadAll(io.LimitReader(ctx.Req.Body, actions_model.MaxJobSummarySize+1))
 	if err != nil {
+		ctx.artifactOutcome("refused_unreadable_body")
 		log.Error("Error reading job summary request body: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "read request body")
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int("job_summary_size", len(body)), attribute.Int("job_summary_size_limit", actions_model.MaxJobSummarySize))
 	message := "success"
 	if len(body) == 0 {
 		// PUT with an empty body clears any previously-stored summary for this step.
 		if err := actions_model.DeleteActionRunJobSummary(ctx, task.Job.RepoID, task.Job.RunID, task.Job.RunAttemptID, task.Job.ID, stepIndex); err != nil {
+			ctx.failArtifact(err)
 			log.Error("Error deleting job summary: %v", err)
 			ctx.HTTPError(http.StatusInternalServerError, "Error deleting job summary")
 			return
@@ -69,17 +82,21 @@ func uploadJobSummary(ctx *ArtifactContext) {
 		message = "cleared"
 	} else if err := actions_model.UpsertActionRunJobSummary(ctx, task.Job.RepoID, task.Job.RunID, task.Job.RunAttemptID, task.Job.ID, stepIndex, contentType, body); err != nil {
 		if errors.Is(err, actions_model.ErrJobSummaryAggregateExceeded) {
+			ctx.artifactOutcome("refused_aggregate_exceeded")
 			ctx.HTTPError(http.StatusBadRequest, "job summary aggregate size exceeded")
 			return
 		}
 		if errors.Is(err, util.ErrInvalidArgument) {
+			ctx.artifactOutcome("refused_invalid")
 			ctx.HTTPError(http.StatusBadRequest, "invalid summary")
 			return
 		}
+		ctx.failArtifact(err)
 		log.Error("Error upsert job summary: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error upsert job summary")
 		return
 	}
+	ctx.artifactOutcome(message)
 
 	ctx.JSON(http.StatusOK, map[string]any{
 		"message":    message,

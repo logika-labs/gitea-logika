@@ -19,6 +19,10 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func pidMsg() systemdNotifyMsg {
@@ -91,7 +95,7 @@ func (g *Manager) start() {
 				log.Error("Startup took too long! Shutting down")
 				g.notify(statusMsg("Startup took too long! Shutting down"))
 				g.notify(stoppingMsg)
-				g.doShutdown()
+				g.doShutdown("startup_timeout")
 			}
 		}()
 	}
@@ -158,11 +162,11 @@ func (g *Manager) handleSignals(ctx context.Context) {
 	}
 }
 
-func (g *Manager) doFork() error {
+func (g *Manager) doFork() (int, error) {
 	g.lock.Lock()
 	if g.forked {
 		g.lock.Unlock()
-		return errors.New("another process already forked. Ignoring this one")
+		return 0, errors.New("another process already forked. Ignoring this one")
 	}
 	g.forked = true
 	g.lock.Unlock()
@@ -172,30 +176,42 @@ func (g *Manager) doFork() error {
 	// We need to move the file logs to append pids
 	setting.RestartLogsWithPIDSuffix()
 
-	_, err := RestartProcess()
-
-	return err
+	return RestartProcess()
 }
 
 // DoGracefulRestart causes a graceful restart
 func (g *Manager) DoGracefulRestart() {
+	_, span := tracer.Start(context.Background(), "server_restart", trace.WithAttributes(
+		attribute.Bool("graceful_restartable", setting.GracefulRestartable),
+	))
+	outcome, childPid := "forked", 0
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int64("restart_child_pid", int64(childPid)))
+		span.End()
+	}()
 	if setting.GracefulRestartable {
 		log.Info("PID: %d. Forking...", os.Getpid())
-		err := g.doFork()
+		var err error
+		childPid, err = g.doFork()
 		if err != nil {
 			if err.Error() == "another process already forked. Ignoring this one" {
+				outcome = "refused_already_forked"
 				g.DoImmediateHammer()
 			} else {
+				outcome = "failed"
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
 				log.Error("Error whilst forking from PID: %d : %v", os.Getpid(), err)
 			}
 		}
 		// doFork calls RestartProcess which starts a new Gitea process, so this parent process needs to exit
 		// Otherwise some resources (eg: leveldb lock) will be held by this parent process and the new process will fail to start
 		log.Info("PID: %d. Shutting down after forking ...", os.Getpid())
-		g.doShutdown()
+		g.doShutdown("restart")
 	} else {
+		outcome = "not_restartable"
 		log.Info("PID: %d. Not set restartable. Shutting down...", os.Getpid())
 		g.notify(stoppingMsg)
-		g.doShutdown()
+		g.doShutdown("restart")
 	}
 }

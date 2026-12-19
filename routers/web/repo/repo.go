@@ -27,12 +27,15 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/forms"
 	repo_service "gitea.dev/services/repository"
 	archiver_service "gitea.dev/services/repository/archiver"
 	commitstatus_service "gitea.dev/services/repository/commitstatus"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -63,6 +66,11 @@ func MustBeAbleToUpload(ctx *context.Context) {
 }
 
 func checkContextUser(ctx *context.Context, uid int64) *user_model.User {
+	h := repotrace.Discard()
+	if ctx.Req.Method == http.MethodPost { // the create and migrate pages share it, their views don't log the decision
+		h = repotrace.CurrentRepoHandler(ctx)
+		h.Span.SetAttributes(attribute.Int64("target_owner_requested_id", uid))
+	}
 	orgs, err := organization.GetOrgsCanCreateRepoByUserID(ctx, ctx.Doer.ID)
 	if err != nil {
 		ctx.ServerError("GetOrgsCanCreateRepoByUserID", err)
@@ -78,13 +86,17 @@ func checkContextUser(ctx *context.Context, uid int64) *user_model.User {
 	ctx.Data["Orgs"] = orgsAvailable
 
 	// Not equal means current user is an organization.
-	if uid == ctx.Doer.ID || uid == 0 {
+	doerTarget := func() *user_model.User {
+		h.Span.SetAttributes(attribute.Int64("target_owner_id", ctx.Doer.ID), attribute.Bool("target_owner_is_org", false))
 		return ctx.Doer
+	}
+	if uid == ctx.Doer.ID || uid == 0 {
+		return doerTarget()
 	}
 
 	org, err := user_model.GetUserByID(ctx, uid)
 	if user_model.IsErrUserNotExist(err) {
-		return ctx.Doer
+		return doerTarget()
 	}
 
 	if err != nil {
@@ -92,8 +104,10 @@ func checkContextUser(ctx *context.Context, uid int64) *user_model.User {
 		return nil
 	}
 
+	h.Span.SetAttributes(attribute.Int64("target_owner_id", org.ID), attribute.Bool("target_owner_is_org", org.IsOrganization()))
 	// Check ownership of organization.
 	if !org.IsOrganization() {
+		h.Refuse("target_not_org")
 		ctx.HTTPError(http.StatusForbidden)
 		return nil
 	}
@@ -102,7 +116,10 @@ func checkContextUser(ctx *context.Context, uid int64) *user_model.User {
 		if err != nil {
 			ctx.ServerError("CanCreateOrgRepo", err)
 			return nil
-		} else if !canCreate {
+		}
+		h.Span.SetAttributes(attribute.Bool("actor_can_create_in_org", canCreate))
+		if !canCreate {
+			h.Refuse("org_create_not_allowed")
 			ctx.HTTPError(http.StatusForbidden)
 			return nil
 		}
@@ -140,6 +157,9 @@ func createCommon(ctx *context.Context) {
 
 // Create render creating repository page
 func Create(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "create_repo")
+	defer span.End()
+
 	createCommon(ctx)
 	ctxUser := checkContextUser(ctx, ctx.FormInt64("org"))
 	if ctx.Written() {
@@ -167,9 +187,14 @@ func Create(ctx *context.Context) {
 func handleCreateError(ctx *context.Context, owner *user_model.User, err error, name string, tpl templates.TplName, form any) {
 	var errNameReserved db.ErrNameReserved
 	var errNamePatternNotAllowed db.ErrNamePatternNotAllowed
+	h := repotrace.CurrentRepoHandler(ctx)
+	if reason := repoCreateRefusal(err); reason != "" {
+		h.Refuse(reason)
+	}
 	switch {
 	case repo_model.IsErrReachLimitOfRepo(err):
 		maxCreationLimit := owner.MaxCreationLimit()
+		h.Span.SetAttributes(attribute.Int64("repo_limit", int64(maxCreationLimit)))
 		msg := ctx.TrN(maxCreationLimit, "repo.form.reach_limit_of_creation_1", "repo.form.reach_limit_of_creation_n", maxCreationLimit)
 		ctx.RenderWithErrDeprecated(msg, tpl, form)
 	case repo_model.IsErrRepoAlreadyExist(err):
@@ -200,6 +225,9 @@ func handleCreateError(ctx *context.Context, owner *user_model.User, err error, 
 
 // CreatePost response for creating repository
 func CreatePost(ctx *context.Context) {
+	span := repotrace.StartUserAction(ctx, "create")
+	defer span.End()
+
 	createCommon(ctx)
 	form := web.GetForm[*forms.CreateRepoForm](ctx)
 
@@ -209,7 +237,9 @@ func CreatePost(ctx *context.Context) {
 	}
 	ctx.Data["ContextUser"] = ctxUser
 
+	span.Span.SetAttributes(attribute.Bool("repo_private_requested", form.Private), attribute.Bool("force_private", setting.Repository.ForcePrivate))
 	if form.RepoTemplate > 0 {
+		span.Span.SetAttributes(attribute.Int64("template_repo_id", form.RepoTemplate))
 		templateRepo, err := repo_model.GetRepositoryByID(ctx, form.RepoTemplate)
 		if err == nil && access_model.CheckRepoUnitUser(ctx, templateRepo, ctxUser, unit.TypeCode) {
 			ctx.Data["repo_template"] = form.RepoTemplate
@@ -239,6 +269,7 @@ func CreatePost(ctx *context.Context) {
 		}
 
 		if !opts.IsValid() {
+			span.Refuse("template_no_item")
 			ctx.RenderWithErrDeprecated(ctx.Tr("repo.template.one_item"), tplCreate, form)
 			return
 		}
@@ -248,13 +279,16 @@ func CreatePost(ctx *context.Context) {
 			return
 		}
 
+		span.Span.SetAttributes(attribute.Bool("repo_is_template", templateRepo.IsTemplate))
 		if !templateRepo.IsTemplate {
+			span.Refuse("not_a_template")
 			ctx.RenderWithErrDeprecated(ctx.Tr("repo.template.invalid"), tplCreate, form)
 			return
 		}
 
 		repo, err = repo_service.GenerateRepository(ctx, ctx.Doer, ctxUser, templateRepo, opts)
 		if err == nil {
+			logRepoAfter(ctx, repo.ID)
 			log.Trace("Repository generated [%d]: %s/%s", repo.ID, ctxUser.Name, repo.Name)
 			ctx.Redirect(repo.Link())
 			return
@@ -275,6 +309,7 @@ func CreatePost(ctx *context.Context) {
 			ObjectFormatName: form.ObjectFormatName,
 		})
 		if err == nil {
+			logRepoAfter(ctx, repo.ID)
 			log.Trace("Repository created [%d]: %s/%s", repo.ID, ctxUser.Name, repo.Name)
 			ctx.Redirect(repo.Link())
 			return
@@ -286,13 +321,17 @@ func CreatePost(ctx *context.Context) {
 
 func handleRepoActionError(ctx *context.Context, err error) {
 	var errLimitReached repo_service.LimitReachedError
+	h := repotrace.CurrentRepoHandler(ctx)
 	switch {
 	case errors.Is(err, user_model.ErrBlockedUser):
+		h.Refuse("blocked_user")
 		ctx.JSONError(ctx.Tr("repo.action.blocked_user"))
 	case errors.As(err, &errLimitReached):
+		h.Refuse("repo_limit_reached", attribute.Int64("repo_limit", int64(errLimitReached.Limit)))
 		limit := errLimitReached.Limit
 		ctx.JSONError(ctx.TrN(limit, "repo.form.reach_limit_of_creation_1", "repo.form.reach_limit_of_creation_n", limit))
 	case errors.Is(err, util.ErrPermissionDenied):
+		h.Refuse("permission_denied")
 		ctx.JSONError(ctx.Tr("error.permission_denied"))
 	default:
 		ctx.ServerError(fmt.Sprintf("Action (%s)", ctx.PathParam("action")), err)
@@ -301,6 +340,9 @@ func handleRepoActionError(ctx *context.Context, err error) {
 
 // RedirectDownload return a file based on the following infos:
 func RedirectDownload(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "release_download", unit.TypeReleases)
+	defer span.End()
+
 	var (
 		vTag     = ctx.PathParam("vTag")
 		fileName = ctx.PathParam("fileName")
@@ -350,6 +392,9 @@ func RedirectDownload(ctx *context.Context) {
 
 // Download an archive of a repository
 func Download(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "archive", unit.TypeCode)
+	defer span.End()
+
 	if !checkDownloadTokenScope(ctx) {
 		return
 	}
@@ -379,6 +424,9 @@ func Download(ctx *context.Context) {
 // a request that's already in-progress, but the archiver service will just
 // kind of drop it on the floor if this is the case.
 func InitiateDownload(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "archive_initiate", unit.TypeCode)
+	defer span.End()
+
 	if !checkDownloadTokenScope(ctx) {
 		return
 	}
@@ -424,6 +472,9 @@ func InitiateDownload(ctx *context.Context) {
 
 // SearchRepo repositories via options
 func SearchRepo(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "search_repos")
+	defer span.End()
+
 	page := ctx.FormInt("page")
 	if page <= 0 {
 		page = 1
@@ -566,6 +617,9 @@ type branchTagSearchResponse struct {
 
 // GetBranchesList get branches for current repo'
 func GetBranchesList(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "branches_list", unit.TypeCode)
+	defer span.End()
+
 	branchOpts := git_model.FindBranchOptions{
 		RepoID:          ctx.Repo.Repository.ID,
 		IsDeletedBranch: optional.Some(false),
@@ -588,6 +642,9 @@ func GetBranchesList(ctx *context.Context) {
 
 // GetTagList get tag list for current repo
 func GetTagList(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "tags_list", unit.TypeCode)
+	defer span.End()
+
 	tags, err := repo_model.GetTagNamesByRepoID(ctx, ctx.Repo.Repository.ID)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, err)

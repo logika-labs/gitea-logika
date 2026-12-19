@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	activities_model "gitea.dev/models/activities"
+	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
 	"gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
@@ -27,6 +28,8 @@ import (
 	feed_service "gitea.dev/services/feed"
 	org_service "gitea.dev/services/org"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListTeams list all the teams of an organization
@@ -55,6 +58,8 @@ func ListTeams(ctx *context.APIContext) {
 	//     "$ref": "#/responses/TeamList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListTeams"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 	opts := &organization.SearchTeamOptions{
@@ -70,6 +75,7 @@ func ListTeams(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logTeamsListed(ctx, "org.ListTeams", opts, teams, count)
 
 	apiTeams, err := convert.ToTeams(ctx, teams, false)
 	if err != nil {
@@ -101,16 +107,20 @@ func ListUserTeams(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/TeamList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListUserTeams"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
-	teams, count, err := organization.SearchTeam(ctx, &organization.SearchTeamOptions{
+	opts := &organization.SearchTeamOptions{
 		ListOptions: listOptions,
 		UserID:      ctx.Doer.ID,
-	})
+	}
+	teams, count, err := organization.SearchTeam(ctx, opts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logTeamsListed(ctx, "org.ListUserTeams", opts, teams, count)
 
 	apiTeams, err := convert.ToTeams(ctx, teams, true)
 	if err != nil {
@@ -142,6 +152,8 @@ func GetTeam(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Team"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetTeam"))
+	defer span.End()
 
 	apiTeam, err := convert.ToTeam(ctx, ctx.Org.Team, true)
 	if err != nil {
@@ -211,6 +223,9 @@ func CreateTeam(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_create_team")
+	defer span.End()
+
 	form := web.GetForm[*api.CreateTeamOption](ctx)
 	team := &organization.Team{
 		OrgID:                   ctx.Org.Organization.ID,
@@ -220,6 +235,10 @@ func CreateTeam(ctx *context.APIContext) {
 		CanCreateOrgRepo:        form.CanCreateOrgRepo,
 		Visibility:              organization.NormalizeTeamVisibility(form.Visibility),
 	}
+	span.LogAPIAttrs(attribute.String("team_permission_requested", string(form.Permission)),
+		attribute.Int64("team_units_requested", int64(len(form.Units)+len(form.UnitsMap))),
+		attribute.Bool("team_includes_all_repos_requested", form.IncludesAllRepositories),
+		attribute.Bool("team_can_create_org_repo_requested", form.CanCreateOrgRepo))
 	_, err := assignTeamPermissionUnits(team, string(form.Permission), form.Units, form.UnitsMap)
 	if err != nil {
 		ctx.APIErrorAuto(err)
@@ -235,6 +254,7 @@ func CreateTeam(ctx *context.APIContext) {
 		return
 	}
 
+	logTeamAfter(ctx, span, team.ID)
 	apiTeam, err := convert.ToTeam(ctx, team, true)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -267,6 +287,8 @@ func EditTeam(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Team"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_edit_team")
+	defer span.End()
 
 	form := web.GetForm[*api.EditTeamOption](ctx)
 	team := ctx.Org.Team
@@ -275,7 +297,17 @@ func EditTeam(ctx *context.APIContext) {
 		return
 	}
 
+	span.LogAPIAttrs(attribute.Int64("team_id", team.ID), attribute.Bool("team_is_owner_team", team.IsOwnerTeam()),
+		attribute.Int64("team_access_mode_before", int64(team.AccessMode)),
+		attribute.Bool("team_includes_all_repos_before", team.IncludesAllRepositories),
+		attribute.Bool("team_can_create_org_repo_before", team.CanCreateOrgRepo),
+		attribute.String("team_permission_requested", string(form.Permission)),
+		attribute.Int64("team_units_requested", int64(len(form.Units)+len(form.UnitsMap))))
+	if form.IncludesAllRepositories != nil {
+		span.LogAPIAttrs(attribute.Bool("team_includes_all_repos_requested", *form.IncludesAllRepositories))
+	}
 	if form.CanCreateOrgRepo != nil {
+		span.LogAPIAttrs(attribute.Bool("team_can_create_org_repo_requested", *form.CanCreateOrgRepo))
 		team.CanCreateOrgRepo = team.IsOwnerTeam() || *form.CanCreateOrgRepo
 	}
 
@@ -316,6 +348,7 @@ func EditTeam(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logTeamAfter(ctx, span, team.ID)
 
 	apiTeam, err := convert.ToTeam(ctx, team)
 	if err != nil {
@@ -342,11 +375,19 @@ func DeleteTeam(ctx *context.APIContext) {
 	//     description: team deleted
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete_team")
+	defer span.End()
 
+	span.LogAPIAttrs(attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Bool("team_is_owner_team", ctx.Org.Team.IsOwnerTeam()))
 	if err := org_service.DeleteTeam(ctx, ctx.Org.Team); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	_, err := organization.GetTeamByID(ctx, ctx.Org.Team.ID)
+	if err != nil && !organization.IsErrTeamNotExist(err) {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Bool("team_exists_after", err == nil))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -377,6 +418,8 @@ func GetTeamMembers(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetTeamMembers"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 	teamMembers, err := organization.GetTeamMembers(ctx, &organization.SearchMembersOptions{
@@ -422,6 +465,8 @@ func GetTeamMember(ctx *context.APIContext) {
 	//     "$ref": "#/responses/User"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetTeamMember"))
+	defer span.End()
 
 	u := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
@@ -465,19 +510,24 @@ func AddTeamMember(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_add_team_member")
+	defer span.End()
 
 	u := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Int64("user_id", u.ID), attribute.Int64("user_type", int64(u.Type)))
 	if err := org_service.AddTeamMember(ctx, ctx.Org.Team, u); err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {
+			span.Outcome("refused_blocked")
 			ctx.APIError(http.StatusForbidden, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	logTeamMemberAfter(ctx, span, u.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -505,16 +555,25 @@ func RemoveTeamMember(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_remove_team_member")
+	defer span.End()
 
 	u := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
 		return
+	}
+	span.LogAPIAttrs(attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Int64("user_id", u.ID), attribute.Bool("team_is_owner_team", ctx.Org.Team.IsOwnerTeam()))
+	if members, err := db.GetEngine(ctx).Where("team_id = ?", ctx.Org.Team.ID).Count(new(organization.TeamUser)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("team_members_before", members))
 	}
 
 	if err := org_service.RemoveTeamMember(ctx, ctx.Org.Team, u); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logTeamMemberAfter(ctx, span, u.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -545,6 +604,8 @@ func GetTeamRepos(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepositoryList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetTeamRepos"))
+	defer span.End()
 
 	team := ctx.Org.Team
 	listOptions := utils.GetListOptions(ctx)
@@ -617,6 +678,8 @@ func GetTeamRepo(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Repository"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetTeamRepo"))
+	defer span.End()
 
 	repo, permission := getRepositoryByParams(ctx)
 	if ctx.Written() {
@@ -651,6 +714,8 @@ func getRepositoryByParams(ctx *context.APIContext) (*repo_model.Repository, *ac
 		ctx.APIErrorAuto(err)
 		return nil, nil
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("repo_id", repo.ID), attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("team_id", ctx.Org.Team.ID), attribute.Int64("team_org_id", ctx.Org.Team.OrgID))
 	perm, err := access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
 	if err != nil {
 		ctx.APIErrorAuto(err)
@@ -660,8 +725,14 @@ func getRepositoryByParams(ctx *context.APIContext) (*repo_model.Repository, *ac
 }
 
 func canManageRepoCollaboratorTeam(ctx *context.APIContext, repo *repo_model.Repository, perm *access_model.Permission) bool {
+	attrs := []attribute.KeyValue{attribute.Int64("repo_access_mode", int64(perm.AccessMode))}
+	if err := repo.LoadOwner(ctx); err == nil {
+		attrs = append(attrs, attribute.Bool("org_repo_admin_change_team_access", repo.Owner.RepoAdminChangeTeamAccess))
+	}
+	utils.LogCurrentAPIAttrs(ctx, attrs...)
 	canChange := access_model.CanDoerManageOrgRepoCollaboratorTeam(ctx, repo, perm)
 	if !canChange {
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_manage")
 		ctx.APIError(http.StatusForbidden, "Must have permission to manage team repository access")
 		return false
 	}
@@ -699,6 +770,8 @@ func AddTeamRepository(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_add_team_repository")
+	defer span.End()
 
 	repo, perm := getRepositoryByParams(ctx)
 	if ctx.Written() {
@@ -711,6 +784,7 @@ func AddTeamRepository(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("team_has_repo_after", organization.HasTeamRepo(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, repo.ID)))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -747,6 +821,8 @@ func RemoveTeamRepository(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_remove_team_repository")
+	defer span.End()
 
 	repo, perm := getRepositoryByParams(ctx)
 	if ctx.Written() {
@@ -759,6 +835,7 @@ func RemoveTeamRepository(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("team_has_repo_after", organization.HasTeamRepo(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, repo.ID)))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -805,6 +882,8 @@ func SearchTeam(ctx *context.APIContext) {
 	//             "$ref": "#/definitions/Team"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.SearchTeam"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -829,6 +908,8 @@ func SearchTeam(ctx *context.APIContext) {
 		})
 		return
 	}
+
+	logTeamsListed(ctx, "org.SearchTeam", opts, teams, maxResults)
 
 	apiTeams, err := convert.ToTeams(ctx, teams, false)
 	if err != nil {
@@ -875,6 +956,8 @@ func ListTeamActivityFeeds(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ActivityFeedsList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListTeamActivityFeeds"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -896,4 +979,25 @@ func ListTeamActivityFeeds(ctx *context.APIContext) {
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, convert.ToActivities(ctx, feeds, ctx.Doer))
+}
+
+// logTeamAfter reads the team back as stored, beside what the request asked of it.
+func logTeamAfter(ctx *context.APIContext, span *utils.APISpan, teamID int64) {
+	t, err := organization.GetTeamByID(ctx, teamID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("team_id", t.ID), attribute.Int64("team_access_mode_after", int64(t.AccessMode)),
+		attribute.Bool("team_includes_all_repos_after", t.IncludesAllRepositories),
+		attribute.Bool("team_can_create_org_repo_after", t.CanCreateOrgRepo))
+}
+
+func logTeamMemberAfter(ctx *context.APIContext, span *utils.APISpan, userID int64) {
+	isMember, err := organization.IsTeamMember(ctx, ctx.Org.Team.OrgID, ctx.Org.Team.ID, userID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("team_member_after", isMember))
 }

@@ -12,6 +12,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/cron"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListCronTasks api for getting cron tasks
@@ -35,11 +37,15 @@ func ListCronTasks(ctx *context.APIContext) {
 	//     "$ref": "#/responses/CronList"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.ListCronTasks"))
+	defer span.End()
+
 	tasks := cron.ListTasks()
 	count := len(tasks)
 
 	listOpts := utils.GetListOptions(ctx)
 	tasks = util.PaginateSlice(tasks, listOpts.Page, listOpts.PageSize)
+	utils.LogListed(ctx, "admin.ListCronTasks", listOpts, len(tasks), int64(count))
 
 	res := make([]structs.Cron, len(tasks))
 	for i, task := range tasks {
@@ -74,11 +80,17 @@ func PostCronTask(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_admin_post_cron_task")
+	defer span.End()
+
+	span.LogAPIAttrs(attribute.String("cron_task_name_requested", ctx.PathParam("task")))
 	task := cron.GetTask(ctx.PathParam("task"))
 	if task == nil {
+		span.Outcome("refused_task_not_found")
 		ctx.APIErrorNotFound()
 		return
 	}
+	span.LogAPIAttrs(attribute.String("cron_task_name", task.Name))
 	task.Run()
 	log.Trace("Cron Task %s started by admin(%s)", task.Name, ctx.Doer.Name)
 

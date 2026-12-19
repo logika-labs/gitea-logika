@@ -30,8 +30,10 @@ func handleInvalidWorkflows(ctx context.Context, input *notifyInput, ref git.Ref
 	actionsConfig := input.Repo.MustGetUnit(ctx, unit.TypeActions).ActionsConfig()
 	for entryName, parseErr := range invalid {
 		if actionsConfig.IsWorkflowDisabled(entryName) {
+			logWorkflowSkip(ctx, entryName, string(input.Event), input.Repo.ID, false, "skipped_disabled")
 			continue
 		}
+		logWorkflowSkip(ctx, entryName, string(input.Event), input.Repo.ID, false, "run_invalid")
 		insertInvalidWorkflowRun(ctx, &actions_model.ActionRun{
 			Title: commit.MessageTitle(), RepoID: input.Repo.ID, Repo: input.Repo, OwnerID: input.Repo.OwnerID,
 			WorkflowID: entryName, TriggerUserID: input.Doer.ID, TriggerUser: input.Doer, Ref: ref.String(),

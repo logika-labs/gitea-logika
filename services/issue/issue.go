@@ -5,6 +5,7 @@ package issue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	activities_model "gitea.dev/models/activities"
@@ -22,15 +23,51 @@ import (
 	"gitea.dev/modules/storage"
 	"gitea.dev/modules/util"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // NewIssue creates new issue with labels for repository.
-func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_model.Issue, labelIDs []int64, uuids []string, assigneeIDs, projectIDs []int64) error {
+func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_model.Issue, labelIDs []int64, uuids []string, assigneeIDs, projectIDs []int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", issue.PosterID),
+		attribute.Bool("is_pull", issue.IsPull),
+		attribute.Int("labels_requested", len(labelIDs)),
+		attribute.Int("attachments_requested", len(uuids)),
+		attribute.Int("assignees_requested", len(assigneeIDs)),
+		attribute.Int("projects_requested", len(projectIDs)),
+		attribute.Int64("milestone_id", issue.MilestoneID),
+	))
+	outcome := "failed"
+	assigneesMissing := 0
+	defer func() {
+		if err == nil {
+			outcome = "done"
+			span.SetAttributes(
+				attribute.Int64("issue_id", issue.ID),
+				attribute.Int64("issue_index", issue.Index),
+				attribute.Int64("labels_after", countRows(ctx, "issue_label", "issue_id = ?", issue.ID)),
+				attribute.Int64("assignees_after", countRows(ctx, "issue_assignees", "issue_id = ?", issue.ID)),
+				attribute.Int64("attachments_after", countRows(ctx, "attachment", "issue_id = ?", issue.ID)),
+				attribute.Int64("repo_num_issues_after", readInt(ctx, "repository", "num_issues", repo.ID)),
+				attribute.Int64("repo_issues_counted_after", countRows(ctx, "issue", "repo_id = ? AND is_pull = ?", repo.ID, false)),
+			)
+		} else if outcome == "failed" && (errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrPermissionDenied) || errors.Is(err, util.ErrInvalidArgument)) {
+			outcome = "refused_invalid_input" // e.g. a project id that doesn't exist or isn't reachable: answered 4xx
+		} else if outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int("assignees_missing", assigneesMissing))
+		span.End()
+	}()
 	if err := issue.LoadPoster(ctx); err != nil {
 		return err
 	}
 
 	if user_model.IsUserBlockedBy(ctx, issue.Poster, repo.OwnerID) || user_model.IsUserBlockedBy(ctx, issue.Poster, assigneeIDs...) {
+		outcome = "refused_blocked"
 		return user_model.ErrBlockedUser
 	}
 
@@ -44,6 +81,10 @@ func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_mo
 			assignee, err := user_model.GetUserByID(ctx, assigneeID)
 			if err != nil {
 				log.Error("GetUserByID: %v", err)
+				if !user_model.IsErrUserNotExist(err) {
+					failSpan(span, err)
+				}
+				assigneesMissing++
 				continue
 			}
 			assignees[assigneeID] = assignee
@@ -87,22 +128,40 @@ func NewIssue(ctx context.Context, repo *repo_model.Repository, issue *issues_mo
 }
 
 // ChangeTitle changes the title of this issue, as the given user.
-func ChangeTitle(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, title string) error {
+func ChangeTitle(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, title string) (err error) {
 	oldTitle := issue.Title
+	ctx, span := tracer.Start(ctx, "issue_edit", trace.WithAttributes(
+		attribute.String("issue_edit_field", "title"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("is_pull", issue.IsPull),
+		attribute.Bool("issue_title_unchanged", oldTitle == title),
+		attribute.Bool("issue_title_wip_before", issues_model.HasWorkInProgressPrefix(oldTitle)),
+		attribute.Bool("issue_title_wip_after", issues_model.HasWorkInProgressPrefix(title)),
+	))
+	codeOwnerReviewChecked := false
+	outcome := ""
+	defer func() {
+		if outcome == "" {
+			outcome = writeOutcome(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Bool("code_owner_review_checked", codeOwnerReviewChecked))
+		span.End()
+	}()
 	issue.Title = title
 
 	if oldTitle == title {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
 	if err := issue.LoadRepo(ctx); err != nil {
 		return err
 	}
+	span.SetAttributes(blockAttrs(ctx, doer, issue.PosterID, issue.Repo.OwnerID)...)
 
-	if user_model.IsUserBlockedBy(ctx, doer, issue.PosterID, issue.Repo.OwnerID) {
-		if !access_model.IsUserRepoAdmin(ctx, issue.Repo, doer) {
-			return user_model.ErrBlockedUser
-		}
+	if err := refusedIfBlocked(ctx, span, doer, issue.PosterID, issue.Repo); err != nil {
+		return err
 	}
 
 	if err := issues_model.ChangeIssueTitle(ctx, issue, doer, oldTitle); err != nil {
@@ -116,9 +175,11 @@ func ChangeTitle(ctx context.Context, issue *issues_model.Issue, doer *user_mode
 		}
 
 		var err error
+		codeOwnerReviewChecked = true
 		reviewNotifiers, err = PullRequestCodeOwnersReview(ctx, issue.PullRequest)
 		if err != nil {
 			log.Error("PullRequestCodeOwnersReview: %v", err)
+			failSpan(span, err)
 		}
 	}
 
@@ -150,7 +211,30 @@ func ChangeIssueRef(ctx context.Context, issue *issues_model.Issue, doer *user_m
 }
 
 // DeleteIssue deletes an issue
-func DeleteIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Issue) error {
+func DeleteIssue(ctx context.Context, doer *user_model.User, issue *issues_model.Issue) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_delete", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("is_pull", issue.IsPull),
+		attribute.Bool("issue_is_closed_before", issue.IsClosed),
+		attribute.Int64("comments_before", countRows(ctx, "comment", "issue_id = ?", issue.ID)),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		} else {
+			span.SetAttributes(
+				attribute.Int64("issue_rows_after", countRows(ctx, "issue", "id = ?", issue.ID)),
+				attribute.Int64("comments_left", countRows(ctx, "comment", "issue_id = ?", issue.ID)),
+				attribute.Int64("attachments_left", countRows(ctx, "attachment", "issue_id = ?", issue.ID)),
+				attribute.Int64("pull_rows_left", countRows(ctx, "pull_request", "issue_id = ?", issue.ID)),
+				attribute.Int64("repo_num_issues_after", readInt(ctx, "repository", util.Iif(issue.IsPull, "num_pulls", "num_issues"), issue.RepoID)),
+				attribute.Int64("repo_issues_counted_after", countRows(ctx, "issue", "repo_id = ? AND is_pull = ?", issue.RepoID, issue.IsPull)),
+			)
+		}
+		span.End()
+	}()
 	// load issue before deleting it
 	if err := issue.LoadAttributes(ctx); err != nil {
 		return err
@@ -257,13 +341,26 @@ func deleteIssue(ctx context.Context, issue *issues_model.Issue) ([]string, erro
 }
 
 // DeleteOrphanedIssues delete issues without a repo
-func DeleteOrphanedIssues(ctx context.Context) error {
+func DeleteOrphanedIssues(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_orphans_delete", trace.WithAttributes(
+		attribute.Int64("orphan_issues_before", countOrphanIssues(ctx)),
+	))
+	defer func() {
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int64("orphan_issues_left", countOrphanIssues(ctx)))
+		span.End()
+	}()
 	var attachmentPaths []string
-	err := db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		repoIDs, err := issues_model.GetOrphanedIssueRepoIDs(ctx)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int("orphan_repos_found", len(repoIDs)))
 		for i := range repoIDs {
 			paths, err := DeleteIssuesByRepoID(ctx, repoIDs[i])
 			if err != nil {
@@ -286,6 +383,24 @@ func DeleteOrphanedIssues(ctx context.Context) error {
 
 // DeleteIssuesByRepoID deletes issues by repositories id
 func DeleteIssuesByRepoID(ctx context.Context, repoID int64) (attachmentPaths []string, err error) {
+	ctx, span := tracer.Start(ctx, "issue_repo_purge", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("issues_before", countRows(ctx, "issue", "repo_id = ?", repoID)),
+	))
+	deleted := 0
+	defer func() {
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("issues_deleted", deleted),
+			attribute.Int64("issues_left", countRows(ctx, "issue", "repo_id = ?", repoID)),
+		)
+		span.End()
+	}()
 	for {
 		issues := make([]*issues_model.Issue, 0, db.DefaultMaxInSize)
 		if err := db.GetEngine(ctx).
@@ -306,6 +421,7 @@ func DeleteIssuesByRepoID(ctx context.Context, repoID int64) (attachmentPaths []
 			}
 
 			attachmentPaths = append(attachmentPaths, issueAttachPaths...)
+			deleted++
 		}
 	}
 

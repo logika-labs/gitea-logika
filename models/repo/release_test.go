@@ -8,6 +8,7 @@ import (
 
 	"gitea.dev/models/db"
 	"gitea.dev/models/unittest"
+	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 
 	"github.com/stretchr/testify/assert"
@@ -101,4 +102,20 @@ func TestAddReleaseAttachmentsRejectsRecentZeroRepoID(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Zero(t, attach.ReleaseID)
 	assert.Zero(t, attach.RepoID)
+}
+
+func TestReleaseRecordWrites(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+
+	rel := unittest.AssertExistsAndLoadBean(t, &Release{ID: 1})
+	rel.NumCommits = 7
+	assert.NoError(t, UpdateReleaseNumCommits(t.Context(), rel))
+	rel.IsPrerelease = !rel.IsPrerelease
+	assert.NoError(t, UpdateRelease(t.Context(), rel))
+	assert.Equal(t, rel.IsPrerelease, unittest.AssertExistsAndLoadBean(t, &Release{ID: 1}).IsPrerelease)
+
+	assert.NoError(t, UpdateReleasesMigrationsByType(t.Context(), structs.GithubService, "1", 2))
+
+	assert.NoError(t, DeleteRepoReleases(t.Context(), rel.RepoID))
+	unittest.AssertNotExistsBean(t, &Release{RepoID: rel.RepoID})
 }

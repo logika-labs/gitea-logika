@@ -4,21 +4,60 @@
 package packages
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
+	org_model "gitea.dev/models/organization"
 	packages_model "gitea.dev/models/packages"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/templates"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	cargo_service "gitea.dev/services/packages/cargo"
 	container_service "gitea.dev/services/packages/container"
+
+	"go.opentelemetry.io/otel/attribute"
 )
+
+// startPackageSettingsOp opens the owner-level package settings write, with who acts on whose packages.
+func startPackageSettingsOp(ctx *context.Context, action string, owner *user_model.User) *webop.Op {
+	op := webop.StartWebOp(ctx, "web_package_settings_write",
+		attribute.String("package_settings_action", action),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("owner_id", owner.ID),
+		attribute.Bool("owner_is_org", owner.IsOrganization()),
+	)
+	if owner.IsOrganization() {
+		if isOwner, err := org_model.IsOrganizationOwner(ctx, owner.ID, ctx.Doer.ID); err != nil {
+			op.Error(err)
+		} else {
+			op.SetWebAttrs(attribute.Bool("actor_is_org_owner", isOwner))
+		}
+	}
+	return op
+}
+
+func setStoredRuleAttrs(ctx *context.Context, op *webop.Op, id int64) {
+	stored, err := packages_model.GetCleanupRuleByID(ctx, id)
+	if err != nil {
+		op.Error(err)
+		return
+	}
+	op.SetWebAttrs(
+		attribute.Int64("rule_keep_count_after", int64(stored.KeepCount)),
+		attribute.Int64("rule_remove_days_after", int64(stored.RemoveDays)),
+		attribute.Bool("rule_enabled_after", stored.Enabled),
+		attribute.Int64("cleanup_rule_owner_id", stored.OwnerID),
+	)
+}
 
 func SetPackagesContext(ctx *context.Context, owner *user_model.User) {
 	pcrs, err := packages_model.GetCleanupRulesByOwner(ctx, owner.ID)
@@ -35,7 +74,7 @@ func SetRuleAddContext(ctx *context.Context) {
 }
 
 func SetRuleEditContext(ctx *context.Context, owner *user_model.User) {
-	pcr := getCleanupRuleByContext(ctx, owner)
+	pcr := getCleanupRuleByContext(ctx, owner, nil)
 	if pcr == nil {
 		return
 	}
@@ -54,31 +93,43 @@ func setRuleEditContext(ctx *context.Context, pcr *packages_model.PackageCleanup
 }
 
 func PerformRuleAddPost(ctx *context.Context, owner *user_model.User, redirectURL string, template templates.TplName) {
-	performRuleEditPost(ctx, owner, nil, redirectURL, template)
+	op := startPackageSettingsOp(ctx, "rule_add", owner)
+	defer op.End()
+	performRuleEditPost(ctx, op, owner, nil, redirectURL, template)
 }
 
 func PerformRuleEditPost(ctx *context.Context, owner *user_model.User, redirectURL string, template templates.TplName) {
-	pcr := getCleanupRuleByContext(ctx, owner)
+	form := web.GetForm[*forms.PackageCleanupRuleForm](ctx)
+	op := startPackageSettingsOp(ctx, util.Iif(form.Action == "remove", "rule_remove", "rule_edit"), owner)
+	defer op.End()
+	pcr := getCleanupRuleByContext(ctx, owner, op)
 	if pcr == nil {
 		return
 	}
 
-	form := web.GetForm[*forms.PackageCleanupRuleForm](ctx)
-
 	if form.Action == "remove" {
 		if err := packages_model.DeleteCleanupRuleByID(ctx, pcr.ID); err != nil {
+			op.Fail(err)
 			ctx.ServerError("DeleteCleanupRuleByID", err)
 			return
 		}
+		if _, err := packages_model.GetCleanupRuleByID(ctx, pcr.ID); err == nil {
+			op.SetWebAttrs(attribute.Bool("cleanup_rule_exists_after", true))
+		} else if errors.Is(err, packages_model.ErrPackageCleanupRuleNotExist) {
+			op.SetWebAttrs(attribute.Bool("cleanup_rule_exists_after", false))
+		} else {
+			op.Error(err)
+		}
+		op.Outcome("done")
 
 		ctx.Flash.Success(ctx.Tr("packages.owner.settings.cleanuprules.success.delete"))
 		ctx.Redirect(redirectURL)
 	} else {
-		performRuleEditPost(ctx, owner, pcr, redirectURL, template)
+		performRuleEditPost(ctx, op, owner, pcr, redirectURL, template)
 	}
 }
 
-func performRuleEditPost(ctx *context.Context, owner *user_model.User, pcr *packages_model.PackageCleanupRule, redirectURL string, template templates.TplName) {
+func performRuleEditPost(ctx *context.Context, op *webop.Op, owner *user_model.User, pcr *packages_model.PackageCleanupRule, redirectURL string, template templates.TplName) {
 	isEditRule := pcr != nil
 
 	if pcr == nil {
@@ -94,47 +145,63 @@ func performRuleEditPost(ctx *context.Context, owner *user_model.User, pcr *pack
 	pcr.RemoveDays = form.RemoveDays
 	pcr.RemovePattern = form.RemovePattern
 	pcr.MatchFullName = form.MatchFullName
+	op.SetWebAttrs(
+		attribute.Int64("rule_keep_count_requested", int64(form.KeepCount)),
+		attribute.Int64("rule_remove_days_requested", int64(form.RemoveDays)),
+		attribute.Bool("rule_enabled_requested", form.Enabled),
+	)
 
 	ctx.Data["IsEditRule"] = isEditRule
 	ctx.Data["CleanupRule"] = pcr
 	ctx.Data["AvailableTypes"] = packages_model.TypeList
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, template)
 		return
 	}
 
 	if isEditRule {
 		if err := packages_model.UpdateCleanupRule(ctx, pcr); err != nil {
+			op.Fail(err)
 			ctx.ServerError("UpdateCleanupRule", err)
 			return
 		}
 	} else {
 		pcr.Type = packages_model.Type(form.Type)
+		op.SetWebAttrs(attribute.String("package_type", form.Type))
 
 		if has, err := packages_model.HasOwnerCleanupRuleForPackageType(ctx, owner.ID, pcr.Type); err != nil {
+			op.Fail(err)
 			ctx.ServerError("HasOwnerCleanupRuleForPackageType", err)
 			return
 		} else if has {
+			op.SetWebAttrs(attribute.Bool("cleanup_rule_for_type_exists_before", true))
+			op.Outcome("refused_type_exists")
 			ctx.Data["Err_Type"] = true
 			ctx.Flash.Error(ctx.Tr("packages.owner.settings.cleanuprules.type.already_exists"), true)
 			ctx.HTML(http.StatusOK, template)
 			return
 		}
+		op.SetWebAttrs(attribute.Bool("cleanup_rule_for_type_exists_before", false))
 
 		var err error
 		if pcr, err = packages_model.InsertCleanupRule(ctx, pcr); err != nil {
+			op.Fail(err)
 			ctx.ServerError("InsertCleanupRule", err)
 			return
 		}
+		op.SetWebAttrs(attribute.Int64("cleanup_rule_id", pcr.ID))
 	}
+	setStoredRuleAttrs(ctx, op, pcr.ID)
+	op.Outcome("done")
 
 	ctx.Flash.Success(ctx.Tr("packages.owner.settings.cleanuprules.success.update"))
 	ctx.Redirect(fmt.Sprintf("%s/rules/%d", redirectURL, pcr.ID))
 }
 
 func SetRulePreviewContext(ctx *context.Context, owner *user_model.User) {
-	pcr := getCleanupRuleByContext(ctx, owner)
+	pcr := getCleanupRuleByContext(ctx, owner, nil)
 	if pcr == nil {
 		return
 	}
@@ -206,47 +273,71 @@ func SetRulePreviewContext(ctx *context.Context, owner *user_model.User) {
 	ctx.Data["VersionsToRemove"] = versionsToRemove
 }
 
-func getCleanupRuleByContext(ctx *context.Context, owner *user_model.User) *packages_model.PackageCleanupRule {
+// getCleanupRuleByContext logs on op, when given, the rule it found and whose it is.
+func getCleanupRuleByContext(ctx *context.Context, owner *user_model.User, op *webop.Op) *packages_model.PackageCleanupRule {
 	id := ctx.FormInt64("id")
 	if id == 0 {
 		id = ctx.PathParamInt64("id")
+	}
+	if op != nil {
+		op.SetWebAttrs(attribute.Int64("cleanup_rule_id", id))
 	}
 
 	pcr, err := packages_model.GetCleanupRuleByID(ctx, id)
 	if err != nil {
 		if err == packages_model.ErrPackageCleanupRuleNotExist {
+			if op != nil {
+				op.Outcome("refused_not_found")
+			}
 			ctx.NotFound(err)
 		} else {
+			if op != nil {
+				op.Fail(err)
+			}
 			ctx.ServerError("GetCleanupRuleByID", err)
 		}
 		return nil
+	}
+	if op != nil {
+		op.SetWebAttrs(attribute.Int64("cleanup_rule_owner_id", pcr.OwnerID))
 	}
 
 	if pcr != nil && pcr.OwnerID == owner.ID {
 		return pcr
 	}
 
+	if op != nil {
+		op.Outcome("refused_not_owned")
+	}
 	ctx.NotFound(fmt.Errorf("PackageCleanupRule[%v] not associated to owner %v", id, owner))
 
 	return nil
 }
 
 func InitializeCargoIndex(ctx *context.Context, owner *user_model.User) {
+	op := startPackageSettingsOp(ctx, "cargo_init", owner)
+	defer op.End()
 	err := cargo_service.InitializeIndexRepository(ctx, owner, owner)
 	if err != nil {
+		op.Fail(err)
 		log.Error("InitializeIndexRepository failed: %v", err)
 		ctx.Flash.Error(ctx.Tr("packages.owner.settings.cargo.initialize.error", err))
 	} else {
+		op.Outcome("done")
 		ctx.Flash.Success(ctx.Tr("packages.owner.settings.cargo.initialize.success"))
 	}
 }
 
 func RebuildCargoIndex(ctx *context.Context, owner *user_model.User) {
+	op := startPackageSettingsOp(ctx, "cargo_rebuild", owner)
+	defer op.End()
 	err := cargo_service.RebuildIndex(ctx, owner, owner)
 	if err != nil {
+		op.Fail(err)
 		log.Error("RebuildIndex failed: %v", err)
 		ctx.Flash.Error(ctx.Tr("packages.owner.settings.cargo.rebuild.error", err))
 	} else {
+		op.Outcome("done")
 		ctx.Flash.Success(ctx.Tr("packages.owner.settings.cargo.rebuild.success"))
 	}
 }

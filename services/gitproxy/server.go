@@ -31,8 +31,14 @@ import (
 	"gitea.dev/modules/setting"
 
 	"github.com/Azure/go-ntlmssp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/proxy"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/gitproxy")
 
 const (
 	proxyURLEnv  = "GITEA_GIT_PROXY" // tells this binary it runs as git's GIT_PROXY_COMMAND
@@ -69,7 +75,13 @@ func newServer(p *policy.Policy, auth string, proxyTLS *tls.Config) *server {
 		Transport:     transport,
 		FlushInterval: -1,
 		BufferPool:    copyBuffers{},
-		ErrorHandler:  func(w http.ResponseWriter, _ *http.Request, err error) { writeUpstreamError(w, err) },
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if sw, ok := w.(*statusWriter); ok {
+				sw.upstreamFailed = true
+			}
+			logUpstreamError(r.Context(), err)
+			writeUpstreamError(w, err)
+		},
 	}
 	return s
 }
@@ -179,23 +191,72 @@ func basicAuth(user *url.Userinfo) string {
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Proxy-Authorization")), []byte(s.auth)) != 1 {
+	mode := "invalid"
+	switch {
+	case r.Method == http.MethodConnect:
+		mode = "connect"
+	case r.URL.Scheme == "http" && r.URL.Host != "":
+		mode = "http"
+	}
+	authOK := subtle.ConstantTimeCompare([]byte(r.Header.Get("Proxy-Authorization")), []byte(s.auth)) == 1
+	ctx, span := tracer.Start(r.Context(), "gitproxy_request", trace.WithAttributes(
+		attribute.String("gitproxy_mode", mode),
+		attribute.String("gitproxy_target_host", r.URL.Hostname()),
+		attribute.Bool("gitproxy_auth_ok", authOK),
+		attribute.Bool("gitproxy_direct", r.Header.Get(directHeader) != ""),
+		attribute.Bool("gitproxy_local_target", isLocalHost(r.URL.Hostname())),
+	))
+	defer span.End()
+	r = r.WithContext(ctx)
+	if !authOK {
+		span.SetAttributes(attribute.String("outcome", "refused_auth"))
 		w.Header().Set("Proxy-Authenticate", `Basic realm="gitea egress proxy"`)
 		http.Error(w, "egress: proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
-	switch {
-	case r.Method == http.MethodConnect:
+	switch mode {
+	case "connect":
 		s.handleConnect(w, r)
-	case r.URL.Scheme == "http" && r.URL.Host != "":
-		s.reverseProxy.ServeHTTP(w, r)
+	case "http":
+		sw := &statusWriter{ResponseWriter: w}
+		s.reverseProxy.ServeHTTP(sw, r)
+		span.SetAttributes(attribute.Int64("http_status", int64(sw.status)))
+		if !sw.upstreamFailed {
+			span.SetAttributes(attribute.String("outcome", "proxied"))
+		}
 	default:
+		span.SetAttributes(attribute.String("outcome", "refused_bad_request"))
 		http.Error(w, "egress: CONNECT or an absolute http URI required", http.StatusBadRequest)
 	}
 }
 
+// statusWriter keeps the status the reverse proxy answered, upstream's or its own error's
+type statusWriter struct {
+	http.ResponseWriter
+	status         int
+	upstreamFailed bool
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	span := trace.SpanFromContext(r.Context())
 	if host, _, err := net.SplitHostPort(r.URL.Host); err != nil || host == "" {
+		span.SetAttributes(attribute.String("outcome", "refused_bad_request"))
 		http.Error(w, "egress: invalid CONNECT target", http.StatusBadRequest)
 		return
 	}
@@ -203,25 +264,38 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	dial := s.dialUpstream
 	if r.Header.Get(directHeader) != "" {
-		dial = func(ctx context.Context, target string) (net.Conn, error) { return s.dial(ctx, "tcp", target) }
+		dial = func(ctx context.Context, target string) (net.Conn, error) {
+			span.SetAttributes(attribute.String("gitproxy_upstream", "direct"))
+			return s.dial(ctx, "tcp", target)
+		}
 	}
 	upstream, err := dial(ctx, r.URL.Host)
 	if err != nil {
+		logUpstreamError(r.Context(), err)
 		writeUpstreamError(w, err)
 		return
 	}
 	client, buffered, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		_ = upstream.Close()
+		span.SetAttributes(attribute.String("outcome", "failed"))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		http.Error(w, "egress: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		_ = client.Close()
 		_ = upstream.Close()
+		span.SetAttributes(attribute.String("outcome", "aborted"))
 		return
 	}
-	relay(withBuffered(client, buffered.Reader), upstream)
+	up, down := relay(withBuffered(client, buffered.Reader), upstream)
+	span.SetAttributes(
+		attribute.String("outcome", "tunneled"),
+		attribute.Int64("gitproxy_bytes_up", up),
+		attribute.Int64("gitproxy_bytes_down", down),
+	)
 }
 
 // upstreamProxy selects the operator's proxy for req, local targets are dialed directly as they would name the proxy's own host
@@ -229,6 +303,11 @@ func (s *server) upstreamProxy(req *http.Request) (proxyURL *url.URL, err error)
 	if !isLocalHost(req.URL.Hostname()) {
 		proxyURL, err = s.policy.Proxy(req)
 	}
+	upstream := "direct"
+	if proxyURL != nil {
+		upstream = "proxy_" + proxyURL.Scheme
+	}
+	trace.SpanFromContext(req.Context()).SetAttributes(attribute.String("gitproxy_upstream", upstream))
 	return proxyURL, err
 }
 
@@ -242,7 +321,7 @@ func isLocalHost(host string) bool {
 }
 
 func (s *server) dialUpstream(ctx context.Context, target string) (net.Conn, error) {
-	proxyURL, err := s.upstreamProxy(&http.Request{URL: &url.URL{Scheme: "https", Host: strings.TrimSuffix(target, ":443")}})
+	proxyURL, err := s.upstreamProxy((&http.Request{URL: &url.URL{Scheme: "https", Host: strings.TrimSuffix(target, ":443")}}).WithContext(ctx))
 	switch {
 	case err != nil:
 		return nil, err
@@ -353,6 +432,20 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 	}
 }
 
+// logUpstreamError sets the outcome writeUpstreamError answers; a remote unreachable or denied is not an error of Gitea's
+func logUpstreamError(ctx context.Context, err error) {
+	span := trace.SpanFromContext(ctx)
+	var netErr net.Error
+	switch {
+	case errors.Is(err, policy.ErrDenied):
+		span.SetAttributes(attribute.String("outcome", "refused_policy"))
+	case errors.As(err, &netErr) && netErr.Timeout():
+		span.SetAttributes(attribute.String("outcome", "failed_upstream_timeout"))
+	default:
+		span.SetAttributes(attribute.String("outcome", "failed_upstream"))
+	}
+}
+
 // bufferedConn reads the bytes a handshake left buffered before the rest of the connection
 type bufferedConn struct {
 	net.Conn
@@ -374,18 +467,19 @@ func withBuffered(conn net.Conn, r *bufio.Reader) net.Conn {
 }
 
 // relay copies both ways and passes each end of stream on, the git:// protocol needs the half-close
-func relay(client, upstream net.Conn) {
+func relay(client, upstream net.Conn) (up, down int64) {
 	done := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(upstream, client)
+		up, _ = io.Copy(upstream, client)
 		closeWrite(upstream)
 		close(done)
 	}()
-	_, _ = io.Copy(client, upstream)
+	down, _ = io.Copy(client, upstream)
 	closeWrite(client)
 	<-done
 	_ = client.Close()
 	_ = upstream.Close()
+	return up, down
 }
 
 func closeWrite(conn net.Conn) {

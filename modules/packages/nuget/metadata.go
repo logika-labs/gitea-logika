@@ -6,6 +6,7 @@ package nuget
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -13,11 +14,17 @@ import (
 	"regexp"
 	"strings"
 
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/nuget")
 
 var (
 	// ErrMissingNuspecFile indicates a missing Nuspec file
@@ -136,8 +143,21 @@ type nuspecPackage struct {
 	} `xml:"metadata"`
 }
 
-// ParsePackageMetaData parses the metadata of a Nuget package file
-func ParsePackageMetaData(r io.ReaderAt, size int64) (*Package, error) {
+// ParsePackageMetaData parses the metadata of an uploaded package
+func ParsePackageMetaData(r io.ReaderAt, size int64) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "nuget")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.ID, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackageMetaData(r, size)
+}
+
+// doParsePackageMetaData parses the metadata of a Nuget package file
+func doParsePackageMetaData(r io.ReaderAt, size int64) (*Package, error) {
 	archive, err := zip.NewReader(r, size)
 	if err != nil {
 		return nil, util.NewInvalidArgumentErrorf("unable to parse package meta: %v", err)

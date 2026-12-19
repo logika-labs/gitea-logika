@@ -6,10 +6,14 @@ package repo
 import (
 	"net/http"
 
+	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // PinIssue pins a issue
@@ -41,6 +45,9 @@ func PinIssue(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_pin_issue")
+	defer span.End()
+
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
@@ -52,12 +59,15 @@ func PinIssue(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logActorRepoAccess(ctx)
+	logIssuePin(ctx, issue, false)
 
 	err = issues_model.PinIssue(ctx, issue, ctx.Doer)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logIssuePin(ctx, issue, true)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -91,6 +101,9 @@ func UnpinIssue(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_unpin_issue")
+	defer span.End()
+
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
@@ -102,12 +115,15 @@ func UnpinIssue(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logActorRepoAccess(ctx)
+	logIssuePin(ctx, issue, false)
 
 	err = issues_model.UnpinIssue(ctx, issue, ctx.Doer)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logIssuePin(ctx, issue, true)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -147,18 +163,42 @@ func MoveIssuePin(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_move_issue_pin")
+	defer span.End()
+
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
 		return
 	}
 
+	logActorRepoAccess(ctx)
+	logIssuePin(ctx, issue, false)
+	span.LogAPIAttrs(attribute.Int64("pin_order_requested", int64(ctx.PathParamInt("position"))))
 	err := issues_model.MovePin(ctx, issue, ctx.PathParamInt("position"))
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logIssuePin(ctx, issue, true)
 
 	ctx.Status(http.StatusNoContent)
+}
+
+// logIssuePin logs the issue's stored pin, read apart from the pin change.
+func logIssuePin(ctx *context.APIContext, issue *issues_model.Issue, after bool) {
+	var order int64
+	pin, err := issues_model.GetIssuePin(ctx, issue)
+	if err == nil {
+		order = int64(pin.PinOrder)
+	} else if !db.IsErrNotExist(err) {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	if after {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Bool("issue_pinned_after", order > 0), attribute.Int64("pin_order_after", order))
+	} else {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Bool("issue_pinned_before", order > 0), attribute.Int64("pin_order_before", order))
+	}
 }
 
 // ListPinnedIssues returns a list of all pinned Issues
@@ -184,6 +224,9 @@ func ListPinnedIssues(ctx *context.APIContext) {
 	//     "$ref": "#/responses/IssueList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListPinnedIssues"))
+	defer span.End()
+
 	issues, err := issues_model.GetPinnedIssues(ctx, ctx.Repo.Repository.ID, false)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -216,6 +259,9 @@ func ListPinnedPullRequests(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PullRequestList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListPinnedPullRequests"))
+	defer span.End()
+
 	issues, err := issues_model.GetPinnedIssues(ctx, ctx.Repo.Repository.ID, true)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -273,6 +319,9 @@ func AreNewIssuePinsAllowed(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepoNewIssuePinsAllowed"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.AreNewIssuePinsAllowed"))
+	defer span.End()
+
 	pinsAllowed := api.NewIssuePinsAllowed{}
 	var err error
 

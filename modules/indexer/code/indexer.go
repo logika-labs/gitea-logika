@@ -5,6 +5,8 @@ package code
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"runtime/pprof"
 	"slices"
@@ -24,7 +26,14 @@ import (
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/indexer/code")
 
 var (
 	indexerQueue *queue.WorkerPoolQueue[*internal.IndexerData]
@@ -39,9 +48,22 @@ func init() {
 	globalIndexer.Store(&dummyIndexer)
 }
 
-func index(ctx context.Context, indexer internal.Indexer, repoID int64) error {
+func index(ctx context.Context, indexer internal.Indexer, repoID int64) (err error) {
+	outcome := "failed"
+	ctx, span := tracer.Start(ctx, "code_indexer.repo", trace.WithAttributes(attribute.Int64("repo_id", repoID)))
+	defer func() {
+		if err != nil {
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	repo, err := repo_model.GetRepositoryByID(ctx, repoID)
 	if repo_model.IsErrRepoNotExist(err) {
+		outcome = "removed_repo_gone"
 		return indexer.Delete(ctx, repoID)
 	}
 	if err != nil {
@@ -53,24 +75,34 @@ func index(ctx context.Context, indexer internal.Indexer, repoID int64) error {
 	if len(repoTypes) == 0 {
 		repoTypes = []string{"sources"}
 	}
+	span.SetAttributes(
+		attribute.StringSlice("code_index_repo_types", repoTypes),
+		attribute.Bool("repo_is_fork", repo.IsFork),
+		attribute.Bool("repo_is_mirror", repo.IsMirror),
+		attribute.Bool("repo_is_template", repo.IsTemplate),
+	)
 
 	// skip forks from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "forks") && repo.IsFork {
+		outcome = "skipped_fork"
 		return nil
 	}
 
 	// skip mirrors from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "mirrors") && repo.IsMirror {
+		outcome = "skipped_mirror"
 		return nil
 	}
 
 	// skip templates from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "templates") && repo.IsTemplate {
+		outcome = "skipped_template"
 		return nil
 	}
 
 	// skip regular repos from being indexed if unit is not present
 	if !slices.Contains(repoTypes, "sources") && !repo.IsFork && !repo.IsMirror && !repo.IsTemplate {
+		outcome = "skipped_source"
 		return nil
 	}
 
@@ -84,18 +116,28 @@ func index(ctx context.Context, indexer internal.Indexer, repoID int64) error {
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.String("index_commit_after", sha))
 	changes, err := getRepoChanges(ctx, repo, gitRepo, sha)
 	if err != nil {
 		return err
 	} else if changes == nil {
+		outcome = "skipped_no_changes"
 		return nil
 	}
+	span.SetAttributes(
+		attribute.Int64("code_index_files_updated", int64(len(changes.Updates))),
+		attribute.Int64("code_index_files_removed", int64(len(changes.RemovedFilenames))),
+	)
 
 	if err := indexer.Index(ctx, repo, sha, changes); err != nil {
 		return err
 	}
 
-	return repo_model.UpdateIndexerStatus(ctx, repo, repo_model.RepoIndexerTypeCode, sha)
+	if err := repo_model.UpdateIndexerStatus(ctx, repo, repo_model.RepoIndexerTypeCode, sha); err != nil {
+		return err
+	}
+	outcome = "indexed"
+	return nil
 }
 
 // Init initialize the repo indexer
@@ -126,14 +168,35 @@ func Init() {
 	switch setting.Indexer.RepoType {
 	case "bleve", "elasticsearch":
 		handler := func(items ...*internal.IndexerData) (unhandled []*internal.IndexerData) {
+			var done int64
+			var errs []error
+			batchCtx, span := tracer.Start(ctx, "code_indexer", trace.WithNewRoot(), trace.WithAttributes(
+				attribute.String("index_backend", setting.Indexer.RepoType),
+				attribute.Int64("index_batch_items", int64(len(items))),
+			))
+			defer func() {
+				span.SetAttributes(
+					attribute.Int64("index_batch_done", done),
+					attribute.Int64("index_batch_failed", int64(len(errs))),
+				)
+				if err := errors.Join(errs...); err != nil {
+					span.RecordError(err)
+					span.SetStatus(codes.Error, err.Error())
+				}
+				span.End()
+			}()
+
 			indexer := *globalIndexer.Load()
 			for _, indexerData := range items {
 				log.Trace("IndexerData Process Repo: %d", indexerData.RepoID)
-				if err := index(ctx, indexer, indexerData.RepoID); err != nil {
+				if err := index(batchCtx, indexer, indexerData.RepoID); err != nil {
+					errs = append(errs, fmt.Errorf("repo %d: %w", indexerData.RepoID, err))
 					if !setting.IsInTesting {
 						log.Error("Codes indexer handler: index error for repo %v: %v", indexerData.RepoID, err)
 					}
+					continue
 				}
+				done++
 			}
 			return nil // do not re-queue the failed items, otherwise some broken repo will block the queue
 		}

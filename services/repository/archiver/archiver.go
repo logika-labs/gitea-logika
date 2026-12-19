@@ -26,6 +26,11 @@ import (
 	"gitea.dev/modules/storage"
 	"gitea.dev/modules/util"
 	gitea_context "gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ArchiveRequest defines the parameters of an archive request, which notably
@@ -175,19 +180,62 @@ func (aReq *ArchiveRequest) Stream(ctx context.Context, w io.Writer) error {
 // anything.  In all cases, the caller should be examining the *ArchiveRequest
 // being returned for completion, as it may be different than the one they passed
 // in.
-func doArchive(ctx context.Context, r *ArchiveRequest) (*repo_model.RepoArchiver, error) {
+var tracer = otel.Tracer("gitea.dev/services/repository/archiver")
+
+func failSpan(span trace.Span, err error) {
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+}
+
+func countRows(ctx context.Context, table, cond string, args ...any) int64 {
+	n, err := db.GetEngine(ctx).Table(table).Where(cond, args...).Count()
+	if err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+		return -1
+	}
+	return n
+}
+
+func doArchive(ctx context.Context, r *ArchiveRequest) (_ *repo_model.RepoArchiver, err error) {
+	ctx, span := tracer.Start(ctx, "repo_archive", trace.WithAttributes(
+		attribute.Int64("repo_id", r.Repo.ID),
+		attribute.String("archive_type", r.Type.String()),
+		attribute.String("commit_sha", r.CommitID),
+	))
+	outcome := "failed"
+	var archiver *repo_model.RepoArchiver
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if archiver != nil && outcome != "skipped_generating" {
+			_, statErr := storage.RepoArchives.Stat(archiver.RelativePath())
+			span.SetAttributes(
+				attribute.Int("archive_status_after", int(readArchiverStatus(ctx, archiver.ID))),
+				attribute.Bool("archive_file_exists_after", statErr == nil),
+			)
+		}
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	ctx, _, finished := process.GetManager().AddContext(ctx, fmt.Sprintf("ArchiveRequest[%s]: %s", r.Repo.FullName(), r.GetArchiveName()))
 	defer finished()
 
-	archiver, err := repo_model.GetRepoArchiver(ctx, r.Repo.ID, r.Type, r.CommitID)
+	archiver, err = repo_model.GetRepoArchiver(ctx, r.Repo.ID, r.Type, r.CommitID)
 	if err != nil {
 		return nil, err
 	}
+	statusFound := -1
+	if archiver != nil {
+		statusFound = int(archiver.Status)
+	}
+	span.SetAttributes(attribute.Int("archive_status_found", statusFound))
 
 	if archiver != nil {
 		// FIXME: If another process are generating it, we think it's not ready and just return
 		// Or we should wait until the archive generated.
 		if archiver.Status == repo_model.ArchiverGenerating {
+			outcome = "skipped_generating"
 			return nil, nil //nolint:nilnil // return nil because the archive is still being generated
 		}
 	} else {
@@ -211,6 +259,7 @@ func doArchive(ctx context.Context, r *ArchiveRequest) (*repo_model.RepoArchiver
 				return nil, err
 			}
 		}
+		outcome = "done_existing"
 		return archiver, nil
 	}
 
@@ -256,7 +305,17 @@ func doArchive(ctx context.Context, r *ArchiveRequest) (*repo_model.RepoArchiver
 		}
 	}
 
+	outcome = "done_generated"
 	return archiver, nil
+}
+
+func readArchiverStatus(ctx context.Context, id int64) int64 {
+	var st int64
+	if _, err := db.GetEngine(ctx).Table("repo_archiver").Where("id=?", id).Cols("status").Get(&st); err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+		return -1
+	}
+	return st
 }
 
 var archiverQueue *queue.WorkerPoolQueue[*archiveQueueItem]
@@ -266,16 +325,26 @@ func Init(ctx context.Context) error {
 	handler := func(items ...*archiveQueueItem) []*archiveQueueItem {
 		for _, item := range items {
 			log.Trace("ArchiverData Process: %#v", item)
-			archiveReq, err := item.toArchiveRequest(ctx)
+			jobCtx, span := tracer.Start(ctx, "repo_archive_job", trace.WithNewRoot(), trace.WithAttributes(
+				attribute.Int64("repo_id", item.RepoID),
+				attribute.String("archive_type", item.Type.String()),
+				attribute.String("commit_sha", item.CommitID),
+				attribute.Int("archive_paths_requested", len(item.Paths)),
+			))
+			archiveReq, err := item.toArchiveRequest(jobCtx)
 			if err != nil {
 				log.Error("Archive repo %d: %v", item.RepoID, err)
+				failSpan(span, err)
+				span.End()
 				continue
 			}
-			if archiver, err := doArchive(ctx, archiveReq); err != nil {
+			if archiver, err := doArchive(jobCtx, archiveReq); err != nil {
 				log.Error("Archive %v failed: %v", archiveReq, err)
+				failSpan(span, err)
 			} else {
 				log.Trace("ArchiverData Success: %#v", archiver)
 			}
+			span.End()
 		}
 		return nil
 	}
@@ -309,13 +378,25 @@ func deleteOldRepoArchiver(ctx context.Context, archiver *repo_model.RepoArchive
 	p := archiver.RelativePath()
 	if err := storage.RepoArchives.Delete(p); err != nil {
 		log.Error("delete repo archive file failed: %v", err)
+		failSpan(trace.SpanFromContext(ctx), err)
 	}
 	return nil
 }
 
 // DeleteOldRepositoryArchives deletes old repository archives.
-func DeleteOldRepositoryArchives(ctx context.Context, olderThan time.Duration) error {
+func DeleteOldRepositoryArchives(ctx context.Context, olderThan time.Duration) (err error) {
 	log.Trace("Doing: ArchiveCleanup")
+	ctx, span := tracer.Start(ctx, "repo_archive_cleanup", trace.WithAttributes(attribute.Int64("older_than_seconds", int64(olderThan.Seconds()))))
+	deleted := 0
+	defer func() {
+		span.SetAttributes(attribute.Int("archives_deleted", deleted))
+		if err != nil {
+			failSpan(span, err)
+		} else {
+			span.SetAttributes(attribute.Int64("archives_older_left", countRows(ctx, "repo_archiver", "created_unix < ?", time.Now().Add(-olderThan).Unix())))
+		}
+		span.End()
+	}()
 
 	for {
 		archivers, err := db.Find[repo_model.RepoArchiver](ctx, repo_model.FindRepoArchiversOption{
@@ -334,6 +415,7 @@ func DeleteOldRepositoryArchives(ctx context.Context, olderThan time.Duration) e
 			if err := deleteOldRepoArchiver(ctx, archiver); err != nil {
 				return err
 			}
+			deleted++
 		}
 		if len(archivers) < 100 {
 			break
@@ -345,14 +427,37 @@ func DeleteOldRepositoryArchives(ctx context.Context, olderThan time.Duration) e
 }
 
 // DeleteRepositoryArchives deletes all repositories' archives.
-func DeleteRepositoryArchives(ctx context.Context) error {
+func DeleteRepositoryArchives(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_archive_delete_all")
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.Int64("archives_left", countRows(ctx, "repo_archiver", "1=1")))
+		span.End()
+	}()
 	if err := repo_model.DeleteAllRepoArchives(ctx); err != nil {
 		return err
 	}
 	return storage.Clean(storage.RepoArchives)
 }
 
-func ServeRepoArchive(ctx *gitea_context.Base, archiveReq *ArchiveRequest) error {
+func ServeRepoArchive(ctx *gitea_context.Base, archiveReq *ArchiveRequest) (err error) {
+	_, span := tracer.Start(ctx, "repo_archive_serve", trace.WithAttributes(
+		attribute.Int64("repo_id", archiveReq.Repo.ID),
+		attribute.String("archive_type", archiveReq.Type.String()),
+		attribute.String("commit_sha", archiveReq.CommitID),
+		attribute.Int("archive_paths_requested", len(archiveReq.Paths)),
+		attribute.Bool("stream_archives", setting.Repository.StreamArchives),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	// Add nix format link header so tarballs lock correctly:
 	// https://github.com/nixos/nix/blob/56763ff918eb308db23080e560ed2ea3e00c80a7/doc/manual/src/protocols/tarball-fetcher.md
 	ctx.Resp.Header().Add("Link", fmt.Sprintf(`<%s/archive/%s.%s?rev=%s>; rel="immutable"`,
@@ -367,6 +472,7 @@ func ServeRepoArchive(ctx *gitea_context.Base, archiveReq *ArchiveRequest) error
 		// Use weak ETag because the bytes also depend on the git version, compression level and repo config
 		etag := fmt.Sprintf(`W/"%s-%s-%t"`, archiveReq.CommitID, archiveReq.Type.String(), setting.Repository.PrefixArchiveFiles)
 		if len(archiveReq.Paths) == 0 && httpcache.HandleGenericETagPrivateCache(ctx.Req, ctx.Resp, etag, nil) {
+			outcome = "streamed_not_modified"
 			return nil
 		}
 		// the header must be set before starting streaming even an error would occur,
@@ -374,10 +480,14 @@ func ServeRepoArchive(ctx *gitea_context.Base, archiveReq *ArchiveRequest) error
 		httplib.ServeSetHeaders(ctx.Resp, httplib.ServeHeaderOptions{Filename: downloadName})
 		if err := archiveReq.Stream(ctx, ctx.Resp); err != nil && !ctx.Written() {
 			if gitcmd.IsStderr(err, gitcmd.StderrPathSpec) || gitcmd.IsStderr(err, gitcmd.StderrNotTreeObject) {
+				outcome = "refused_bad_path"
 				return util.NewInvalidArgumentErrorf("path doesn't exist or is invalid")
 			}
 			return fmt.Errorf("archive repo %s: failed to stream: %w", archiveReq.Repo.FullName(), err)
+		} else if err != nil && ctx.Err() == nil {
+			failSpan(span, err) // the client may have stopped reading; a cancelled request is not ours
 		}
+		outcome = "streamed"
 		return nil
 	}
 
@@ -391,6 +501,7 @@ func ServeRepoArchive(ctx *gitea_context.Base, archiveReq *ArchiveRequest) error
 		// If we have a signed url (S3, object storage), redirect to this directly.
 		u, err := storage.RepoArchives.ServeDirectURL(rPath, downloadName, ctx.Req.Method, nil)
 		if u != nil && err == nil {
+			outcome = "redirected"
 			ctx.Redirect(u.String())
 			return nil
 		}
@@ -406,5 +517,6 @@ func ServeRepoArchive(ctx *gitea_context.Base, archiveReq *ArchiveRequest) error
 		Filename:     downloadName,
 		LastModified: archiver.CreatedUnix.AsLocalTime(),
 	})
+	outcome = "served_file"
 	return nil
 }

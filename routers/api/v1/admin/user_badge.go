@@ -6,10 +6,15 @@ package admin
 import (
 	"net/http"
 
+	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/container"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListUserBadges lists all badges belonging to a user
@@ -30,6 +35,8 @@ func ListUserBadges(ctx *context.APIContext) {
 	//     "$ref": "#/responses/BadgeList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.ListUserBadges"))
+	defer span.End()
 
 	badges, maxResults, err := user_model.GetUserBadges(ctx, ctx.ContextUser)
 	if err != nil {
@@ -37,6 +44,7 @@ func ListUserBadges(ctx *context.APIContext) {
 		return
 	}
 
+	utils.LogListed(ctx, "admin.ListUserBadges", db.ListOptions{}, len(badges), maxResults, attribute.Int64("user_id", ctx.ContextUser.ID))
 	ctx.SetTotalCountHeader(maxResults)
 	ctx.JSON(http.StatusOK, &badges)
 }
@@ -65,14 +73,18 @@ func AddUserBadges(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_admin_add_user_badges")
+	defer span.End()
 
 	form := web.GetForm[*api.UserBadgeOption](ctx)
 	badges := prepareBadgesForReplaceOrAdd(*form)
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Int64("badges_requested", int64(len(container.SetOf(form.BadgeSlugs...)))))
 
 	if err := user_model.AddUserBadges(ctx, ctx.ContextUser, badges); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logBadgesHeld(ctx, span, form.BadgeSlugs)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -101,14 +113,18 @@ func DeleteUserBadges(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_delete_user_badges")
+	defer span.End()
 
 	form := web.GetForm[*api.UserBadgeOption](ctx)
 	badges := prepareBadgesForReplaceOrAdd(*form)
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Int64("badges_requested", int64(len(container.SetOf(form.BadgeSlugs...)))))
 
 	if err := user_model.RemoveUserBadges(ctx, ctx.ContextUser, badges); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logBadgesHeld(ctx, span, form.BadgeSlugs)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -121,4 +137,21 @@ func prepareBadgesForReplaceOrAdd(form api.UserBadgeOption) []*user_model.Badge 
 		}
 	}
 	return badges
+}
+
+// logBadgesHeld counts, apart from the write, how many of the named badges the user holds afterwards.
+func logBadgesHeld(ctx *context.APIContext, span *utils.APISpan, slugs []string) {
+	held, _, err := user_model.GetUserBadges(ctx, ctx.ContextUser)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	named := container.SetOf(slugs...)
+	count := 0
+	for _, b := range held {
+		if named.Contains(b.Slug) {
+			count++
+		}
+	}
+	span.LogAPIAttrs(attribute.Int64("user_badges_requested_held_after", int64(count)))
 }

@@ -19,6 +19,8 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	secret_service "gitea.dev/services/secrets"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListActionsSecrets list an organization's actions secrets
@@ -47,6 +49,8 @@ func (Action) ListActionsSecrets(ctx *context.APIContext) {
 	//     "$ref": "#/responses/SecretList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListActionsSecrets"))
+	defer span.End()
 
 	opts := &secret_model.FindSecretsOptions{
 		OwnerID:     ctx.Org.Organization.ID,
@@ -59,6 +63,13 @@ func (Action) ListActionsSecrets(ctx *context.APIContext) {
 		return
 	}
 
+	foreign := 0
+	for _, v := range secrets {
+		if v.OwnerID != ctx.Org.Organization.ID || v.RepoID != 0 {
+			foreign++
+		}
+	}
+	utils.LogListed(ctx, "org.ListActionsSecrets", opts.ListOptions, len(secrets), count, attribute.Int64("listed_foreign", int64(foreign)))
 	apiSecrets := make([]*api.Secret, len(secrets))
 	for k, v := range secrets {
 		apiSecrets[k] = &api.Secret{
@@ -106,13 +117,27 @@ func (Action) CreateOrUpdateSecret(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_create_or_update_secret")
+	defer span.End()
 
 	opt := web.GetForm[*api.CreateOrUpdateSecretOption](ctx)
 
+	before, err := countOrgSecrets(ctx, ctx.PathParam("secretname"))
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("secret_existed_before", before > 0))
 	s, created, err := secret_service.CreateOrUpdateSecret(ctx, ctx.Org.Organization.ID, 0, ctx.PathParam("secretname"), opt.Data, opt.Description)
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	span.LogAPIAttrs(attribute.Int64("secret_owner_id_after", s.OwnerID), attribute.Int64("secret_repo_id_after", s.RepoID), attribute.Bool("secret_created", created))
+	if after, err := countOrgSecrets(ctx, ctx.PathParam("secretname")); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("secrets_with_name_after", after))
 	}
 
 	actions := audit.SecretUpdate
@@ -155,11 +180,25 @@ func (Action) DeleteSecret(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete_secret")
+	defer span.End()
 
+	before, err := countOrgSecrets(ctx, ctx.PathParam("secretname"))
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("secret_existed_before", before > 0))
 	s, err := secret_service.DeleteSecretByName(ctx, ctx.Org.Organization.ID, 0, ctx.PathParam("secretname"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	span.LogAPIAttrs(attribute.Int64("secret_owner_id_after", s.OwnerID), attribute.Int64("secret_repo_id_after", s.RepoID))
+	if left, err := countOrgSecrets(ctx, ctx.PathParam("secretname")); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("secret_rows_left", left))
 	}
 
 	audit.RecordScoped(ctx, ctx.Org.Organization.AsUser(), nil, audit.SecretRemove, "secret", s.Name)
@@ -184,8 +223,11 @@ func (Action) CreateRegistrationToken(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/RegistrationToken"
+	span := utils.StartAPISpan(ctx, "api_org_create_registration_token")
+	defer span.End()
 
 	shared.GetRegistrationToken(ctx, ctx.Org.Organization.ID, 0)
+	utils.LogRunnerToken(ctx, ctx.Org.Organization.ID, 0)
 }
 
 // ListVariables list org-level variables
@@ -216,6 +258,8 @@ func (Action) ListVariables(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListVariables"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 	vars, count, err := db.FindAndCount[actions_model.ActionVariable](ctx, &actions_model.FindVariablesOpts{
@@ -227,6 +271,13 @@ func (Action) ListVariables(ctx *context.APIContext) {
 		return
 	}
 
+	foreign := 0
+	for _, v := range vars {
+		if v.OwnerID != ctx.Org.Organization.ID || v.RepoID != 0 {
+			foreign++
+		}
+	}
+	utils.LogListed(ctx, "org.ListVariables", listOptions, len(vars), count, attribute.Int64("listed_foreign", int64(foreign)))
 	variables := make([]*api.ActionVariable, len(vars))
 	for i, v := range vars {
 		variables[i] = &api.ActionVariable{
@@ -267,6 +318,8 @@ func (Action) GetVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetVariable"))
+	defer span.End()
 
 	v, err := actions_service.GetVariable(ctx, actions_model.FindVariablesOpts{
 		OwnerID: ctx.Org.Organization.ID,
@@ -317,10 +370,23 @@ func (Action) DeleteVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete_variable")
+	defer span.End()
 
+	before, err := countOrgVariables(ctx, ctx.PathParam("variablename"))
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("variable_exists_before", before > 0))
 	if err := actions_service.DeleteVariableByName(ctx, ctx.Org.Organization.ID, 0, ctx.PathParam("variablename")); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if left, err := countOrgVariables(ctx, ctx.PathParam("variablename")); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("variable_rows_left", left))
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -359,6 +425,8 @@ func (Action) CreateVariable(ctx *context.APIContext) {
 	//     description: variable name already exists.
 	//   "500":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_org_create_variable")
+	defer span.End()
 
 	opt := web.GetForm[*api.CreateVariableOption](ctx)
 
@@ -373,14 +441,27 @@ func (Action) CreateVariable(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	before, err := countOrgVariables(ctx, variableName)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("variable_exists_before", before > 0))
 	if v != nil && v.ID > 0 {
 		ctx.APIError(http.StatusConflict, "variable name already exists")
 		return
 	}
 
-	if _, err := actions_service.CreateVariable(ctx, ownerID, 0, variableName, opt.Value, opt.Description); err != nil {
+	createdVar, err := actions_service.CreateVariable(ctx, ownerID, 0, variableName, opt.Value, opt.Description)
+	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	span.LogAPIAttrs(attribute.Int64("variable_owner_id_after", createdVar.OwnerID), attribute.Int64("variable_repo_id_after", createdVar.RepoID))
+	if after, err := countOrgVariables(ctx, variableName); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("variables_with_name_after", after))
 	}
 
 	ctx.Status(http.StatusCreated)
@@ -419,6 +500,8 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_update_variable")
+	defer span.End()
 
 	opt := web.GetForm[*api.UpdateVariableOption](ctx)
 
@@ -434,6 +517,7 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 	if opt.Name == "" {
 		opt.Name = ctx.PathParam("variablename")
 	}
+	span.LogAPIAttrs(attribute.Int64("variable_id", v.ID), attribute.String("variable_name_requested", opt.Name))
 
 	v.Name = opt.Name
 	v.Data = opt.Value
@@ -442,6 +526,14 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 	if _, err := actions_service.UpdateVariableNameData(ctx, v); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if stored, has, err := db.GetByID[actions_model.ActionVariable](ctx, v.ID); err != nil {
+		span.Fail(err)
+	} else if !has {
+		span.Fail(util.NewNotExistErrorf("variable %d is gone after its update", v.ID))
+	} else {
+		span.LogAPIAttrs(attribute.Int64("variable_owner_id_after", stored.OwnerID), attribute.Int64("variable_repo_id_after", stored.RepoID),
+			attribute.String("variable_name_after", stored.Name))
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -472,6 +564,9 @@ func (Action) ListRunners(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListRunners"))
+	defer span.End()
+
 	shared.ListRunners(ctx, ctx.Org.Organization.ID, 0)
 }
 
@@ -500,6 +595,9 @@ func (Action) GetRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetRunner"))
+	defer span.End()
+
 	shared.GetRunner(ctx, ctx.Org.Organization.ID, 0, ctx.PathParamInt64("runner_id"))
 }
 
@@ -528,7 +626,12 @@ func (Action) DeleteRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete_runner")
+	defer span.End()
+
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_before")
 	shared.DeleteRunner(ctx, ctx.Org.Organization.ID, 0, ctx.PathParamInt64("runner_id"))
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_after")
 }
 
 // UpdateRunner update an org-level runner
@@ -564,7 +667,13 @@ func (Action) UpdateRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_update_runner")
+	defer span.End()
+
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_before")
+	utils.LogRunnerDisabledRequested(ctx)
 	shared.UpdateRunner(ctx, ctx.Org.Organization.ID, 0, ctx.PathParamInt64("runner_id"))
+	utils.LogRunner(ctx, ctx.PathParamInt64("runner_id"), "_after")
 }
 
 func (Action) ListWorkflowJobs(ctx *context.APIContext) {
@@ -599,6 +708,9 @@ func (Action) ListWorkflowJobs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListWorkflowJobs"))
+	defer span.End()
+
 	shared.ListJobs(ctx, ctx.Org.Organization.ID, 0, 0, nil)
 }
 
@@ -654,6 +766,9 @@ func (Action) ListWorkflowRuns(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListWorkflowRuns"))
+	defer span.End()
+
 	shared.ListRuns(ctx, ctx.Org.Organization.ID, 0, "")
 }
 

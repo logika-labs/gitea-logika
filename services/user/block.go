@@ -12,6 +12,9 @@ import (
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func CanBlockUser(ctx context.Context, doer, blocker, blockee *user_model.User) bool {
@@ -66,16 +69,21 @@ func CanUnblockUser(ctx context.Context, doer, blocker, blockee *user_model.User
 	return true
 }
 
-func BlockUser(ctx context.Context, doer, blocker, blockee *user_model.User, note string) error {
+func BlockUser(ctx context.Context, doer, blocker, blockee *user_model.User, note string) (err error) {
+	ctx, span := startBlockSpan(ctx, "user_block", doer, blocker, blockee)
+	outcome := "failed"
+	defer func() { endBlockSpan(ctx, span, outcome, err, blocker, blockee) }()
 	if blockee.IsOrganization() {
+		outcome = "refused_org_blockee"
 		return user_model.ErrBlockOrganization
 	}
 
 	if !CanBlockUser(ctx, doer, blocker, blockee) {
+		outcome = "refused_cannot_block"
 		return user_model.ErrCanNotBlock
 	}
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		// unfollow each other
 		if err := user_model.UnfollowUser(ctx, blocker.ID, blockee.ID); err != nil {
 			return err
@@ -130,6 +138,54 @@ func BlockUser(ctx context.Context, doer, blocker, blockee *user_model.User, not
 			Note:      note,
 		})
 	})
+	if err == nil {
+		outcome = "blocked"
+	}
+	return err
+}
+
+// startBlockSpan logs who blocks whom and the authority CanBlockUser and CanUnblockUser read.
+func startBlockSpan(ctx context.Context, name string, doer, blocker, blockee *user_model.User) (context.Context, trace.Span) {
+	attrs := []attribute.KeyValue{
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Int64("blocker_id", blocker.ID),
+		attribute.Int64("blockee_id", blockee.ID),
+		attribute.Bool("blocker_is_org", blocker.IsOrganization()),
+		attribute.Bool("blockee_is_org", blockee.IsOrganization()),
+		attribute.Bool("block_exists_before", user_model.HasBlocking(ctx, blockee.ID, blocker.ID)),
+	}
+	if blocker.IsOrganization() {
+		org := org_model.OrgFromUser(blocker)
+		isOwner, _ := org.IsOwnedBy(ctx, doer.ID)
+		isMember, _ := org.IsOrgMember(ctx, blockee.ID)
+		attrs = append(attrs, attribute.Bool("actor_is_org_owner", isOwner), attribute.Bool("blockee_is_org_member", isMember))
+	}
+	switch name {
+	case "user_block":
+		return tracer.Start(ctx, "user_block", trace.WithAttributes(attrs...))
+	default:
+		return tracer.Start(ctx, "user_unblock", trace.WithAttributes(attrs...))
+	}
+}
+
+func endBlockSpan(ctx context.Context, span trace.Span, outcome string, err error, blocker, blockee *user_model.User) {
+	if outcome == "blocked" || outcome == "unblocked" {
+		follows, _ := db.GetEngine(ctx).Where("(user_id = ? AND follow_id = ?) OR (user_id = ? AND follow_id = ?)", blocker.ID, blockee.ID, blockee.ID, blocker.ID).Count(new(user_model.Follow))
+		collaborations, _ := db.GetEngine(ctx).Table("collaboration").Join("INNER", "repository", "repository.id = collaboration.repo_id").
+			Where("(repository.owner_id = ? AND collaboration.user_id = ?) OR (repository.owner_id = ? AND collaboration.user_id = ?)", blocker.ID, blockee.ID, blockee.ID, blocker.ID).
+			Count()
+		span.SetAttributes(
+			attribute.Bool("block_exists_after", user_model.HasBlocking(ctx, blockee.ID, blocker.ID)),
+			attribute.Int64("follows_left", follows),
+			attribute.Int64("block_collaborations_left", collaborations),
+		)
+	}
+	span.SetAttributes(attribute.String("outcome", outcome))
+	if outcome != "failed" {
+		err = nil
+	}
+	endSpan(span, err)
 }
 
 func unstarRepos(ctx context.Context, starrer, repoOwner *user_model.User) error {
@@ -279,16 +335,21 @@ func removeCollaborations(ctx context.Context, repoOwner, collaborator *user_mod
 	}
 }
 
-func UnblockUser(ctx context.Context, doer, blocker, blockee *user_model.User) error {
+func UnblockUser(ctx context.Context, doer, blocker, blockee *user_model.User) (err error) {
+	ctx, span := startBlockSpan(ctx, "user_unblock", doer, blocker, blockee)
+	outcome := "failed"
+	defer func() { endBlockSpan(ctx, span, outcome, err, blocker, blockee) }()
 	if blockee.IsOrganization() {
+		outcome = "refused_org_blockee"
 		return user_model.ErrBlockOrganization
 	}
 
 	if !CanUnblockUser(ctx, doer, blocker, blockee) {
+		outcome = "refused_cannot_unblock"
 		return user_model.ErrCanNotUnblock
 	}
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		block, err := user_model.GetBlocking(ctx, blocker.ID, blockee.ID)
 		if err != nil {
 			return err
@@ -299,4 +360,8 @@ func UnblockUser(ctx context.Context, doer, blocker, blockee *user_model.User) e
 		}
 		return nil
 	})
+	if err == nil {
+		outcome = "unblocked"
+	}
+	return err
 }

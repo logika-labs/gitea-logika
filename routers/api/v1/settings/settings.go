@@ -8,7 +8,10 @@ import (
 
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetGeneralUISettings returns instance's global settings for ui
@@ -21,6 +24,9 @@ func GetGeneralUISettings(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/GeneralUISettings"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "settings.GetGeneralUISettings"))
+	defer span.End()
+
 	ctx.JSON(http.StatusOK, api.GeneralUISettings{
 		DefaultTheme:     setting.UI.DefaultTheme,
 		AllowedReactions: setting.UI.Reactions,
@@ -38,6 +44,9 @@ func GetGeneralAPISettings(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/GeneralAPISettings"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "settings.GetGeneralAPISettings"))
+	defer span.End()
+
 	ctx.JSON(http.StatusOK, api.GeneralAPISettings{
 		MaxResponseItems:       setting.API.MaxResponseItems,
 		DefaultPagingNum:       setting.API.DefaultPagingNum,
@@ -57,6 +66,9 @@ func GetGeneralRepoSettings(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/GeneralRepoSettings"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "settings.GetGeneralRepoSettings"))
+	defer span.End()
+
 	ctx.JSON(http.StatusOK, api.GeneralRepoSettings{
 		MirrorsDisabled:      !setting.Mirror.Enabled,
 		HTTPGitDisabled:      setting.Repository.DisableHTTPGit,
@@ -77,6 +89,9 @@ func GetGeneralAttachmentSettings(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/GeneralAttachmentSettings"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "settings.GetGeneralAttachmentSettings"))
+	defer span.End()
+
 	ctx.JSON(http.StatusOK, api.GeneralAttachmentSettings{
 		Enabled:      setting.Attachment.Enabled,
 		AllowedTypes: setting.Attachment.AllowedTypes,

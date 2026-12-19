@@ -123,7 +123,7 @@ func (c *HTTPClient) Upload(ctx context.Context, objects []Pointer, callback Upl
 }
 
 // performOperation takes a slice of LFS object pointers, batches them, and performs the upload/download operations concurrently in each batch
-func (c *HTTPClient) performOperation(ctx context.Context, ref string, objects []Pointer, dc DownloadCallback, uc UploadCallback) error {
+func (c *HTTPClient) performOperation(ctx context.Context, ref string, objects []Pointer, dc DownloadCallback, uc UploadCallback) (err error) {
 	if len(objects) == 0 {
 		return nil
 	}
@@ -133,10 +133,14 @@ func (c *HTTPClient) performOperation(ctx context.Context, ref string, objects [
 		operation = "upload"
 	}
 
+	ctx, op := startClientOperation(ctx, "http", operation, len(objects))
+	defer func() { op.end(err) }()
+
 	result, err := c.batch(ctx, operation, ref, objects)
 	if err != nil {
 		return err
 	}
+	op.returned = int64(len(result.Objects))
 
 	transferAdapter, ok := c.transfers[result.Transfer]
 	if !ok {

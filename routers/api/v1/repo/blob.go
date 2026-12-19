@@ -6,8 +6,11 @@ package repo
 import (
 	"net/http"
 
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	files_service "gitea.dev/services/repository/files"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetBlob get the blob of a repository file.
@@ -40,6 +43,8 @@ func GetBlob(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetBlob"))
+	defer span.End()
 
 	sha := ctx.PathParam("sha")
 	if len(sha) == 0 {

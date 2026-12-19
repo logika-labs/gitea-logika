@@ -22,11 +22,14 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/utils"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	pull_service "gitea.dev/services/pull"
 	release_service "gitea.dev/services/release"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -35,6 +38,9 @@ const (
 
 // Branches render repository branch page
 func Branches(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "branches", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["Title"] = "Branches"
 	ctx.Data["AllowsPulls"] = ctx.Repo.Repository.AllowsPulls(ctx)
 	ctx.Data["IsWriter"] = ctx.Repo.Permission.CanWrite(unit.TypeCode)
@@ -87,42 +93,63 @@ func Branches(ctx *context.Context) {
 }
 
 func DeleteBranchPost(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "delete_branch")
+	defer span.End()
+
 	branchName := ctx.FormString("name")
+	span.Span.SetAttributes(attribute.String("branch_name", branchName), attribute.String("repo_default_branch", ctx.Repo.Repository.DefaultBranch))
 	err := repo_service.DeleteBranch(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.GitRepo, branchName)
+	logBranchExistsAfter(ctx, branchName)
 	switch {
 	case err == nil:
 		ctx.Flash.Success(ctx.Tr("repo.branch.deletion_success", branchName))
 		ctx.JSONRedirect("")
 	case git.IsErrBranchNotExist(err):
+		span.Refuse("branch_not_found")
 		ctx.JSONError(ctx.Tr("repo.branch.deletion_failed", branchName))
 	case errors.Is(err, repo_service.ErrBranchIsDefault):
+		span.Refuse("default_branch")
 		ctx.JSONError(ctx.Tr("repo.branch.default_deletion_failed", branchName))
 	case errors.Is(err, git_model.ErrBranchIsProtected):
+		span.Refuse("protected_branch")
 		ctx.JSONError(ctx.Tr("repo.branch.protected_deletion_failed", branchName))
 	default:
+		span.Fail(err)
 		log.Error("DeleteBranch: %v", err)
 		ctx.JSONError(ctx.Tr("repo.branch.deletion_failed", branchName))
 	}
 }
 
 func RestoreBranchPost(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "branch_restore")
+	defer span.End()
+
 	branchID := ctx.FormInt64("branch_id")
+	span.Span.SetAttributes(attribute.Int64("branch_id", branchID))
 
 	deletedBranch, err := git_model.GetDeletedBranchByID(ctx, ctx.Repo.Repository.ID, branchID)
 	if err != nil {
+		if errorUnwrapsForUser(err) {
+			span.Refuse("branch_not_found")
+		} else {
+			span.Fail(err)
+		}
 		ctx.JSONErrorAuto(err)
 		return
 	}
+	span.Span.SetAttributes(attribute.String("branch_name", deletedBranch.Name), attribute.Int64("branch_repo_id", deletedBranch.RepoID))
 
 	if err := git.PushManaged(ctx, ctx.Repo.Repository, ctx.Repo.Repository, git.PushOptions{
 		Branch: fmt.Sprintf("%s:%s%s", deletedBranch.CommitID, git.BranchPrefix, deletedBranch.Name),
 		Env:    repo_module.PushingEnvironment(ctx.Doer, ctx.Repo.Repository),
 	}); err != nil {
 		if strings.Contains(err.Error(), "already exists") {
+			span.Refuse("branch_exists")
 			log.Debug("RestoreBranch: Can't restore branch '%s', since one with same name already exist", deletedBranch.Name)
 			ctx.JSONError(ctx.Tr("repo.branch.already_exists", deletedBranch.Name))
 			return
 		}
+		span.Fail(err)
 		log.Error("RestoreBranch: CreateBranch: %v", err)
 		ctx.JSONError(ctx.Tr("repo.branch.restore_failed", deletedBranch.Name))
 		return
@@ -141,8 +168,10 @@ func RestoreBranchPost(ctx *context.Context) {
 			RepoUserName: ctx.Repo.Owner.Name,
 			RepoName:     ctx.Repo.Repository.Name,
 		}); err != nil {
+		span.Fail(err)
 		log.Error("RestoreBranch: Update: %v", err)
 	}
+	logBranchExistsAfter(ctx, deletedBranch.Name)
 
 	ctx.Flash.Success(ctx.Tr("repo.branch.restore_success", deletedBranch.Name))
 	ctx.JSONRedirect("")
@@ -150,8 +179,13 @@ func RestoreBranchPost(ctx *context.Context) {
 
 // CreateBranch creates new branch in repository
 func CreateBranch(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "create_branch")
+	defer span.End()
+
 	form := web.GetForm[*forms.NewBranchForm](ctx)
+	span.Span.SetAttributes(attribute.String("branch_name", form.NewBranchName), attribute.Bool("create_tag_requested", form.CreateTag))
 	if !ctx.Repo.CanCreateBranch() {
+		span.Refuse("cannot_create_branch")
 		ctx.NotFound(nil)
 		return
 	}
@@ -176,6 +210,7 @@ func CreateBranch(ctx *context.Context) {
 		err = repo_service.CreateNewBranchFromCommit(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.GitRepo, ctx.Repo.CommitID, form.NewBranchName)
 	}
 	if err != nil {
+		span.Refuse("ref_not_created")
 		if release_service.IsErrProtectedTagName(err) {
 			ctx.Flash.Error(ctx.Tr("repo.release.tag_name_protected"))
 			ctx.Redirect(ctx.Repo.RepoLink + "/src/" + ctx.Repo.RefTypeNameSubURL())
@@ -219,6 +254,13 @@ func CreateBranch(ctx *context.Context) {
 		ctx.ServerError("CreateNewBranch", err)
 		return
 	}
+	if form.CreateTag {
+		has, err := repo_model.IsReleaseExist(ctx, ctx.Repo.Repository.ID, form.NewBranchName)
+		span.Fail(err)
+		span.Span.SetAttributes(attribute.Bool("ref_exists_after", has))
+	} else {
+		logBranchExistsAfter(ctx, form.NewBranchName)
+	}
 
 	if form.CreateTag {
 		ctx.Flash.Success(ctx.Tr("repo.tag.create_success", form.NewBranchName))
@@ -231,16 +273,23 @@ func CreateBranch(ctx *context.Context) {
 }
 
 func MergeUpstream(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "merge_upstream")
+	defer span.End()
+
 	branchName := ctx.FormString("branch")
+	span.Span.SetAttributes(attribute.String("branch_name", branchName))
 	_, err := repo_service.MergeUpstream(ctx, ctx.Doer, ctx.Repo.Repository, branchName, false)
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrPermissionDenied) {
+			span.Refuse("not_found_or_denied")
 			ctx.JSONErrorNotFound()
 			return
 		} else if pull_service.IsErrMergeConflicts(err) {
+			span.Refuse("merge_conflict")
 			ctx.JSONError(ctx.Tr("repo.pulls.merge_conflict"))
 			return
 		} else if pull_service.IsErrMergeUnrelatedHistories(err) {
+			span.Refuse("unrelated_histories")
 			ctx.JSONError(ctx.Tr("repo.pulls.unrelated_histories"))
 			return
 		}

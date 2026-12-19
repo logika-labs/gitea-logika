@@ -11,6 +11,8 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -112,14 +114,35 @@ func IsWatchingRepo(ctx context.Context, userID, repoID int64) bool {
 }
 
 func watchRepoByMode(ctx context.Context, watch *Watch, mode WatchMode) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_watch", trace.WithAttributes(
+		attribute.Int64("actor_id", watch.UserID),
+		attribute.Int64("repo_id", watch.RepoID),
+		attribute.Int64("watch_mode_before", int64(watch.Mode)),
+		attribute.Int64("watch_mode_requested", int64(mode)),
+		attribute.Int64("repo_num_watches_before", countSQL(ctx, "SELECT num_watches FROM `repository` WHERE id = ?", watch.RepoID)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("watch_mode_after", countSQL(ctx, "SELECT COALESCE(MAX(mode), 0) FROM `watch` WHERE user_id = ? AND repo_id = ?", watch.UserID, watch.RepoID)),
+				attribute.Int64("repo_num_watches_after", countSQL(ctx, "SELECT num_watches FROM `repository` WHERE id = ?", watch.RepoID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	if watch.UserID <= 0 {
+		outcome = "skipped_no_user"
 		return nil
 	}
 	if watch.Mode == mode {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 	if mode == WatchModeAuto && (watch.Mode == WatchModeDont || IsWatchModeWatching(watch.Mode)) {
 		// Don't auto watch if already watching or deliberately not watching
+		outcome = "skipped_auto_kept"
 		return nil
 	}
 
@@ -150,9 +173,12 @@ func watchRepoByMode(ctx context.Context, watch *Watch, mode WatchMode) (err err
 		return err
 	}
 	if repoWatchDelta != 0 {
-		_, err = db.GetEngine(ctx).Exec("UPDATE `repository` SET num_watches = num_watches + ? WHERE id = ?", repoWatchDelta, watch.RepoID)
+		if _, err = db.GetEngine(ctx).Exec("UPDATE `repository` SET num_watches = num_watches + ? WHERE id = ?", repoWatchDelta, watch.RepoID); err != nil {
+			return err
+		}
 	}
-	return err
+	outcome = "done"
+	return nil
 }
 
 // WatchRepoAuto watch or unwatch repository.
@@ -168,6 +194,15 @@ func WatchRepoAuto(ctx context.Context, doer *user_model.User, repo *Repository,
 	}
 
 	if user_model.IsUserBlockedBy(ctx, doer, repo.OwnerID) {
+		_, span := tracer.Start(ctx, "repo_watch", trace.WithAttributes(
+			attribute.Int64("actor_id", doer.ID),
+			attribute.Int64("repo_id", repo.ID),
+			attribute.Int64("owner_id", repo.OwnerID),
+			attribute.Int64("watch_mode_before", int64(watch.Mode)),
+			attribute.Int64("watch_mode_requested", int64(WatchModeNormal)),
+			attribute.Bool("actor_blocked_by_owner", true),
+		))
+		endSpan(span, "refused_blocked", user_model.ErrBlockedUser)
 		return user_model.ErrBlockedUser
 	}
 	if watch.Mode == WatchModeCustom { // keep the events the user picked
@@ -324,10 +359,30 @@ func WatchIfAuto(ctx context.Context, userID, repoID int64, isWrite bool) error 
 
 // ClearRepoWatches clears all watches for a repository and from the user that watched it.
 // Used when a repository is set to private.
-func ClearRepoWatches(ctx context.Context, repoID int64) error {
-	if _, err := db.Exec(ctx, "UPDATE `repository` SET num_watches = 0 WHERE id = ?", repoID); err != nil {
+func ClearRepoWatches(ctx context.Context, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_watches_clear", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("watch_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `watch` WHERE repo_id = ?", repoID)),
+		attribute.Int64("repo_num_watches_before", countSQL(ctx, "SELECT num_watches FROM `repository` WHERE id = ?", repoID)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("watch_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `watch` WHERE repo_id = ?", repoID)),
+				attribute.Int64("repo_num_watches_after", countSQL(ctx, "SELECT num_watches FROM `repository` WHERE id = ?", repoID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+
+	if _, err = db.Exec(ctx, "UPDATE `repository` SET num_watches = 0 WHERE id = ?", repoID); err != nil {
 		return err
 	}
 
-	return db.DeleteBeans(ctx, Watch{RepoID: repoID})
+	if err = db.DeleteBeans(ctx, Watch{RepoID: repoID}); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }

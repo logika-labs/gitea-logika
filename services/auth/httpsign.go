@@ -19,6 +19,8 @@ import (
 
 	"github.com/42wim/httpsig"
 	"golang.org/x/crypto/ssh"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Ensure the struct implements the interface.
@@ -53,6 +55,7 @@ func (h *HTTPSign) Verify(req *http.Request, w http.ResponseWriter, store DataSt
 	if len(req.Header.Get("X-Ssh-Certificate")) != 0 {
 		// Handle Signature signed by SSH certificates
 		if len(setting.SSH.TrustedUserCAKeys) == 0 {
+			noteAuth(store, attribute.String("auth_refusal", "httpsign_no_trusted_ca"))
 			return nil, nil //nolint:nilnil // the auth method is not applicable
 		}
 
@@ -60,6 +63,7 @@ func (h *HTTPSign) Verify(req *http.Request, w http.ResponseWriter, store DataSt
 		if err != nil {
 			log.Debug("VerifyCert on request from %s: failed: %v", req.RemoteAddr, err)
 			log.Warn("Failed authentication attempt from %s", req.RemoteAddr)
+			noteAuth(store, attribute.String("auth_refusal", "httpsign_cert_invalid"))
 			return nil, nil //nolint:nilnil // the auth method is not applicable
 		}
 	} else {
@@ -68,6 +72,7 @@ func (h *HTTPSign) Verify(req *http.Request, w http.ResponseWriter, store DataSt
 		if err != nil {
 			log.Debug("VerifyPubKey on request from %s: failed: %v", req.RemoteAddr, err)
 			log.Warn("Failed authentication attempt from %s", req.RemoteAddr)
+			noteAuth(store, attribute.String("auth_refusal", "httpsign_signature_invalid"))
 			return nil, nil //nolint:nilnil // the auth method is not applicable
 		}
 	}
@@ -78,6 +83,7 @@ func (h *HTTPSign) Verify(req *http.Request, w http.ResponseWriter, store DataSt
 		return nil, err
 	}
 	log.Trace("HTTP Sign: Logged in user %-v", u)
+	noteAuth(store, attribute.String("credential_kind", "httpsign"), attribute.Int64("public_key_owner_id", publicKey.OwnerID))
 
 	return u, nil
 }

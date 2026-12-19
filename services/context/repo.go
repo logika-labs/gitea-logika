@@ -34,9 +34,12 @@ import (
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+	"gitea.dev/modules/web/middleware"
 	asymkey_service "gitea.dev/services/asymkey"
 
 	"github.com/editorconfig/editorconfig-core-go/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // PullRequestContext contains context information for making a new pull request
@@ -135,9 +138,13 @@ func (r *Repository) GetObjectFormat() git.ObjectFormat {
 // RepoMustNotBeArchived checks if a repo is archived
 func RepoMustNotBeArchived() func(ctx *Context) {
 	return func(ctx *Context) {
+		span := startRepoUnitCheck(ctx, "not_archived")
 		if ctx.Repo.Repository.IsArchived {
+			endSpanByStatus(span, ctx.Base, "refused")
 			ctx.NotFound(errors.New(ctx.Locale.TrString("repo.archive.title")))
+			return
 		}
+		endSpanByStatus(span, ctx.Base, "allowed")
 	}
 }
 
@@ -160,7 +167,27 @@ type CommitFormOptions struct {
 	CanCreateBasePullRequest bool
 }
 
-func PrepareCommitFormOptions(ctx *Context, doer *user_model.User, targetRepo *repo_model.Repository, doerRepoPerm access_model.Permission, refName git.RefName) (*CommitFormOptions, error) {
+func PrepareCommitFormOptions(ctx *Context, doer *user_model.User, targetRepo *repo_model.Repository, doerRepoPerm access_model.Permission, refName git.RefName) (opts *CommitFormOptions, err error) {
+	_, span := tracer.Start(ctx, "repo_editor_commit_target", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.Int64("repo_id", targetRepo.ID),
+		attribute.Int64("code_access_mode", int64(doerRepoPerm.UnitAccessMode(unit_model.TypeCode))),
+	)...))
+	defer func() {
+		outcome := "failed"
+		if err == nil {
+			outcome = "need_fork"
+			if !opts.NeedFork {
+				span.SetAttributes(
+					attribute.Int64("editor_target_repo_id", opts.TargetRepo.ID),
+					attribute.Bool("editor_target_repo_can_content_change", opts.TargetRepo.CanContentChange()),
+					attribute.Bool("editor_will_sign", opts.WillSign),
+				)
+				outcome = util.Iif(opts.CanCommitToBranch, "commit_to_branch", util.Iif(opts.WillSubmitToFork, "submit_to_fork", "denied_to_branch"))
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, err)
+	}()
 	if !refName.IsBranch() {
 		// it shouldn't happen because middleware already checks
 		return nil, util.NewInvalidArgumentErrorf("ref %q is not a branch", refName)
@@ -169,7 +196,9 @@ func PrepareCommitFormOptions(ctx *Context, doer *user_model.User, targetRepo *r
 	originRepo := targetRepo
 	branchName := refName.ShortName()
 	// TODO: CanMaintainerWriteToBranch is a bad name, but it really does what "CanWriteToBranch" does
-	if !issues_model.CanMaintainerWriteToBranch(ctx, doerRepoPerm, branchName, doer) {
+	canWriteBranch := issues_model.CanMaintainerWriteToBranch(ctx, doerRepoPerm, branchName, doer)
+	span.SetAttributes(attribute.Bool("actor_can_write_branch", canWriteBranch))
+	if !canWriteBranch {
 		targetRepo = repo_model.GetForkedRepo(ctx, doer.ID, targetRepo.ID)
 		if targetRepo == nil {
 			return &CommitFormOptions{NeedFork: true}, nil
@@ -177,7 +206,7 @@ func PrepareCommitFormOptions(ctx *Context, doer *user_model.User, targetRepo *r
 		// now, we get our own forked repo; it must be writable by us.
 	}
 
-	err := targetRepo.GetBaseRepo(ctx)
+	err = targetRepo.GetBaseRepo(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -200,9 +229,15 @@ func PrepareCommitFormOptions(ctx *Context, doer *user_model.User, targetRepo *r
 			globs := protectedBranch.GetUnprotectedFilePatterns()
 			if protectedBranch.IsUnprotectedFile(globs, ctx.Repo.TreePath) {
 				canPushWithProtection = true
+				span.SetAttributes(attribute.Bool("editor_path_unprotected", true))
 			}
 		}
 	}
+	span.SetAttributes(
+		attribute.Bool("editor_branch_protected", protectedBranch != nil),
+		attribute.Bool("editor_protection_allows_push", canPushWithProtection),
+		attribute.Bool("editor_protection_requires_signed", protectionRequireSigned),
+	)
 
 	targetGitRepo, closer, err := git.RepositoryFromContextOrOpen(ctx, targetRepo)
 	if err != nil {
@@ -221,7 +256,7 @@ func PrepareCommitFormOptions(ctx *Context, doer *user_model.User, targetRepo *r
 	canCreateBasePullRequest := targetRepo.BaseRepo != nil && targetRepo.BaseRepo.UnitEnabled(ctx, unit_model.TypePullRequests)
 	canCreatePullRequest := targetRepo.UnitEnabled(ctx, unit_model.TypePullRequests) || canCreateBasePullRequest
 
-	opts := &CommitFormOptions{
+	opts = &CommitFormOptions{
 		TargetRepo: targetRepo,
 
 		WillSubmitToFork: targetRepo.ID != originRepo.ID,
@@ -267,18 +302,46 @@ func PrepareCommitFormOptions(ctx *Context, doer *user_model.User, targetRepo *r
 }
 
 // CanUseTimetracker returns whether a user can use the timetracker.
-func (r *Repository) CanUseTimetracker(ctx context.Context, issue *issues_model.Issue, user *user_model.User) bool {
+func (r *Repository) CanUseTimetracker(ctx context.Context, issue *issues_model.Issue, user *user_model.User) (can bool) {
+	ctx, span := tracer.Start(ctx, "timetracker_access_check", trace.WithAttributes(append(actorAttrs(user),
+		attribute.Int64("repo_id", r.Repository.ID),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("issue_poster_id", issue.PosterID),
+		attribute.Int64("unit_access_mode", int64(r.Permission.UnitAccessMode(util.Iif(issue.IsPull, unit_model.TypePullRequests, unit_model.TypeIssues)))),
+	)...))
 	// Checking for following:
 	// 1. Is timetracker enabled
 	// 2. Is the user a contributor, admin, poster or assignee and do the repository policies require this?
-	isAssigned, _ := issues_model.IsUserAssignedToIssue(ctx, issue, user.ID)
-	return r.Repository.IsTimetrackerEnabled(ctx) && (!r.Repository.AllowOnlyContributorsToTrackTime(ctx) ||
+	isAssigned, err := issues_model.IsUserAssignedToIssue(ctx, issue, user.ID)
+	enabled := r.Repository.IsTimetrackerEnabled(ctx)
+	onlyContributors := r.Repository.AllowOnlyContributorsToTrackTime(ctx)
+	defer func() {
+		span.SetAttributes(
+			attribute.Bool("timetracker_enabled", enabled),
+			attribute.Bool("timetracker_only_contributors", onlyContributors),
+			attribute.Bool("actor_is_assignee", isAssigned),
+			attribute.String("outcome", util.Iif(can, "allowed", "refused")),
+		)
+		endSpan(span, err)
+	}()
+	return enabled && (!onlyContributors ||
 		r.Permission.CanWriteIssuesOrPulls(issue.IsPull) || issue.IsPoster(user.ID) || isAssigned)
 }
 
 // CanCreateIssueDependencies returns whether or not a user can create dependencies.
-func (r *Repository) CanCreateIssueDependencies(ctx context.Context, user *user_model.User, isPull bool) bool {
-	return r.Repository.IsDependenciesEnabled(ctx) && r.Permission.CanWriteIssuesOrPulls(isPull)
+func (r *Repository) CanCreateIssueDependencies(ctx context.Context, user *user_model.User, isPull bool) (can bool) {
+	ctx, span := tracer.Start(ctx, "issue_dependency_access_check", trace.WithAttributes(append(actorAttrs(user),
+		attribute.Int64("repo_id", r.Repository.ID),
+		attribute.Int64("unit_access_mode", int64(r.Permission.UnitAccessMode(util.Iif(isPull, unit_model.TypePullRequests, unit_model.TypeIssues)))),
+	)...))
+	enabled := r.Repository.IsDependenciesEnabled(ctx)
+	can = enabled && r.Permission.CanWriteIssuesOrPulls(isPull)
+	span.SetAttributes(
+		attribute.Bool("issue_dependencies_enabled", enabled),
+		attribute.String("outcome", util.Iif(can, "allowed", "refused")),
+	)
+	span.End()
+	return can
 }
 
 // GetCommitGraphsCount returns cached commit count for current view
@@ -368,13 +431,27 @@ func RetrieveTemplateRepo(ctx *Context, repo *repo_model.Repository) {
 		return
 	}
 
+	_, span := tracer.Start(ctx, "repo_template_link", trace.WithAttributes(append(actorAttrs(ctx.Doer),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("template_repo_id", templateRepo.ID),
+		attribute.Int64("template_owner_id", templateRepo.OwnerID),
+		attribute.Bool("template_repo_is_private", templateRepo.IsPrivate),
+	)...))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, err)
+	}()
 	perm, err := access_model.GetDoerRepoPermission(ctx, templateRepo, ctx.Doer)
 	if err != nil {
 		ctx.ServerError("GetDoerRepoPermission", err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("template_code_access_mode", int64(perm.UnitAccessMode(unit_model.TypeCode))))
 
+	outcome = "shown"
 	if !perm.CanRead(unit_model.TypeCode) {
+		outcome = "hidden_no_access"
 		repo.TemplateID = 0
 	}
 }
@@ -417,12 +494,44 @@ func RedirectToRepo(ctx *Base, redirectRepoID int64) {
 	ownerName := ctx.PathParam("username")
 	previousRepoName := ctx.PathParam("reponame")
 
+	doer, _ := ctx.Data[middleware.ContextDataKeySignedUser].(*user_model.User)
+	if doer != nil && doer.ID == 0 {
+		doer = nil // org pages put a placeholder user for anonymous visitors
+	}
+	spanCtx, span := tracer.Start(ctx, "repo_redirect", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.Int64("redirect_repo_id", redirectRepoID))...))
+	outcome := "failed"
+	var err error
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, err)
+	}()
+
 	repo, err := repo_model.GetRepositoryByID(ctx, redirectRepoID)
 	if err != nil {
 		log.Error("GetRepositoryByID: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "GetRepositoryByID")
 		return
 	}
+	if err = repo.LoadOwner(spanCtx); err != nil {
+		log.Error("LoadOwner: %v", err)
+		ctx.HTTPError(http.StatusInternalServerError, "LoadOwner")
+		return
+	}
+	span.SetAttributes(
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+		attribute.String("owner_visibility", repo.Owner.Visibility.String()),
+	)
+	if repo.IsPrivate || !repo.Owner.Visibility.IsPublic() || (doer != nil && doer.IsRestricted) {
+		perm, permErr := access_model.GetDoerRepoPermission(spanCtx, repo, doer)
+		if permErr != nil {
+			span.RecordError(permErr)
+		} else {
+			span.SetAttributes(attribute.Bool("actor_can_access_redirect_repo", perm.HasAnyUnitAccessOrPublicAccess()))
+		}
+	}
+	outcome = "redirected"
 
 	redirectPath := strings.Replace(
 		ctx.Req.URL.EscapedPath(),
@@ -446,7 +555,12 @@ func repoAssignmentLegacy(ctx *Context, data *repoAssignmentPrepareDataStruct) {
 		return
 	}
 
-	if ctx.DoerNeedTwoFactorAuth() {
+	doerNeedTwoFactor := ctx.DoerNeedTwoFactorAuth()
+	data.span.SetAttributes(
+		attribute.Bool("doer_needs_2fa", doerNeedTwoFactor),
+		attribute.Int64("repo_units_count", int64(len(repo.Units))),
+	)
+	if doerNeedTwoFactor {
 		ctx.Repo.Permission = access_model.PermissionNoAccess()
 	} else {
 		ctx.Repo.Permission, err = access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
@@ -461,11 +575,14 @@ func repoAssignmentLegacy(ctx *Context, data *repoAssignmentPrepareDataStruct) {
 		c.Put(cachegroup.RepoUserPermission, access_model.RepoUserPermissionCacheKey(repo.ID, ctx.Doer), ctx.Repo.Permission)
 	}
 
+	data.span.SetAttributes(attribute.Int64("repo_access_mode", int64(ctx.Repo.Permission.AccessMode)))
 	if !ctx.Repo.Permission.HasAnyUnitAccessOrPublicAccess() && !canWriteAsMaintainer(ctx) {
 		if ctx.FormString("go-get") == "1" {
+			data.outcome = "go_get_meta"
 			EarlyResponseForGoGetMeta(ctx)
 			return
 		}
+		data.outcome = "refused_no_access"
 		ctx.NotFound(nil)
 		return
 	}
@@ -496,6 +613,8 @@ type repoAssignmentPrepareDataStruct struct {
 	ownerName string
 	repoName  string
 	repo      *repo_model.Repository
+	outcome   string
+	span      trace.Span
 }
 
 func repoAssignmentPreCheck(ctx *Context) {
@@ -535,13 +654,17 @@ func repoAssignmentPrepareOwner(ctx *Context, data *repoAssignmentPrepareDataStr
 				// go-get does not support redirects
 				// https://github.com/golang/go/issues/19760
 				if ctx.FormString("go-get") == "1" {
+					data.outcome = "go_get_meta"
 					EarlyResponseForGoGetMeta(ctx)
 					return
 				}
 
 				if redirectUserID, err := user_model.LookupUserRedirect(ctx, userName); err == nil {
+					data.outcome = "redirected_owner"
+					data.span.SetAttributes(attribute.Int64("redirect_user_id", redirectUserID))
 					RedirectToUser(ctx.Base, ctx.Doer, userName, redirectUserID)
 				} else if user_model.IsErrUserRedirectNotExist(err) {
+					data.outcome = "not_found_owner"
 					ctx.NotFound(nil)
 				} else {
 					ctx.ServerError("LookupUserRedirect", err)
@@ -554,6 +677,11 @@ func repoAssignmentPrepareOwner(ctx *Context, data *repoAssignmentPrepareDataStr
 	}
 	ctx.ContextUser = ctx.Repo.Owner
 	ctx.Data["ContextUser"] = ctx.ContextUser
+	data.span.SetAttributes(
+		attribute.Int64("owner_id", ctx.Repo.Owner.ID),
+		attribute.String("owner_visibility", ctx.Repo.Owner.Visibility.String()),
+		attribute.Bool("owner_name_matches_path", strings.EqualFold(ctx.Repo.Owner.LowerName, userName)),
+	)
 }
 
 func repoAssignmentAutoRedirectWiki(ctx *Context, data *repoAssignmentPrepareDataStruct) {
@@ -574,6 +702,7 @@ func repoAssignmentAutoRedirectWiki(ctx *Context, data *repoAssignmentPrepareDat
 		if ctx.Req.URL.RawQuery != "" {
 			redirectPath += "?" + ctx.Req.URL.RawQuery
 		}
+		data.outcome = "redirected_wiki"
 		ctx.Redirect(path.Join(setting.AppSubURL, redirectPath))
 		return
 	}
@@ -587,12 +716,16 @@ func repoAssignmentPrepareRepo(ctx *Context, data *repoAssignmentPrepareDataStru
 		if repo_model.IsErrRepoNotExist(err) {
 			redirectRepoID, err := repo_model.LookupRedirect(ctx, ctx.Repo.Owner.ID, repoName)
 			if err == nil {
+				data.outcome = "redirected_repo"
+				data.span.SetAttributes(attribute.Int64("redirect_repo_id", redirectRepoID))
 				RedirectToRepo(ctx.Base, redirectRepoID)
 			} else if repo_model.IsErrRedirectNotExist(err) {
 				if ctx.FormString("go-get") == "1" {
+					data.outcome = "go_get_meta"
 					EarlyResponseForGoGetMeta(ctx)
 					return
 				}
+				data.outcome = "not_found_repo"
 				ctx.NotFound(nil)
 			} else {
 				ctx.ServerError("LookupRepoRedirect", err)
@@ -602,6 +735,11 @@ func repoAssignmentPrepareRepo(ctx *Context, data *repoAssignmentPrepareDataStru
 		}
 		return
 	}
+	data.span.SetAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("repo_owner_id", repo.OwnerID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+	)
 	repo.Owner = ctx.Repo.Owner
 	data.repo = repo
 }
@@ -707,6 +845,7 @@ func repoAssignmentAutoRedirectNotReady(ctx *Context, data *repoAssignmentPrepar
 	// Disable everything when the repo is being created
 	if ctx.Repo.Repository.IsBeingCreated() || ctx.Repo.Repository.IsBroken() {
 		if !repoAssignmentIsHomeOrSettings(ctx, data) {
+			data.outcome = "redirected_not_ready"
 			ctx.Redirect(ctx.Repo.RepoLink)
 		}
 		return
@@ -729,6 +868,7 @@ func repoAssignmentPrepareGitRepo(ctx *Context, data *repoAssignmentPrepareDataS
 			ctx.Repo.Repository.MarkAsBrokenEmpty()
 			// Only allow access to base of repo or settings
 			if !repoAssignmentIsHomeOrSettings(ctx, data) {
+				data.outcome = "redirected_broken"
 				ctx.Redirect(ctx.Repo.RepoLink)
 			}
 			return
@@ -805,6 +945,14 @@ func RepoAssignment(ctx *Context) {
 	repoAssignmentPreCheck(ctx)
 
 	prepareData := repoAssignmentPrepareData(ctx)
+	_, prepareData.span = tracer.Start(ctx, "repo_assignment", trace.WithAttributes(actorAttrs(ctx.Doer)...))
+	prepareData.outcome = "assigned"
+	defer func() {
+		if ctx.Written() && prepareData.outcome == "assigned" {
+			prepareData.outcome = "responded"
+		}
+		endSpanByStatus(prepareData.span, ctx.Base, prepareData.outcome)
+	}()
 	funcs := []func(ctx *Context, data *repoAssignmentPrepareDataStruct){
 		repoAssignmentPrepareOwner,
 		repoAssignmentAutoRedirectWiki,
@@ -953,11 +1101,30 @@ func RepoRefByType(detectRefType git.RefType) func(*Context) {
 	return func(ctx *Context) {
 		var err error
 		refType := detectRefType
+		_, span := tracer.Start(ctx, "repo_ref_resolve", trace.WithAttributes(
+			attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+			attribute.String("ref_type_requested", string(detectRefType)),
+			attribute.Bool("ref_path_empty", ctx.PathParam("*") == ""),
+		))
+		outcome := "resolved"
+		defer func() {
+			if ctx.Written() && outcome == "resolved" {
+				outcome = util.Iif(ctx.WrittenStatus() == http.StatusNotFound, "not_found", "responded")
+			}
+			span.SetAttributes(
+				attribute.String("ref_type_resolved", string(ctx.Repo.RefFullName.RefType())),
+				attribute.Bool("commit_found", ctx.Repo.Commit != nil),
+				attribute.Int64("commits_count", ctx.Repo.CommitsCount),
+			)
+			endSpanByStatus(span, ctx.Base, outcome)
+		}()
 		if ctx.Repo.Repository.IsBeingCreated() || ctx.Repo.Repository.IsBroken() {
+			outcome = "skipped_no_git"
 			return // no git repo, so do nothing, users will see a "migrating" UI provided by "migrate/migrating.tmpl", or empty repo guide
 		}
 		// Empty repository does not have reference information.
 		if ctx.Repo.Repository.IsEmpty {
+			outcome = "skipped_empty"
 			// assume the user is viewing the (non-existent) default branch
 			ctx.Repo.BranchName = ctx.Repo.Repository.DefaultBranch
 			ctx.Repo.RefFullName = git.RefNameFromBranch(ctx.Repo.BranchName)
@@ -1000,8 +1167,10 @@ func RepoRefByType(detectRefType git.RefType) func(*Context) {
 				refShortName = getRefName(ctx.Base, ctx.Repo, reqPath, refType)
 			}
 			ctx.Repo.RefFullName = repoRefFullName(refType, refShortName)
+			span.SetAttributes(attribute.Bool("ref_fallback_default_branch", fallbackDefaultBranch))
 			isRenamedBranch, has := ctx.Data["IsRenamedBranch"].(bool)
 			if isRenamedBranch && has {
+				outcome = "redirected_renamed_branch"
 				renamedBranchName := ctx.Data["RenamedBranchName"].(string) //nolint:forcetypeassert // must exist
 				ctx.Flash.Info(ctx.Tr("repo.branch.renamed", refShortName, renamedBranchName))
 				link := setting.AppSubURL + strings.Replace(ctx.Req.URL.EscapedPath(), util.PathEscapeSegments(refShortName), util.PathEscapeSegments(renamedBranchName), 1)
@@ -1072,6 +1241,7 @@ func RepoRefByType(detectRefType git.RefType) func(*Context) {
 				if ctx.Req.URL.RawQuery != "" {
 					redirect += "?" + ctx.Req.URL.RawQuery
 				}
+				outcome = "redirected_legacy"
 				ctx.Redirect(redirect)
 				return
 			}
@@ -1095,9 +1265,13 @@ func RepoRefByType(detectRefType git.RefType) func(*Context) {
 		if ctx.Repo.RefFullName.IsTag() {
 			rel, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, ctx.Repo.RefFullName.TagName())
 			if err == nil && rel.NumCommits <= 0 {
+				span.SetAttributes(attribute.Int64("release_num_commits_before", rel.NumCommits))
 				rel.NumCommits = ctx.Repo.CommitsCount
 				if err := repo_model.UpdateReleaseNumCommits(ctx, rel); err != nil {
 					log.Error("UpdateReleaseNumCommits", err)
+					span.RecordError(err)
+				} else {
+					span.SetAttributes(attribute.Int64("release_num_commits_after", rel.NumCommits))
 				}
 			}
 		}
@@ -1108,10 +1282,16 @@ func RepoRefByType(detectRefType git.RefType) func(*Context) {
 // GitHookService checks if repository Git hooks service has been enabled.
 func GitHookService() func(ctx *Context) {
 	return func(ctx *Context) {
+		_, span := tracer.Start(ctx, "repo_git_hooks_access", trace.WithAttributes(append(actorAttrs(ctx.Doer),
+			attribute.Bool("git_hooks_disabled", setting.DisableGitHooks),
+			attribute.Bool("actor_allow_git_hook", ctx.Doer.AllowGitHook),
+		)...))
 		if !ctx.Doer.CanEditGitHook() {
+			endSpanByStatus(span, ctx.Base, "refused")
 			ctx.NotFound(nil)
 			return
 		}
+		endSpanByStatus(span, ctx.Base, "allowed")
 	}
 }
 

@@ -10,12 +10,17 @@ import (
 	issues_model "gitea.dev/models/issues"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
+	"xorm.io/builder"
 )
 
 // GetIssueDependencies list an issue's dependencies
@@ -54,9 +59,13 @@ func GetIssueDependencies(ctx *context.APIContext) {
 	//     "$ref": "#/responses/IssueList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_issue_dependencies")
+	defer span.End()
 
 	// If this issue's repository does not enable dependencies then there can be no dependencies by default
+	span.LogAPIAttrs(attribute.Bool("repo_dependencies_enabled", ctx.Repo.Repository.IsDependenciesEnabled(ctx)))
 	if !ctx.Repo.Repository.IsDependenciesEnabled(ctx) {
+		span.Outcome("refused_dependencies_disabled")
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -79,6 +88,7 @@ func GetIssueDependencies(ctx *context.APIContext) {
 		return
 	}
 
+	var unreadable, hidden, confidential int64
 	repoPerms := make(map[int64]access_model.Permission)
 	repoPerms[ctx.Repo.Repository.ID] = ctx.Repo.Permission
 	for _, blocker := range blockersInfo {
@@ -101,6 +111,7 @@ func GetIssueDependencies(ctx *context.APIContext) {
 
 		// check permission
 		if !perm.CanReadIssuesOrPulls(blocker.Issue.IsPull) {
+			unreadable++
 			if !canWrite {
 				hiddenBlocker := &issues_model.DependencyInfo{
 					Issue: issues_model.Issue{
@@ -129,6 +140,14 @@ func GetIssueDependencies(ctx *context.APIContext) {
 		}
 		blockerIssues = append(blockerIssues, &blocker.Issue)
 	}
+	for _, listed := range blockerIssues {
+		hidden += util.Iif[int64](listed.ID == 0 && listed.RepoID == 0, 1, 0)
+		confidential += util.Iif[int64](listed.ID == 0 && listed.RepoID != 0, 1, 0)
+	}
+	span.LogAPIAttrs(attribute.Int64("dependencies_found", int64(len(blockersInfo))), attribute.Int64("listed_count", int64(len(blockerIssues))),
+		attribute.Int64("listed_total", total), attribute.Int64("search_page_size", int64(listOptions.PageSize)),
+		attribute.Int64("dependencies_unreadable", unreadable), attribute.Int64("listed_hidden_count", hidden),
+		attribute.Int64("listed_confidential_count", confidential), attribute.Bool("actor_can_write_issues", canWrite))
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, convert.ToAPIIssueList(ctx, ctx.Doer, blockerIssues))
@@ -168,6 +187,8 @@ func CreateIssueDependency(ctx *context.APIContext) {
 	//     description: the issue does not exist
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_issue_dependency")
+	defer span.End()
 
 	// We want to make <:index> depend on <Form>, i.e. <:index> is the target
 	target := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
@@ -229,6 +250,8 @@ func RemoveIssueDependency(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_remove_issue_dependency")
+	defer span.End()
 
 	// We want to make <:index> depend on <Form>, i.e. <:index> is the target
 	target := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
@@ -292,6 +315,8 @@ func GetIssueBlocks(ctx *context.APIContext) {
 	//     "$ref": "#/responses/IssueList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_issue_blocks")
+	defer span.End()
 
 	// We need to list the issues that DEPEND on this issue not the other way round
 	// Therefore whether dependencies are enabled or not in this repository is potentially irrelevant.
@@ -350,6 +375,15 @@ func GetIssueBlocks(ctx *context.APIContext) {
 		depMeta.Issue.Repo = &depMeta.Repository
 		issues = append(issues, &depMeta.Issue)
 	}
+	var otherRepoUnreadable int64
+	for _, listed := range issues {
+		if p, ok := repoPerms[listed.RepoID]; !ok || !p.CanReadIssuesOrPulls(listed.IsPull) {
+			otherRepoUnreadable++
+		}
+	}
+	span.LogAPIAttrs(attribute.Int64("dependencies_found", int64(len(deps))), attribute.Int64("listed_count", int64(len(issues))),
+		attribute.Int64("search_page_size", int64(limit)), attribute.Int64("search_page", int64(page)), attribute.Int64("search_limit_requested", int64(ctx.FormInt("limit"))),
+		attribute.Int64("listed_unreadable_count", otherRepoUnreadable))
 
 	ctx.JSON(http.StatusOK, convert.ToAPIIssueList(ctx, ctx.Doer, issues))
 }
@@ -386,6 +420,8 @@ func CreateIssueBlocking(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Issue"
 	//   "404":
 	//     description: the issue does not exist
+	span := utils.StartAPISpan(ctx, "api_repo_create_issue_blocking")
+	defer span.End()
 
 	dependency := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if ctx.Written() {
@@ -443,6 +479,8 @@ func RemoveIssueBlocking(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Issue"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_remove_issue_blocking")
+	defer span.End()
 
 	dependency := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if ctx.Written() {
@@ -470,8 +508,12 @@ func RemoveIssueBlocking(ctx *context.APIContext) {
 
 func getFormIssue(ctx *context.APIContext, form *api.IssueMeta) *issues_model.Issue {
 	var repo *repo_model.Repository
-	if form.Owner != ctx.Repo.Repository.OwnerName || form.Name != ctx.Repo.Repository.Name {
+	crossRepo := form.Owner != ctx.Repo.Repository.OwnerName || form.Name != ctx.Repo.Repository.Name
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("dependency_cross_repo", crossRepo),
+		attribute.Bool("cross_repo_dependencies_allowed", setting.Service.AllowCrossRepositoryDependencies))
+	if crossRepo {
 		if !setting.Service.AllowCrossRepositoryDependencies {
+			utils.CurrentAPISpan(ctx).Outcome("refused_cross_repo_disabled")
 			ctx.JSON(http.StatusBadRequest, "CrossRepositoryDependencies not enabled")
 			return nil
 		}
@@ -509,20 +551,24 @@ func getPermissionForRepo(ctx *context.APIContext, repo *repo_model.Repository) 
 }
 
 func createIssueDependency(ctx *context.APIContext, target, dependency *issues_model.Issue, targetPerm, dependencyPerm access_model.Permission) {
+	links := logDependencyPair(ctx, target, dependency, targetPerm, dependencyPerm)
 	if target.Repo.IsArchived || !target.Repo.IsDependenciesEnabled(ctx) {
 		// The target's repository doesn't have dependencies enabled
+		utils.CurrentAPISpan(ctx).Outcome("refused_dependencies_disabled")
 		ctx.APIErrorNotFound()
 		return
 	}
 
 	if !targetPerm.CanWriteIssuesOrPulls(target.IsPull) {
 		// We can't write to the target
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_write_blocked")
 		ctx.APIErrorNotFound()
 		return
 	}
 
 	if !dependencyPerm.CanReadIssuesOrPulls(dependency.IsPull) {
 		// We can't read the dependency
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_read_blocker")
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -532,23 +578,42 @@ func createIssueDependency(ctx *context.APIContext, target, dependency *issues_m
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("dependency_links_after", countRows(ctx, new(issues_model.IssueDependency), links)))
+}
+
+// logDependencyPair logs both issues of a dependency with the actor's access to each, and the stored links between them before the change.
+func logDependencyPair(ctx *context.APIContext, target, dependency *issues_model.Issue, targetPerm, dependencyPerm access_model.Permission) builder.Cond {
+	links := builder.Eq{"issue_id": target.ID, "dependency_id": dependency.ID}
+	utils.LogCurrentAPIAttrs(ctx,
+		attribute.Int64("dependency_blocked_issue_id", target.ID), attribute.Int64("dependency_blocked_repo_id", target.RepoID),
+		attribute.Int64("dependency_blocker_issue_id", dependency.ID), attribute.Int64("dependency_blocker_repo_id", dependency.RepoID),
+		attribute.Int64("blocked_unit_access_mode", int64(targetPerm.UnitAccessMode(util.Iif(target.IsPull, unit.TypePullRequests, unit.TypeIssues)))),
+		attribute.Int64("blocker_unit_access_mode", int64(dependencyPerm.UnitAccessMode(util.Iif(dependency.IsPull, unit.TypePullRequests, unit.TypeIssues)))),
+		attribute.Bool("repo_is_archived", target.Repo.IsArchived), attribute.Bool("repo_dependencies_enabled", target.Repo.IsDependenciesEnabled(ctx)),
+		attribute.Int64("dependency_links_before", countRows(ctx, new(issues_model.IssueDependency), links)),
+	)
+	return links
 }
 
 func removeIssueDependency(ctx *context.APIContext, target, dependency *issues_model.Issue, targetPerm, dependencyPerm access_model.Permission) {
+	links := logDependencyPair(ctx, target, dependency, targetPerm, dependencyPerm)
 	if target.Repo.IsArchived || !target.Repo.IsDependenciesEnabled(ctx) {
 		// The target's repository doesn't have dependencies enabled
+		utils.CurrentAPISpan(ctx).Outcome("refused_dependencies_disabled")
 		ctx.APIErrorNotFound()
 		return
 	}
 
 	if !targetPerm.CanWriteIssuesOrPulls(target.IsPull) {
 		// We can't write to the target
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_write_blocked")
 		ctx.APIErrorNotFound()
 		return
 	}
 
 	if !dependencyPerm.CanReadIssuesOrPulls(dependency.IsPull) {
 		// We can't read the dependency
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_read_blocker")
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -558,4 +623,5 @@ func removeIssueDependency(ctx *context.APIContext, target, dependency *issues_m
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("dependency_links_after", countRows(ctx, new(issues_model.IssueDependency), links)))
 }

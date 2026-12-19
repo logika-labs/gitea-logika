@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"strings"
 
+	"gitea.dev/models/db"
 	"gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
@@ -21,6 +23,8 @@ import (
 	issue_service "gitea.dev/services/issue"
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListCollaborators list a repository's collaborators
@@ -54,20 +58,34 @@ func ListCollaborators(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListCollaborators"))
+	defer span.End()
 
-	collaborators, total, err := repo_model.GetCollaborators(ctx, &repo_model.FindCollaborationOptions{
+	findOpts := &repo_model.FindCollaborationOptions{
 		ListOptions: utils.GetListOptions(ctx),
 		RepoID:      ctx.Repo.Repository.ID,
-	})
+	}
+	logListPage(ctx, span, findOpts.ListOptions)
+	collaborators, total, err := repo_model.GetCollaborators(ctx, findOpts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if counted, err := db.GetEngine(ctx).Where("repo_id = ?", ctx.Repo.Repository.ID).Count(new(repo_model.Collaboration)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("list_matching_counted", counted))
+	}
 
+	otherScope := 0
 	users := make([]*api.User, len(collaborators))
 	for i, collaborator := range collaborators {
+		if collaborator.Collaboration.RepoID != findOpts.RepoID {
+			otherScope++
+		}
 		users[i] = convert.ToUser(ctx, collaborator.User, ctx.Doer)
 	}
+	logListResult(span, len(users), total, otherScope)
 
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, users)
@@ -103,6 +121,8 @@ func IsCollaborator(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.IsCollaborator"))
+	defer span.End()
 
 	user, err := user_model.GetUserByName(ctx, ctx.PathParam("collaborator"))
 	if err != nil {
@@ -161,18 +181,25 @@ func AddOrUpdateCollaborator(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_add_or_update_collaborator")
+	defer span.End()
 
 	form := web.GetForm[*api.AddCollaboratorOption](ctx)
+	if form.Permission != nil {
+		span.LogAPIAttrs(attribute.String("collaborator_permission_requested", string(*form.Permission)))
+	}
 
 	collaborator, err := user_model.GetUserByName(ctx, ctx.PathParam("collaborator"))
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			span.Outcome("refused_user_not_found")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("user_id", collaborator.ID), attribute.Bool("user_is_active", collaborator.IsActive))
 
 	if !collaborator.IsActive {
 		ctx.APIErrorInternal(errors.New("collaborator's account is inactive"))
@@ -183,15 +210,22 @@ func AddOrUpdateCollaborator(ctx *context.APIContext) {
 	if form.Permission != nil {
 		p = perm.ParseAccessMode(string(*form.Permission), perm.AccessModeRead, perm.AccessModeWrite, perm.AccessModeAdmin)
 	}
+	span.LogAPIAttrs(attribute.Int64("access_mode_requested", int64(p)))
 
 	if err := repo_service.AddOrUpdateCollaborator(ctx, ctx.Repo.Repository, collaborator, p); err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {
+			span.Outcome("refused_blocked")
 			ctx.APIError(http.StatusForbidden, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	after, err := collaborationMode(ctx, ctx.Repo.Repository.ID, collaborator.ID)
+	if err != nil {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Int64("collaborator_mode_after", after))
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -226,21 +260,35 @@ func DeleteCollaborator(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_collaborator")
+	defer span.End()
 
 	collaborator, err := user_model.GetUserByName(ctx, ctx.PathParam("collaborator"))
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			span.Outcome("refused_user_not_found")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	before, err := collaborationMode(ctx, ctx.Repo.Repository.ID, collaborator.ID)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("user_id", collaborator.ID), attribute.Int64("collaborator_mode_before", before))
 
 	if err := repo_service.DeleteCollaboration(ctx, ctx.Repo.Repository, collaborator); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	after, err := collaborationMode(ctx, ctx.Repo.Repository.ID, collaborator.ID)
+	if err != nil {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Int64("collaborator_mode_after", after))
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -274,9 +322,16 @@ func GetRepoPermissions(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetRepoPermissions"))
+	defer span.End()
 
 	collaboratorUsername := ctx.PathParam("collaborator")
-	if !ctx.Doer.IsAdmin && !strings.EqualFold(ctx.Doer.LowerName, collaboratorUsername) && !ctx.IsUserRepoAdmin() {
+	isSelf := strings.EqualFold(ctx.Doer.LowerName, collaboratorUsername)
+	refused := !ctx.Doer.IsAdmin && !isSelf && !ctx.IsUserRepoAdmin()
+	utils.LogAPIDecision(ctx, "api_repo_permissions_access_check", util.Iif(refused, "refused_forbidden", "allowed"),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin), attribute.Bool("target_is_self", isSelf),
+		attribute.Int64("repo_access_mode", int64(ctx.Repo.Permission.AccessMode)), attribute.Int64("repo_id", ctx.Repo.Repository.ID))
+	if refused {
 		ctx.APIError(http.StatusForbidden, "Only admins can query all permissions, repo admins can query all repo permissions, collaborators can query only their own")
 		return
 	}
@@ -323,6 +378,8 @@ func GetReviewers(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetReviewers"))
+	defer span.End()
 
 	canChooseReviewer := issue_service.CanDoerChangeReviewRequests(ctx, ctx.Doer, ctx.Repo.Repository, 0)
 	if !canChooseReviewer {
@@ -361,6 +418,8 @@ func GetAssignees(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetAssignees"))
+	defer span.End()
 
 	assignees, err := repo_model.GetRepoAssignees(ctx, ctx.Repo.Repository)
 	if err != nil {
@@ -401,8 +460,19 @@ func CheckRepoIssueAssignee(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.CheckRepoIssueAssignee"))
+	defer span.End()
 
 	if checkAssignableUser(ctx, ctx.PathParam("assignee"), ctx.Repo.Repository) {
 		ctx.Status(http.StatusNoContent)
 	}
+}
+
+// collaborationMode reads the collaborator's stored access mode on the repository, 0 when none.
+func collaborationMode(ctx *context.APIContext, repoID, userID int64) (int64, error) {
+	c, err := repo_model.GetCollaboration(ctx, repoID, userID)
+	if err != nil || c == nil {
+		return 0, err
+	}
+	return int64(c.Mode), nil
 }

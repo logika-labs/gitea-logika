@@ -12,6 +12,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -80,13 +82,32 @@ func GetReviewState(ctx context.Context, userID, pullID int64, commitSHA string)
 
 // UpdateReviewState updates the given review inside the database, regardless of whether it existed before or not
 // The given map of files with their viewed state will be merged with the previous review, if present
-func UpdateReviewState(ctx context.Context, userID, pullID int64, commitSHA string, updatedFiles map[string]ViewedState) (*ReviewState, error) {
+func UpdateReviewState(ctx context.Context, userID, pullID int64, commitSHA string, updatedFiles map[string]ViewedState) (returned *ReviewState, err error) {
+	ctx, span := tracer.Start(ctx, "pull_review_state_update", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.Int64("pull_id", pullID),
+		attribute.Int64("review_state_files_requested", int64(len(updatedFiles))),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Bool("review_state_returned", returned != nil))
+			var stored []ReviewState
+			if err = db.GetEngine(ctx).Where("user_id = ? AND pull_id = ? AND commit_sha = ?", userID, pullID, commitSHA).Find(&stored); err == nil {
+				span.SetAttributes(attribute.Int64("review_state_rows_after", int64(len(stored))))
+				if len(stored) > 0 {
+					span.SetAttributes(attribute.Int64("review_state_files_after", int64(len(stored[0].UpdatedFiles))))
+				}
+			}
+		}
+		endSpan(span, err)
+	}()
 	log.Trace("Updating review for user %d, repo %d, commit %s with the updated files %v.", userID, pullID, commitSHA, updatedFiles)
 
 	review, exists, err := GetReviewState(ctx, userID, pullID, commitSHA)
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Bool("review_state_existed", exists), attribute.Int64("review_state_files_before", int64(len(review.UpdatedFiles))))
 
 	if exists {
 		review.UpdatedFiles = mergeFiles(review.UpdatedFiles, updatedFiles)

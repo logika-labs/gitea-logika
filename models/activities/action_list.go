@@ -16,6 +16,8 @@ import (
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -204,12 +206,29 @@ func (actions ActionList) LoadIssues(ctx context.Context) error {
 }
 
 // GetFeeds returns actions according to the provided options
-func GetFeeds(ctx context.Context, opts GetFeedsOptions) (ActionList, int64, error) {
+func GetFeeds(ctx context.Context, opts GetFeedsOptions) (actions ActionList, count int64, err error) {
+	ctx, span := tracer.Start(ctx, "activity_feed_list", trace.WithAttributes(feedAttrs(opts)...))
+	defer func() {
+		var private, foreign int64
+		for _, a := range actions {
+			if a.IsPrivate {
+				private++
+			}
+			if opts.RequestedUser != nil && a.UserID != opts.RequestedUser.ID {
+				foreign++
+			}
+		}
+		span.SetAttributes(
+			attribute.Int("feed_items_returned", len(actions)),
+			attribute.Int64("feed_private_items_returned", private),
+			attribute.Int64("feed_foreign_items_returned", foreign),
+		)
+		endSpan(span, err, "done")
+	}()
 	if opts.RequestedUser == nil && opts.RequestedTeam == nil && opts.RequestedRepo == nil {
 		return nil, 0, errors.New("need at least one of these filters: RequestedUser, RequestedTeam, RequestedRepo")
 	}
 
-	var err error
 	var cond builder.Cond
 	// if the actor is the requested user or is an administrator, we can skip the ActivityQueryCondition
 	if opts.Actor != nil && opts.RequestedUser != nil && (opts.Actor.IsAdmin || opts.Actor.ID == opts.RequestedUser.ID) {
@@ -236,8 +255,7 @@ func GetFeeds(ctx context.Context, opts GetFeedsOptions) (ActionList, int64, err
 		}
 	}
 
-	actions := make([]*Action, 0, opts.PageSize)
-	var count int64
+	actions = make([]*Action, 0, opts.PageSize)
 	opts.SetDefaultValues()
 
 	if opts.Page < 10 { // TODO: why it's 10 but other values? It's an experience value.
@@ -261,6 +279,7 @@ func GetFeeds(ctx context.Context, opts GetFeedsOptions) (ActionList, int64, err
 		if err := sess.Table("action").Desc("`action`.created_unix").Find(&actionIDs); err != nil {
 			return nil, 0, fmt.Errorf("Find(actionsIDs): %w", err)
 		}
+		span.SetAttributes(attribute.Int("feed_ids_found", len(actionIDs)))
 
 		if !opts.DontCount {
 			count, err = db.GetEngine(ctx).Where(cond).

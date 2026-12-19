@@ -18,9 +18,12 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
 
 	"github.com/markbates/goth"
 	"github.com/markbates/goth/providers/openidConnect"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Provider is an interface for describing a single OAuth2 provider
@@ -143,13 +146,27 @@ func CreateProviderFromSource(source *auth.Source) (Provider, error) {
 }
 
 // GetOAuth2Providers returns the list of configured OAuth2 providers
-func GetOAuth2Providers(ctx context.Context, isActive optional.Option[bool]) ([]Provider, error) {
+func GetOAuth2Providers(ctx context.Context, isActive optional.Option[bool]) (_ []Provider, err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_providers_list", trace.WithAttributes(
+		attribute.Bool("oauth2_active_only", isActive.ValueOrDefault(false)),
+	))
+	var listed int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("oauth2_providers_listed", int64(listed)),
+			attribute.String("outcome", util.Iif(err == nil, "listed", "failed")),
+		)
+		endSpan(span, err)
+	}()
 	authSources, err := db.Find[auth.Source](ctx, auth.FindSourcesOptions{
 		IsActive:  isActive,
 		LoginType: auth.OAuth2,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if matching, countErr := countOAuth2Sources(ctx, isActive); countErr == nil {
+		span.SetAttributes(attribute.Int64("oauth2_sources_matching", matching))
 	}
 
 	providers := make([]Provider, 0, len(authSources))
@@ -164,6 +181,7 @@ func GetOAuth2Providers(ctx context.Context, isActive optional.Option[bool]) ([]
 	sort.Slice(providers, func(i, j int) bool {
 		return providers[i].Name() < providers[j].Name()
 	})
+	listed = len(providers)
 
 	return providers, nil
 }

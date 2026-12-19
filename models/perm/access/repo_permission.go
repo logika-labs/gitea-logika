@@ -23,7 +23,52 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/models/perm/access")
+
+func endSpan(span trace.Span, err error) {
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+}
+
+// unitAccessModeMax is the highest mode the permission gives on any of its units, public modes included.
+func (p *Permission) unitAccessModeMax() perm_model.AccessMode {
+	m := perm_model.AccessModeNone
+	for _, u := range p.units {
+		m = max(m, p.UnitAccessMode(u.Type))
+	}
+	return m
+}
+
+func (p *Permission) publicUnitAccessModeMax() perm_model.AccessMode {
+	m := perm_model.AccessModeNone
+	for _, v := range p.anonymousAccessMode {
+		m = max(m, v)
+	}
+	for _, v := range p.everyoneAccessMode {
+		m = max(m, v)
+	}
+	return m
+}
+
+func (p *Permission) nonGitUnitAccessModeMax() perm_model.AccessMode {
+	m := perm_model.AccessModeNone
+	for _, u := range p.units {
+		if u.Type != unit.TypeCode && u.Type != unit.TypeWiki {
+			m = max(m, p.UnitAccessMode(u.Type))
+		}
+	}
+	return m
+}
 
 // Permission contains all the permissions related variables to a repository for a user
 type Permission struct {
@@ -281,6 +326,23 @@ func checkSameOwnerCrossRepoAccess(ctx context.Context, taskRepo, targetRepo *re
 
 // GetActionsUserRepoPermission returns the actions user permissions to the repository
 func GetActionsUserRepoPermission(ctx context.Context, repo *repo_model.Repository, actionsUser *user_model.User, taskID int64) (perm Permission, err error) {
+	ctx, span := tracer.Start(ctx, "repo_permission_actions", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("actor_id", actionsUser.ID),
+		attribute.Int64("task_id", taskID),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.String("outcome", outcome),
+				attribute.Int64("unit_access_mode_max", int64(perm.unitAccessModeMax())),
+			)
+		}
+		endSpan(span, err)
+	}()
 	if actionsUser.ID != user_model.ActionsUserID {
 		return perm, errors.New("api GetActionsUserRepoPermission can only be called by the actions user")
 	}
@@ -302,6 +364,12 @@ func GetActionsUserRepoPermission(ctx context.Context, repo *repo_model.Reposito
 	} else {
 		taskRepo = repo
 	}
+	span.SetAttributes(
+		attribute.Int64("task_repo_id", taskRepo.ID),
+		attribute.Int64("task_repo_owner_id", taskRepo.OwnerID),
+		attribute.Bool("task_repo_is_private", taskRepo.IsPrivate),
+		attribute.Bool("task_is_fork_pr", task.IsForkPullRequest),
+	)
 
 	// Compute effective permissions for this task against the target repo
 	effectivePerms, err := actions_model.ComputeTaskTokenPermissions(ctx, task, repo)
@@ -338,6 +406,7 @@ func GetActionsUserRepoPermission(ctx context.Context, repo *repo_model.Reposito
 	if err != nil {
 		return perm, err
 	}
+	span.SetAttributes(attribute.Int64("bot_access_mode", int64(botPerm.AccessMode)))
 	if botPerm.AccessMode >= perm_model.AccessModeRead {
 		// Public repo allows read access, increase permissions to at least read
 		// Otherwise you cannot access your own repository if your permissions are set to none but the repository is public
@@ -349,6 +418,7 @@ func GetActionsUserRepoPermission(ctx context.Context, repo *repo_model.Reposito
 	}
 
 	if task.RepoID == repo.ID {
+		outcome = "granted_same_repo"
 		return maxPerm, nil
 	}
 
@@ -356,6 +426,7 @@ func GetActionsUserRepoPermission(ctx context.Context, repo *repo_model.Reposito
 		// Access allowed by owner policy (grants access to private repos).
 		// Note: maxPerm has already been restricted to Read-Only in ComputeTaskTokenPermissions
 		// because isSameRepo is false.
+		outcome = "granted_owner_policy"
 		return maxPerm, nil
 	}
 
@@ -363,6 +434,7 @@ func GetActionsUserRepoPermission(ctx context.Context, repo *repo_model.Reposito
 
 	// Check if the repo is public or the Bot has explicit access
 	if botPerm.AccessMode >= perm_model.AccessModeRead {
+		outcome = "granted_bot_read"
 		return maxPerm, nil
 	}
 
@@ -377,23 +449,45 @@ func GetActionsUserRepoPermission(ctx context.Context, repo *repo_model.Reposito
 	if taskRepo.IsPrivate && !task.IsForkPullRequest {
 		actionsUnit := repo.MustGetUnit(ctx, unit.TypeActions)
 		if actionsUnit.ActionsConfig().IsCollaborativeOwner(taskRepo.OwnerID) {
+			outcome = "granted_collaborative_owner"
 			return maxPerm, nil
 		}
 	}
 
+	outcome = "refused_cross_repo"
 	return perm, nil
 }
 
 // getDeployKeyRepoPermission returns the permissions that a deploy key grants on a repository.
 // A key only ever reaches the git data of the one repository it was added to, at its own access mode.
 func getDeployKeyRepoPermission(ctx context.Context, repo *repo_model.Repository, keyID int64) (perm Permission, err error) {
+	ctx, span := tracer.Start(ctx, "repo_permission_deploy_key", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("deploy_key_id", keyID),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.String("outcome", outcome),
+				attribute.Int64("unit_access_mode_max", int64(perm.unitAccessModeMax())),
+				attribute.Int64("non_git_unit_access_mode_max", int64(perm.nonGitUnitAccessModeMax())),
+			)
+		}
+		endSpan(span, err)
+	}()
 	key, err := deploykey_model.GetDeployKeyByID(ctx, repo.ID, keyID)
 	if err != nil {
 		if deploykey_model.IsErrDeployKeyNotExist(err) {
+			outcome = "refused_key_not_in_repo"
 			return perm, nil // the key belongs to another repository, so it grants nothing here
 		}
 		return perm, err
 	}
+	span.SetAttributes(
+		attribute.Int64("deploy_key_repo_id", key.RepoID),
+		attribute.Int64("deploy_key_mode", int64(key.Mode)),
+	)
 	if err = repo.LoadUnits(ctx); err != nil {
 		return perm, err
 	}
@@ -405,6 +499,7 @@ func getDeployKeyRepoPermission(ctx context.Context, repo *repo_model.Repository
 			perm.unitsMode[u.Type] = key.Mode
 		}
 	}
+	outcome = "granted"
 	return perm, nil
 }
 
@@ -424,11 +519,34 @@ func GetDoerRepoPermission(ctx context.Context, repo *repo_model.Repository, use
 // In most request paths, callers should use GetDoerRepoPermission instead.
 // Unlike GetDoerRepoPermission, this helper does not resolve Actions task users.
 func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repository, user *user_model.User) (perm Permission, err error) {
+	var actorID int64
+	var actorIsAdmin, actorIsRestricted bool
+	if user != nil {
+		actorID, actorIsAdmin, actorIsRestricted = user.ID, user.IsAdmin, user.IsRestricted
+	}
+	ctx, span := tracer.Start(ctx, "repo_permission", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("actor_id", actorID),
+		attribute.Bool("actor_is_admin", actorIsAdmin),
+		attribute.Bool("actor_is_restricted", actorIsRestricted),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+	))
+	outcome := "failed"
+	var isCollaborator bool
 	defer func() {
 		if err == nil {
 			finalProcessRepoUnitPermission(user, &perm)
+			span.SetAttributes(
+				attribute.String("outcome", outcome),
+				attribute.Bool("actor_is_collaborator", isCollaborator),
+				attribute.Int64("access_mode_granted", int64(perm.AccessMode)),
+				attribute.Int64("unit_access_mode_max", int64(perm.unitAccessModeMax())),
+				attribute.Int64("public_unit_access_mode_max", int64(perm.publicUnitAccessModeMax())),
+			)
 		}
 		log.Trace("Permission Loaded for user %-v in repo %-v, permissions: %-+v", user, repo, perm)
+		endSpan(span, err)
 	}()
 
 	if err = repo.LoadUnits(ctx); err != nil {
@@ -439,10 +557,10 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 	// anonymous user visit private repo.
 	if user == nil && repo.IsPrivate {
 		perm.AccessMode = perm_model.AccessModeNone
+		outcome = "refused_anonymous_private"
 		return perm, nil
 	}
 
-	var isCollaborator bool
 	if user != nil {
 		isCollaborator, err = repo_model.IsCollaborator(ctx, repo.ID, user.ID)
 		if err != nil {
@@ -453,24 +571,31 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 	if err = repo.LoadOwner(ctx); err != nil {
 		return perm, err
 	}
+	span.SetAttributes(
+		attribute.String("owner_visibility", repo.Owner.Visibility.String()),
+		attribute.Bool("owner_is_org", repo.Owner.IsOrganization()),
+	)
 
 	// Prevent strangers from checking out public repo of private organization/users
 	// Allow user if they are a collaborator of a repo within a private user or a private organization but not a member of the organization itself
 	// TODO: rename it to "IsOwnerVisibleToDoer"
 	if !organization.HasOrgOrUserVisible(ctx, repo.Owner, user) && !isCollaborator {
 		perm.AccessMode = perm_model.AccessModeNone
+		outcome = "refused_owner_hidden"
 		return perm, nil
 	}
 
 	// anonymous visit public repo
 	if user == nil {
 		perm.AccessMode = perm_model.AccessModeRead
+		outcome = "anonymous_public"
 		return perm, nil
 	}
 
 	// Admin or the owner has super access to the repository
 	if user.IsAdmin || user.ID == repo.OwnerID {
 		perm.AccessMode = perm_model.AccessModeOwner
+		outcome = util.Iif(user.IsAdmin, "site_admin", "owner")
 		return perm, nil
 	}
 
@@ -479,8 +604,10 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 	if err != nil {
 		return perm, err
 	}
+	span.SetAttributes(attribute.Int64("access_mode_stored", int64(perm.AccessMode)))
 
 	if !repo.Owner.IsOrganization() {
+		outcome = "individual"
 		return perm, nil
 	}
 
@@ -493,7 +620,16 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 	if err != nil {
 		return perm, err
 	}
+	teamMaxMode := perm_model.AccessModeNone
+	for _, team := range perm.orgRepoTeams {
+		teamMaxMode = max(teamMaxMode, team.AccessMode)
+	}
+	span.SetAttributes(
+		attribute.Int64("team_count", int64(len(perm.orgRepoTeams))),
+		attribute.Int64("team_max_access_mode", int64(teamMaxMode)),
+	)
 	if len(perm.orgRepoTeams) == 0 {
+		outcome = "org_no_team"
 		return perm, nil
 	}
 
@@ -511,6 +647,7 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 		if team.IsOwnerTeam() || team.AccessMode == perm_model.AccessModeOwner {
 			perm.AccessMode = perm_model.AccessModeOwner
 			perm.unitsMode = nil
+			outcome = "org_owner_team"
 			return perm, nil
 		}
 		if team.AccessMode == perm_model.AccessModeAdmin {
@@ -518,31 +655,59 @@ func GetIndividualUserRepoPermission(ctx context.Context, repo *repo_model.Repos
 		}
 	}
 
+	teamUnitMaxMode := perm_model.AccessModeNone
 	for _, u := range repo.Units {
 		for _, team := range perm.orgRepoTeams {
 			teamMode, _ := team.UnitAccessModeEx(ctx, u.Type)
+			teamUnitMaxMode = max(teamUnitMaxMode, teamMode)
 			unitAccessMode := max(perm.unitsMode[u.Type], minAccessMode, teamMode)
 			perm.unitsMode[u.Type] = unitAccessMode
 		}
 	}
-
+	span.SetAttributes(attribute.Int64("team_unit_max_access_mode", int64(teamUnitMaxMode)))
+	outcome = "org_team"
 	return perm, err
 }
 
 func IsUserRepoAdmin(ctx context.Context, repo *repo_model.Repository, user *user_model.User) bool {
-	return (user != nil && user.IsAdmin) || IsUserRealRepoAdmin(ctx, repo, user)
+	if user != nil && user.IsAdmin {
+		_, span := tracer.Start(ctx, "repo_admin_check", trace.WithAttributes(
+			attribute.Int64("repo_id", repo.ID),
+			attribute.Int64("owner_id", repo.OwnerID),
+			attribute.Int64("actor_id", user.ID),
+			attribute.Bool("actor_is_admin", true),
+			attribute.String("outcome", "admin_site"),
+		))
+		span.End()
+		return true
+	}
+	return IsUserRealRepoAdmin(ctx, repo, user)
 }
 
 // IsUserRealRepoAdmin check if this user is real repo admin (but not a site admin who also has repo admin access)
-func IsUserRealRepoAdmin(ctx context.Context, repo *repo_model.Repository, user *user_model.User) bool {
+func IsUserRealRepoAdmin(ctx context.Context, repo *repo_model.Repository, user *user_model.User) (isAdmin bool) {
 	if user == nil || repo == nil {
 		return false
 	}
+	ctx, span := tracer.Start(ctx, "repo_admin_check", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("actor_id", user.ID),
+		attribute.Bool("actor_is_admin", user.IsAdmin),
+	))
+	var err error
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.String("outcome", util.Iif(isAdmin, "admin", "not_admin")))
+		}
+		endSpan(span, err)
+	}()
 
 	mode, err := modeByOwnerAndAccess(ctx, user, repo)
 	if err != nil {
 		return false
 	}
+	span.SetAttributes(attribute.Int64("access_mode_stored", int64(mode)))
 	if mode >= perm_model.AccessModeAdmin {
 		return true
 	}
@@ -551,6 +716,11 @@ func IsUserRealRepoAdmin(ctx context.Context, repo *repo_model.Repository, user 
 	if err != nil {
 		return false
 	}
+	teamMaxMode := perm_model.AccessModeNone
+	for _, team := range teams {
+		teamMaxMode = max(teamMaxMode, team.AccessMode)
+	}
+	span.SetAttributes(attribute.Int64("team_max_access_mode", int64(teamMaxMode)))
 
 	for _, team := range teams {
 		if team.AccessMode >= perm_model.AccessModeAdmin {
@@ -629,8 +799,22 @@ func GetUsersWithAnyUnitAccess(ctx context.Context, repo *repo_model.Repository,
 	return users, nil
 }
 
-func GetUserIDsWithAnyUnitAccess(ctx context.Context, repo *repo_model.Repository, mode perm_model.AccessMode, unitType unit.Type, moreUnitTypes ...unit.Type) (container.Set[int64], error) {
-	userIDs := container.Set[int64]{}
+func GetUserIDsWithAnyUnitAccess(ctx context.Context, repo *repo_model.Repository, mode perm_model.AccessMode, unitType unit.Type, moreUnitTypes ...unit.Type) (userIDs container.Set[int64], err error) {
+	ctx, span := tracer.Start(ctx, "repo_users_with_access_list", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("access_mode_required", int64(mode)),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("user_count", int64(len(userIDs))),
+				attribute.Bool("owner_listed", userIDs.Contains(repo.OwnerID)),
+			)
+		}
+		endSpan(span, err)
+	}()
+	userIDs = container.Set[int64]{}
 	e := db.GetEngine(ctx)
 	accesses := make([]*Access, 0, 10)
 	if err := e.Where("repo_id = ? AND mode >= ?", repo.ID, mode).Find(&accesses); err != nil {
@@ -643,6 +827,10 @@ func GetUserIDsWithAnyUnitAccess(ctx context.Context, repo *repo_model.Repositor
 	if err := repo.LoadOwner(ctx); err != nil {
 		return nil, err
 	}
+	span.SetAttributes(
+		attribute.Bool("owner_is_org", repo.Owner.IsOrganization()),
+		attribute.Int64("access_row_count", int64(len(accesses))),
+	)
 	if !repo.Owner.IsOrganization() {
 		userIDs.Add(repo.Owner.ID)
 	} else {
@@ -650,6 +838,7 @@ func GetUserIDsWithAnyUnitAccess(ctx context.Context, repo *repo_model.Repositor
 		if err != nil {
 			return nil, err
 		}
+		span.SetAttributes(attribute.Int64("team_user_count", int64(len(teamUserIDs))))
 		userIDs.AddMultiple(teamUserIDs...)
 	}
 	return userIDs, nil
@@ -685,16 +874,37 @@ func RepoUserPermissionCacheKey(repoID int64, doer *user_model.User) string {
 }
 
 // CanReadWorkflowCrossRepo checks whether the run can read workflow files from targetRepo.
-func CanReadWorkflowCrossRepo(ctx context.Context, targetRepo *repo_model.Repository, run *actions_model.ActionRun) (bool, error) {
+func CanReadWorkflowCrossRepo(ctx context.Context, targetRepo *repo_model.Repository, run *actions_model.ActionRun) (allowed bool, err error) {
+	ctx, span := tracer.Start(ctx, "repo_permission_workflow_read", trace.WithAttributes(
+		attribute.Int64("repo_id", targetRepo.ID),
+		attribute.Int64("owner_id", targetRepo.OwnerID),
+		attribute.Bool("repo_is_private", targetRepo.IsPrivate),
+		attribute.Int64("run_id", run.ID),
+		attribute.Bool("run_is_fork_pr", run.IsForkPullRequest),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.String("outcome", outcome))
+		}
+		endSpan(span, err)
+	}()
 	if err := run.LoadRepo(ctx); err != nil {
 		return false, err
 	}
+	span.SetAttributes(
+		attribute.Int64("run_repo_id", run.Repo.ID),
+		attribute.Int64("run_repo_owner_id", run.Repo.OwnerID),
+		attribute.Bool("run_repo_is_private", run.Repo.IsPrivate),
+	)
 	if targetRepo.IsPrivate && !run.Repo.IsPrivate {
+		outcome = "refused_private_from_public"
 		return false, nil
 	}
 
 	// (1) Same owner: allowed by owner policy (fork-PR scrubbing handled inside).
 	if checkSameOwnerCrossRepoAccess(ctx, run.Repo, targetRepo, run.IsForkPullRequest) {
+		outcome = "allowed_owner_policy"
 		return true, nil
 	}
 
@@ -702,6 +912,7 @@ func CanReadWorkflowCrossRepo(ctx context.Context, targetRepo *repo_model.Reposi
 	if run.Repo.IsPrivate && !run.IsForkPullRequest {
 		if actionsUnit, err := targetRepo.GetUnit(ctx, unit.TypeActions); err == nil {
 			if actionsUnit.ActionsConfig().IsCollaborativeOwner(run.Repo.OwnerID) {
+				outcome = "allowed_collaborative_owner"
 				return true, nil
 			}
 		}
@@ -713,16 +924,34 @@ func CanReadWorkflowCrossRepo(ctx context.Context, targetRepo *repo_model.Reposi
 	if err != nil {
 		return false, err
 	}
-	return botPerm.AccessMode >= perm_model.AccessModeRead, nil
+	span.SetAttributes(attribute.Int64("bot_access_mode", int64(botPerm.AccessMode)))
+	allowed = botPerm.AccessMode >= perm_model.AccessModeRead
+	outcome = util.Iif(allowed, "allowed_bot_read", "refused")
+	return allowed, nil
 }
 
-func CanDoerManageRepoDangerZone(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, perm *Permission) bool {
+func CanDoerManageRepoDangerZone(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, perm *Permission) (allowed bool) {
+	ctx, span := tracer.Start(ctx, "repo_permission_danger_zone", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("access_mode_granted", int64(perm.AccessMode)),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(allowed, "allowed", "refused")))
+		span.End()
+	}()
 	if perm.IsOwner() {
 		return true
 	}
 
 	// FIXME: ORG-REPO-ADMIN-DANGER-ZONE: this is the legacy logic, "org repo admin" can delete a repo
 	// Ideally we need a new field in like "AdminManageDangerZone" to control this permission, but for now we keep the legacy logic
+	teamMaxMode := perm_model.AccessModeNone
+	for _, team := range perm.orgRepoTeams {
+		teamMaxMode = max(teamMaxMode, team.AccessMode)
+	}
+	span.SetAttributes(attribute.Int64("team_max_access_mode", int64(teamMaxMode)))
 	for _, team := range perm.orgRepoTeams {
 		if team.AccessMode >= perm_model.AccessModeAdmin {
 			return true
@@ -735,19 +964,41 @@ func CanDoerManageRepoDangerZone(ctx context.Context, doer *user_model.User, rep
 	// Keep in mind: the newly created repo isn't in any org team, it only has the doer as a collaborator with admin access.
 	// So we need to get all the teams of the doer to check.
 	allowCreateRepo := false
-	doerOrgTeams, _ := organization.GetUserOrgTeams(ctx, repo.OwnerID, doer.ID)
+	doerOrgTeams, err := organization.GetUserOrgTeams(ctx, repo.OwnerID, doer.ID)
+	if err != nil {
+		span.RecordError(err) // treated as no team, so the doer is refused
+		span.SetStatus(codes.Error, err.Error())
+	}
 	for _, team := range doerOrgTeams {
 		if allowCreateRepo = team.CanCreateOrgRepo; allowCreateRepo {
 			break
 		}
 	}
+	span.SetAttributes(attribute.Bool("actor_team_can_create_repo", allowCreateRepo))
 	return allowCreateRepo && perm.IsAdmin()
 }
 
-func CanDoerManageOrgRepoCollaboratorTeam(ctx context.Context, repo *repo_model.Repository, perm *Permission) bool {
-	_ = repo.LoadOwner(ctx)
+func CanDoerManageOrgRepoCollaboratorTeam(ctx context.Context, repo *repo_model.Repository, perm *Permission) (allowed bool) {
+	ctx, span := tracer.Start(ctx, "repo_permission_team_manage", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("access_mode_granted", int64(perm.AccessMode)),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(allowed, "allowed", "refused")))
+		span.End()
+	}()
+	if err := repo.LoadOwner(ctx); err != nil {
+		span.RecordError(err) // the owner stays unknown, so the doer is refused
+		span.SetStatus(codes.Error, err.Error())
+	}
 	if repo.Owner == nil || !repo.Owner.IsOrganization() {
+		span.SetAttributes(attribute.Bool("owner_is_org", false))
 		return false
 	}
+	span.SetAttributes(
+		attribute.Bool("owner_is_org", true),
+		attribute.Bool("org_repo_admin_change_team_access", repo.Owner.RepoAdminChangeTeamAccess),
+	)
 	return perm.IsOwner() || perm.IsAdmin() && repo.Owner.RepoAdminChangeTeamAccess
 }

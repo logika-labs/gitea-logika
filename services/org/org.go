@@ -6,6 +6,7 @@ package org
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	actions_model "gitea.dev/models/actions"
 	activities_model "gitea.dev/models/activities"
@@ -24,6 +25,9 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/services/audit"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // deleteOrganization deletes models associated to an organization.
@@ -55,7 +59,27 @@ func deleteOrganization(ctx context.Context, org *org_model.Organization) error 
 }
 
 // DeleteOrganization completely and permanently deletes everything of organization.
-func DeleteOrganization(ctx context.Context, org *org_model.Organization, purge bool) error {
+func DeleteOrganization(ctx context.Context, org *org_model.Organization, purge bool) (err error) {
+	ctx, span := tracer.Start(ctx, "org_delete", trace.WithAttributes(
+		attribute.Int64("org_id", org.ID),
+		attribute.Bool("purge_requested", purge),
+	))
+	outcome := "failed"
+	defer func() {
+		if outcome == "deleted" {
+			orgLeft, _ := db.GetEngine(ctx).ID(org.ID).Exist(new(user_model.User))
+			reposLeft, _ := db.GetEngine(ctx).Where("owner_id = ?", org.ID).Count(new(repo_model.Repository))
+			membersLeft, _ := db.GetEngine(ctx).Where("org_id = ?", org.ID).Count(new(org_model.OrgUser))
+			teamsLeft, _ := db.GetEngine(ctx).Where("org_id = ?", org.ID).Count(new(org_model.Team))
+			span.SetAttributes(
+				attribute.Bool("org_left", orgLeft),
+				attribute.Int64("repos_left", reposLeft),
+				attribute.Int64("org_members_left", membersLeft),
+				attribute.Int64("teams_left", teamsLeft),
+			)
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
 	// outside the transaction below, because each repository deletion owns one and deletes storage after committing
 	if purge {
 		if err := repo_service.DeleteOwnerRepositoriesDirectly(ctx, org.AsUser()); err != nil {
@@ -69,6 +93,7 @@ func DeleteOrganization(ctx context.Context, org *org_model.Organization, purge 
 		if err != nil {
 			return fmt.Errorf("GetRepositoryCount: %w", err)
 		} else if count > 0 {
+			outcome = "refused_owns_repos"
 			return repo_model.ErrUserOwnRepos{UID: org.ID}
 		}
 
@@ -76,6 +101,7 @@ func DeleteOrganization(ctx context.Context, org *org_model.Organization, purge 
 		if ownsPackages, err := packages_model.HasOwnerPackages(ctx, org.ID); err != nil {
 			return fmt.Errorf("HasOwnerPackages: %w", err)
 		} else if ownsPackages {
+			outcome = "refused_owns_packages"
 			return packages_model.ErrUserOwnPackages{UID: org.ID}
 		}
 
@@ -88,6 +114,7 @@ func DeleteOrganization(ctx context.Context, org *org_model.Organization, purge 
 	}
 
 	audit.Record(ctx, audit_model.OrganizationDelete, org.AsUser())
+	outcome = "deleted"
 
 	// FIXME: system notice
 	// Note: There are something just cannot be roll back,
@@ -157,8 +184,26 @@ func updateRepoForVisibilityChanged(ctx context.Context, repo *repo_model.Reposi
 	return nil
 }
 
-func ChangeOrganizationVisibility(ctx context.Context, org *org_model.Organization, visibility structs.VisibleType) error {
+func ChangeOrganizationVisibility(ctx context.Context, org *org_model.Organization, visibility structs.VisibleType) (err error) {
+	ctx, span := tracer.Start(ctx, "org_visibility_change", trace.WithAttributes(
+		attribute.Int64("org_id", org.ID),
+		attribute.String("org_visibility_before", org.Visibility.String()),
+		attribute.String("org_visibility_requested", visibility.String()),
+	))
+	outcome := "failed"
+	reposUpdated := 0
+	defer func() {
+		if outcome == "changed" {
+			stored, getErr := org_model.GetOrgByID(ctx, org.ID)
+			if getErr == nil {
+				span.SetAttributes(attribute.String("org_visibility_after", stored.Visibility.String()))
+			}
+			span.SetAttributes(attribute.Int64("repos_updated", int64(reposUpdated)))
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
 	if org.Visibility == visibility {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
@@ -180,11 +225,14 @@ func ChangeOrganizationVisibility(ctx context.Context, org *org_model.Organizati
 			if err := updateRepoForVisibilityChanged(ctx, repo, visibility == structs.VisibleTypePrivate); err != nil {
 				return fmt.Errorf("updateRepoForVisibilityChanged: %w", err)
 			}
+			reposUpdated++
 		}
+		span.SetAttributes(attribute.Int64("org_repos_count", int64(len(repos))))
 		return nil
 	}); err != nil {
 		return err
 	}
+	outcome = "changed"
 
 	audit.Record(ctx, audit_model.OrganizationVisibility, org.AsUser(),
 		"old_visibility", oldVisibility.String(), "new_visibility", visibility.String())
@@ -194,17 +242,40 @@ func ChangeOrganizationVisibility(ctx context.Context, org *org_model.Organizati
 
 // UpdateOrgEmailAddress validates and updates the organization's contact email.
 // A nil email means no change.
-func UpdateOrgEmailAddress(ctx context.Context, org *org_model.Organization, email *string) error {
+func UpdateOrgEmailAddress(ctx context.Context, org *org_model.Organization, email *string) (err error) {
 	if email == nil {
 		return nil
 	}
+	ctx, span := tracer.Start(ctx, "org_email_update", trace.WithAttributes(
+		attribute.Int64("org_id", org.ID),
+		attribute.Bool("org_email_cleared", *email == ""),
+		attribute.Int64("org_email_length_requested", int64(len(*email))),
+		attribute.Int64("org_email_at_count", int64(strings.Count(*email, "@"))),
+	))
+	outcome := "failed"
+	defer func() {
+		if outcome == "updated" {
+			if stored, getErr := org_model.GetOrgByID(ctx, org.ID); getErr == nil {
+				span.SetAttributes(
+					attribute.Bool("stored_email_matches_requested", stored.Email == *email),
+					attribute.Int64("org_email_length_after", int64(len(stored.Email))),
+				)
+			}
+		}
+		endOutcomeSpan(span, outcome, err)
+	}()
 
 	if *email != "" {
 		if err := user_model.ValidateEmail(*email); err != nil {
+			outcome = "refused_invalid_email"
 			return err
 		}
 	}
 
 	org.Email = *email
-	return user_model.UpdateUserCols(ctx, org.AsUser(), "email")
+	if err = user_model.UpdateUserCols(ctx, org.AsUser(), "email"); err != nil {
+		return err
+	}
+	outcome = "updated"
+	return nil
 }

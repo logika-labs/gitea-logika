@@ -15,6 +15,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 var (
@@ -29,6 +31,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 
 // DownloadPackageFile serves the specific generic package.
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeGeneric).End()
 	s, u, pf, err := packages_service.OpenFileForDownloadByPackageNameAndVersion(
 		ctx,
 		&packages_service.PackageInfo{
@@ -66,6 +69,7 @@ func isValidFileName(filename string) bool {
 // UploadPackage uploads the specific generic package.
 // Duplicated packages get rejected.
 func UploadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeGeneric).End()
 	packageName := ctx.PathParam("packagename")
 	filename := ctx.PathParam("filename")
 
@@ -100,6 +104,7 @@ func UploadPackage(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	_, _, err = packages_service.CreatePackageOrAddFileToExisting(
 		ctx,
@@ -138,6 +143,7 @@ func UploadPackage(ctx *context.Context) {
 
 // DeletePackage deletes the specific generic package.
 func DeletePackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeGeneric).End()
 	err := packages_service.RemovePackageVersionByNameAndVersion(
 		ctx,
 		ctx.Doer,
@@ -156,12 +162,14 @@ func DeletePackage(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogVersionRemaining(ctx, ctx.Package.Owner.ID, packages_model.TypeGeneric, ctx.PathParam("packagename"), ctx.PathParam("packageversion"))
 
 	ctx.Status(http.StatusNoContent)
 }
 
 // DeletePackageFile deletes the specific file of a generic package.
 func DeletePackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeGeneric).End()
 	pv, pf, err := func() (*packages_model.PackageVersion, *packages_model.PackageFile, error) {
 		pv, err := packages_model.GetVersionByNameAndVersion(ctx, ctx.Package.Owner.ID, packages_model.TypeGeneric, ctx.PathParam("packagename"), ctx.PathParam("packageversion"))
 		if err != nil {

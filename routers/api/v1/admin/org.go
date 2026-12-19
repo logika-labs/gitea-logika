@@ -17,6 +17,8 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // CreateOrg api for create organization
@@ -45,6 +47,8 @@ func CreateOrg(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_admin_create_org")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateOrgOption](ctx)
 
@@ -53,6 +57,8 @@ func CreateOrg(ctx *context.APIContext) {
 		visibility = api.VisibilityModes[form.Visibility]
 	}
 
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.String("org_visibility_requested", string(form.Visibility)),
+		attribute.String("org_new_name_requested", form.UserName))
 	org := &organization.Organization{
 		Name:        form.UserName,
 		FullName:    form.FullName,
@@ -74,6 +80,18 @@ func CreateOrg(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 		}
 		return
+	}
+
+	if stored, err := user_model.GetUserByID(ctx, org.ID); err != nil {
+		span.Fail(err)
+	} else {
+		isOwner, err := organization.IsOrganizationOwner(ctx, org.ID, ctx.ContextUser.ID)
+		if err != nil {
+			span.Fail(err)
+		}
+		span.LogAPIAttrs(attribute.Int64("org_id", stored.ID), attribute.String("org_visibility_after", stored.Visibility.String()),
+			attribute.String("org_name_after", stored.LowerName), attribute.Int64("user_type", int64(stored.Type)),
+			attribute.Bool("user_is_org_owner_after", isOwner))
 	}
 
 	audit.Record(ctx, audit_model.OrganizationCreate, org.AsUser())
@@ -102,6 +120,8 @@ func GetAllOrgs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/OrganizationList"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.GetAllOrgs"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -116,6 +136,13 @@ func GetAllOrgs(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	outside := 0
+	for _, u := range users {
+		if u.Type != user_model.UserTypeOrganization {
+			outside++
+		}
+	}
+	utils.LogListed(ctx, "admin.GetAllOrgs", listOptions, len(users), maxResults, attribute.Int64("listed_outside_filter", int64(outside)))
 	orgs := make([]*api.Organization, len(users))
 	for i := range users {
 		orgs[i] = convert.ToOrganization(ctx, organization.OrgFromUser(users[i]))

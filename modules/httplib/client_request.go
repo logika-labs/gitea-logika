@@ -15,6 +15,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var defaultTransport = sync.OnceValue(func() http.RoundTripper {
@@ -108,7 +116,25 @@ func (r *ClientRequest) Body(data any) *ClientRequest {
 
 // Response executes request client and returns the response.
 // Caller MUST close the response body if no error occurs.
-func (r *ClientRequest) Response() (*http.Response, error) {
+func (r *ClientRequest) Response() (resp *http.Response, err error) {
+	ctx, span := tracer.Start(r.req.Context(), "http_client_request", trace.WithAttributes(attribute.String("http_client_method", r.req.Method)))
+	defer func() {
+		attrs := []attribute.KeyValue{attribute.String("outcome", util.Iif(err == nil, "answered", "failed"))}
+		if r.req.URL != nil {
+			attrs = append(attrs, attribute.String("http_client_host", r.req.URL.Host))
+		}
+		if resp != nil {
+			attrs = append(attrs, attribute.Int64("http_client_status", int64(resp.StatusCode)))
+		}
+		span.SetAttributes(attrs...)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(r.req.Header))
+
 	var paramBody string
 	if len(r.params) > 0 {
 		var buf bytes.Buffer
@@ -133,7 +159,6 @@ func (r *ClientRequest) Response() (*http.Response, error) {
 		r.Body(paramBody) // string
 	}
 
-	var err error
 	r.req.URL, err = url.Parse(r.url)
 	if err != nil {
 		return nil, err

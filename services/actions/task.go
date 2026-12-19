@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -63,14 +66,50 @@ func releaseTaskForRunnerCleanup(t *actions_model.ActionTask) {
 	}
 }
 
-func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv1.Task, bool, error) {
+// unmatchedRunsOn counts the runs-on labels the runner doesn't carry (labels compare case-insensitively)
+func unmatchedRunsOn(runsOn, runnerLabels []string) int {
+	n := 0
+	for _, want := range runsOn {
+		found := false
+		for _, have := range runnerLabels {
+			if strings.EqualFold(want, have) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			n++
+		}
+	}
+	return n
+}
+
+func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (_ *runnerv1.Task, _ bool, err error) {
 	var (
 		task       *runnerv1.Task
 		job        *actions_model.ActionRunJob
 		actionTask *actions_model.ActionTask
 	)
 
+	ctx, span := tracer.Start(ctx, "actions_task_assign", trace.WithAttributes(
+		attribute.Int64("runner_id", runner.ID),
+		attribute.Int64("runner_owner_id", runner.OwnerID),
+		attribute.Int64("runner_repo_id", runner.RepoID),
+		attribute.Bool("runner_is_disabled", runner.IsDisabled),
+		attribute.Bool("runner_ephemeral", runner.Ephemeral),
+		attribute.StringSlice("runner_labels", runner.AgentLabels),
+	))
+	outcome := "failed"
+	defer func() {
+		if outcome == "refused_ephemeral_used" || outcome == "released_request_gone" {
+			finishSpan(span, nil, outcome) // the runner's own state, not a failure of ours
+			return
+		}
+		finishSpan(span, err, outcome)
+	}()
+
 	if runner.IsDisabled {
+		outcome = "skipped_runner_disabled"
 		return nil, false, nil
 	}
 
@@ -82,7 +121,9 @@ func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 			return nil, false, err
 		}
 		if has {
+			span.SetAttributes(attribute.String("ephemeral_task_status", task.Status.String()))
 			if task.Status.In(actions_model.StatusWaiting, actions_model.StatusRunning, actions_model.StatusBlocked, actions_model.StatusCancelling) {
+				outcome = "skipped_ephemeral_busy"
 				return nil, false, nil
 			}
 			// task has been finished, remove it
@@ -90,6 +131,7 @@ func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 			if err != nil {
 				return nil, false, err
 			}
+			outcome = "refused_ephemeral_used"
 			return nil, false, errors.New("runner has been removed")
 		}
 	}
@@ -101,10 +143,31 @@ func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 		return nil, false, fmt.Errorf("CreateTaskForRunner: %w", err)
 	}
 	if t == nil {
+		outcome = "none_available"
 		return nil, false, nil
 	}
 
 	task, job, err = buildRunnerTask(ctx, t)
+	if job != nil {
+		span.SetAttributes(
+			attribute.Int64("task_id", t.ID),
+			attribute.Int64("job_id", job.ID),
+			attribute.Int64("run_id", job.RunID),
+			attribute.Int64("repo_id", job.RepoID),
+			attribute.Int64("owner_id", job.OwnerID),
+			attribute.StringSlice("job_runs_on", job.RunsOn),
+			attribute.Int64("job_runs_on_unmatched", int64(unmatchedRunsOn(job.RunsOn, runner.AgentLabels))),
+		)
+		if job.Run != nil {
+			span.SetAttributes(
+				attribute.Bool("run_is_fork_pull_request", job.Run.IsForkPullRequest),
+				attribute.String("workflow_trigger_event", job.Run.TriggerEvent),
+			)
+		}
+	}
+	if task != nil {
+		span.SetAttributes(attribute.Int64("task_secrets_count", int64(len(task.Secrets))))
+	}
 	if err != nil {
 		// The job was already claimed but assembling its payload failed; release the
 		// claim so the job returns to the waiting queue instead of being stranded in
@@ -126,9 +189,11 @@ func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 	// Release the claim so another runner can pick the job up.
 	if err := ctx.Err(); err != nil {
 		releaseTaskForRunnerCleanup(t)
+		outcome = "released_request_gone"
 		return nil, false, err
 	}
 
+	outcome = "assigned"
 	return task, true, nil
 }
 

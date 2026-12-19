@@ -11,6 +11,8 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -62,7 +64,12 @@ func LookupUserRedirect(ctx context.Context, userName string) (int64, error) {
 }
 
 // NewUserRedirect create a new user redirect
-func NewUserRedirect(ctx context.Context, ID int64, oldUserName, newUserName string) error {
+func NewUserRedirect(ctx context.Context, ID int64, oldUserName, newUserName string) (err error) {
+	ctx, span := tracer.Start(ctx, "user_redirect_create", trace.WithAttributes(
+		attribute.Int64("user_id", ID),
+		attribute.Bool("user_name_changed", !strings.EqualFold(oldUserName, newUserName)),
+	))
+	defer func() { endSpan(span, err) }()
 	oldUserName = strings.ToLower(oldUserName)
 	newUserName = strings.ToLower(newUserName)
 
@@ -74,16 +81,48 @@ func NewUserRedirect(ctx context.Context, ID int64, oldUserName, newUserName str
 		return err
 	}
 
-	return db.Insert(ctx, &Redirect{
+	if err := db.Insert(ctx, &Redirect{
 		LowerName:      oldUserName,
 		RedirectUserID: ID,
-	})
+	}); err != nil {
+		return err
+	}
+	var oldTo []*Redirect
+	if err := db.GetEngine(ctx).Where(builder.Eq{"lower_name": oldUserName}).Find(&oldTo); err != nil {
+		return err
+	}
+	newRows, err := db.GetEngine(ctx).Where(builder.Eq{"lower_name": newUserName}).Count(new(Redirect))
+	if err != nil {
+		return err
+	}
+	toUser := int64(0)
+	if len(oldTo) == 1 {
+		toUser = oldTo[0].RedirectUserID
+	}
+	span.SetAttributes(
+		attribute.Int64("redirect_rows_old_name", int64(len(oldTo))),
+		attribute.Int64("redirect_old_name_user_id", toUser),
+		attribute.Int64("redirect_rows_new_name", newRows),
+	)
+	return nil
 }
 
 // DeleteUserRedirect delete any redirect from the specified user name to
 // anything else
-func DeleteUserRedirect(ctx context.Context, userName string) error {
+func DeleteUserRedirect(ctx context.Context, userName string) (err error) {
+	ctx, span := tracer.Start(ctx, "user_redirect_delete", trace.WithAttributes(
+		attribute.Int("user_name_length", len(userName)),
+	))
+	defer func() { endSpan(span, err) }()
 	userName = strings.ToLower(userName)
-	_, err := db.GetEngine(ctx).Delete(&Redirect{LowerName: userName})
-	return err
+	before, err := db.GetEngine(ctx).Count(new(Redirect))
+	if err != nil {
+		return err
+	}
+	n, err := db.GetEngine(ctx).Delete(&Redirect{LowerName: userName})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("redirect_rows_before", before), attribute.Int64("rows_deleted", n))
+	return nil
 }

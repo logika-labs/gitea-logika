@@ -5,6 +5,7 @@
 package user
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -24,8 +25,11 @@ import (
 	"gitea.dev/routers/web/feed"
 	"gitea.dev/routers/web/org"
 	shared_user "gitea.dev/routers/web/shared/user"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	feed_service "gitea.dev/services/feed"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -327,9 +331,17 @@ func prepareUserProfileTabData(ctx *context.Context, profileDbRepo *repo_model.R
 
 // ActionUserFollow is for follow/unfollow user request
 func ActionUserFollow(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_user_write",
+		attribute.String("user_web_action", ctx.FormString("action")),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	isOrg := ctx.ContextUser.IsOrganization()
+	op.SetWebAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Bool("target_is_org", isOrg), attribute.String("target_visibility", ctx.ContextUser.Visibility.String()))
 	if isOrg && !organization.HasOrgOrUserVisible(ctx, ctx.ContextUser, ctx.Doer) ||
 		!isOrg && !user_model.IsUserVisibleToViewer(ctx, ctx.ContextUser, ctx.Doer) {
+		op.Outcome("refused_not_visible")
 		ctx.NotFound(nil)
 		return
 	}
@@ -342,9 +354,16 @@ func ActionUserFollow(ctx *context.Context) {
 		err = user_model.UnfollowUser(ctx, ctx.Doer.ID, ctx.ContextUser.ID)
 	}
 	if err != nil {
+		if errors.Is(err, user_model.ErrBlockedUser) {
+			op.Outcome("refused_blocked")
+		} else {
+			op.Fail(err)
+		}
 		ctx.ServerError("ActionUserFollow", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Bool("is_following_after", user_model.IsFollowing(ctx, ctx.Doer.ID, ctx.ContextUser.ID)))
+	op.Outcome("done")
 
 	if _, err := shared_user.RenderUserOrgHeader(ctx); err != nil {
 		ctx.ServerError("RenderUserOrgHeader", err)

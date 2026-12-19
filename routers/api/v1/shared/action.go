@@ -6,10 +6,13 @@ package shared
 import (
 	"fmt"
 	"net/http"
+	"slices"
 
 	actions_model "gitea.dev/models/actions"
 	"gitea.dev/models/db"
+	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/git"
@@ -22,6 +25,7 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 
+	"go.opentelemetry.io/otel/attribute"
 	"xorm.io/builder"
 )
 
@@ -46,6 +50,9 @@ func actionsOwnerAccessibleRepoIDsSubQuery(ctx *context.APIContext, ownerID int6
 // runAttemptID, when set, additionally limits the result to jobs of the specified run attempt. Only takes effect when runID > 0.
 // Access rights are checked at the API route level
 func ListJobs(ctx *context.APIContext, ownerID, repoID, runID int64, runAttemptID optional.Option[int64]) {
+	span := utils.StartAPISpan(ctx, "api_shared_list", append(scopeAttrs(ctx, ownerID, repoID), attribute.String("api_operation", "shared.ListJobs"), attribute.Int64("run_id", runID))...)
+	defer span.End()
+
 	if ownerID != 0 && repoID != 0 {
 		setting.PanicInDevOrTesting("ownerID and repoID should not be both set")
 	}
@@ -112,6 +119,30 @@ func ListJobs(ctx *context.APIContext, ownerID, repoID, runID int64, runAttemptI
 		}
 		res.Entries[i] = convertedWorkflowJob
 	}
+	otherScope, private, mismatched := 0, 0, 0
+	jobRepos := make([]*repo_model.Repository, 0, len(jobs))
+	for _, job := range jobs {
+		rowOwnerID := job.OwnerID
+		if job.Run != nil && job.Run.Repo != nil {
+			rowOwnerID = job.Run.Repo.OwnerID
+		}
+		if !inActionsScope(rowOwnerID, job.RepoID, ownerID, repoID) {
+			otherScope++
+		}
+		if job.Run != nil && job.Run.Repo != nil {
+			jobRepos = append(jobRepos, job.Run.Repo)
+			if job.Run.Repo.IsPrivate {
+				private++
+			}
+		}
+		if (len(opts.Statuses) > 0 && !slices.Contains(opts.Statuses, job.Status)) || (runID > 0 && job.RunID != runID) ||
+			(opts.RunAttemptID.Has() && job.RunAttemptID != opts.RunAttemptID.Value()) {
+			mismatched++
+		}
+	}
+	span.LogAPIAttrs(append(listAttrs(ctx, listOptions.PageSize, len(jobs), total, otherScope, private, mismatched),
+		attribute.Bool("actions_access_filtered", opts.AccessibleRepoIDsSubQuery != nil))...)
+	logUnreadableRepos(ctx, span, opts.AccessibleRepoIDsSubQuery != nil, jobRepos)
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, &res)
@@ -153,6 +184,9 @@ func convertToInternal(s string) ([]actions_model.Status, error) {
 // workflowID filters runs by workflow file name (e.g. "build.yml"), empty means no filter
 // Access rights are checked at the API route level
 func ListRuns(ctx *context.APIContext, ownerID, repoID int64, workflowID string) {
+	span := utils.StartAPISpan(ctx, "api_shared_list", append(scopeAttrs(ctx, ownerID, repoID), attribute.String("api_operation", "shared.ListRuns"))...)
+	defer span.End()
+
 	if ownerID != 0 && repoID != 0 {
 		setting.PanicInDevOrTesting("ownerID and repoID should not be both set")
 	}
@@ -224,6 +258,35 @@ func ListRuns(ctx *context.APIContext, ownerID, repoID int64, workflowID string)
 		return
 	}
 
+	otherScope, private, mismatched, withoutRepo := 0, 0, 0, 0
+	for _, run := range runs {
+		rowOwnerID := run.OwnerID
+		if run.Repo != nil {
+			rowOwnerID = run.Repo.OwnerID
+		}
+		if !inActionsScope(rowOwnerID, run.RepoID, ownerID, repoID) {
+			otherScope++
+		}
+		if run.Repo == nil {
+			withoutRepo++
+		} else if run.Repo.IsPrivate {
+			private++
+		}
+		if (len(opts.Status) > 0 && !slices.Contains(opts.Status, run.Status)) ||
+			(opts.TriggerEvent != "" && run.TriggerEvent != string(opts.TriggerEvent)) ||
+			(opts.Ref != "" && run.Ref != opts.Ref) ||
+			(opts.TriggerUserID != 0 && run.TriggerUserID != opts.TriggerUserID) ||
+			(opts.CommitSHA != "" && run.CommitSHA != opts.CommitSHA) ||
+			(workflowID != "" && run.WorkflowID != workflowID) {
+			mismatched++
+		}
+	}
+	defer func() {
+		span.LogAPIAttrs(append(listAttrs(ctx, listOptions.PageSize, len(res.Entries), total, otherScope, private, mismatched),
+			attribute.Int("runs_without_repo", withoutRepo), attribute.Bool("actions_access_filtered", opts.AccessibleRepoIDsSubQuery != nil))...)
+		logUnreadableRepos(ctx, span, opts.AccessibleRepoIDsSubQuery != nil, repos)
+	}()
+
 	res.Entries = make([]*api.ActionWorkflowRun, 0, len(runs))
 	for _, run := range runs {
 		if run.Repo == nil {
@@ -244,4 +307,42 @@ func ListRuns(ctx *context.APIContext, ownerID, repoID int64, workflowID string)
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, &res)
+}
+
+// inActionsScope is whether a run or job belongs to the level the list was asked for (the repository's current owner for an owner): all of them for the instance (0, 0).
+func inActionsScope(rowOwnerID, rowRepoID, ownerID, repoID int64) bool {
+	switch {
+	case repoID != 0:
+		return rowRepoID == repoID
+	case ownerID != 0:
+		return rowOwnerID == ownerID
+	}
+	return true
+}
+
+// logUnreadableRepos counts listed repositories with Actions enabled that the actor may not read, by the permission model rather than the access subquery the list ran.
+func logUnreadableRepos(ctx *context.APIContext, span *utils.APISpan, filtered bool, repos []*repo_model.Repository) {
+	if !filtered {
+		return
+	}
+	unreadable := 0
+	seen := make(map[int64]bool, len(repos))
+	for _, repo := range repos {
+		if seen[repo.ID] {
+			continue
+		}
+		seen[repo.ID] = true
+		if !repo.UnitEnabled(ctx, unit.TypeActions) { // the owner's subquery keeps runs of repos whose Actions unit was turned off later
+			continue
+		}
+		perm, err := access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
+		if err != nil {
+			span.Fail(err)
+			return
+		}
+		if !perm.CanRead(unit.TypeActions) {
+			unreadable++
+		}
+	}
+	span.LogAPIAttrs(attribute.Int("list_unreadable_returned", unreadable))
 }

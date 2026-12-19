@@ -31,6 +31,9 @@ import (
 
 	"github.com/felixge/fgprof"
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 // PIDFile could be set from build tag
@@ -177,6 +180,7 @@ func serveInstalled(c *cli.Command) error {
 	}
 
 	rootCfg := setting.CfgProvider
+	webServeSpan.SetAttributes(attribute.Bool("web_work_path_set_before", rootCfg.Section("").Key("WORK_PATH").String() != ""))
 	if rootCfg.Section("").Key("WORK_PATH").String() == "" {
 		saveCfg, err := rootCfg.PrepareSaving()
 		if err != nil {
@@ -189,6 +193,7 @@ func serveInstalled(c *cli.Command) error {
 			}
 		}
 	}
+	setWorkPathStored(webServeSpan)
 
 	// in old versions, user's custom web files are placed in "custom/public", and they were served as "http://domain.com/assets/xxx"
 	// now, Gitea only serves pre-defined files in the "custom/public" folder basing on the web root, the user should move their custom files to "custom/public/assets"
@@ -258,8 +263,37 @@ func servePprof() {
 	finished()
 }
 
-func runWeb(ctx context.Context, cmd *cli.Command) error {
+// webServeSpan lets serveInstalled log on the span runWeb keeps out of the server's context
+var webServeSpan trace.Span = noop.Span{}
+
+// setWorkPathStored logs whether app.ini on disk names the work path, read back apart from the in-memory config
+func setWorkPathStored(span trace.Span) {
+	cfg, err := setting.NewConfigProviderFromFile(setting.CustomConf)
+	if err != nil {
+		span.RecordError(err)
+		return
+	}
+	span.SetAttributes(attribute.Bool("web_work_path_set_after", cfg.Section("").Key("WORK_PATH").String() != ""))
+}
+
+func runWeb(ctx context.Context, cmd *cli.Command) (err error) {
+	// the span stays out of the context handed to the server, or every request of the server's life would be its child
+	_, span := tracer.Start(ctx, "web_serve", trace.WithAttributes(attribute.Bool("web_install_lock", setting.InstallLock)))
+	webServeSpan = span
+	var outcome string
+	defer func() {
+		span.SetAttributes(
+			attribute.String("web_protocol", string(setting.Protocol)),
+			attribute.Bool("acme_enabled", setting.EnableAcme),
+			attribute.String("web_http_port", setting.HTTPPort),
+		)
+		if cmd.IsSet("port") {
+			span.SetAttributes(attribute.String("web_port_requested", cmd.String("port")))
+		}
+		endSpan(span, outcome, err)
+	}()
 	if subCmdName, valid := isValidDefaultSubCommand(cmd); !valid {
+		outcome = "refused_unknown_command"
 		return fmt.Errorf("unknown command: %s", subCmdName)
 	}
 
@@ -283,10 +317,12 @@ func runWeb(ctx context.Context, cmd *cli.Command) error {
 	_ = templates.PageRenderer()
 
 	if !setting.InstallLock {
+		span.SetAttributes(attribute.Bool("web_served_installer", true))
 		if err := serveInstall(cmd); err != nil {
 			return err
 		}
 	} else {
+		span.SetAttributes(attribute.Bool("web_served_installer", false))
 		NoInstallListener()
 	}
 

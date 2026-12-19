@@ -21,6 +21,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -230,22 +232,51 @@ func SortLabelsForDisplay(labels []*Label) {
 }
 
 // NewLabel creates a new label
-func NewLabel(ctx context.Context, l *Label) error {
+func NewLabel(ctx context.Context, l *Label) (err error) {
+	ctx, span := tracer.Start(ctx, "label_record_create", trace.WithAttributes(
+		attribute.Int64("label_repo_id", l.RepoID),
+		attribute.Int64("label_org_id", l.OrgID),
+		attribute.String("label_color_requested", l.Color),
+		attribute.Int64("labels_requested", 1),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	color, err := label.NormalizeColor(l.Color)
 	if err != nil {
+		outcome = "refused_invalid_color"
 		return err
 	}
 	l.Color = color
 
-	return db.Insert(ctx, l)
+	if err = db.Insert(ctx, l); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("label_id", l.ID), attribute.String("label_color_stored", l.Color), attribute.Int64("labels_created", 1))
+	return nil
 }
 
 // NewLabels creates new labels
-func NewLabels(ctx context.Context, labels ...*Label) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func NewLabels(ctx context.Context, labels ...*Label) (err error) {
+	var repoID, orgID int64
+	if len(labels) > 0 {
+		repoID, orgID = labels[0].RepoID, labels[0].OrgID
+	}
+	ctx, span := tracer.Start(ctx, "label_record_create", trace.WithAttributes(
+		attribute.Int64("label_repo_id", repoID),
+		attribute.Int64("label_org_id", orgID),
+		attribute.Int64("labels_requested", int64(len(labels))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	created := int64(0)
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		for _, l := range labels {
 			color, err := label.NormalizeColor(l.Color)
 			if err != nil {
+				span.SetAttributes(attribute.String("label_color_requested", l.Color))
+				outcome = "refused_invalid_color"
 				return err
 			}
 			l.Color = color
@@ -253,37 +284,99 @@ func NewLabels(ctx context.Context, labels ...*Label) error {
 			if err := db.Insert(ctx, l); err != nil {
 				return err
 			}
+			created++
 		}
 		return nil
 	})
+	if err == nil {
+		span.SetAttributes(attribute.Int64("labels_created", created))
+	}
+	return err
 }
 
 // UpdateLabel updates label information.
-func UpdateLabel(ctx context.Context, l *Label) error {
+func UpdateLabel(ctx context.Context, l *Label) (err error) {
+	ctx, span := tracer.Start(ctx, "label_record_update", trace.WithAttributes(
+		attribute.Int64("label_id", l.ID),
+		attribute.Int64("label_repo_id", l.RepoID),
+		attribute.Int64("label_org_id", l.OrgID),
+		attribute.String("label_color_requested", l.Color),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	color, err := label.NormalizeColor(l.Color)
 	if err != nil {
+		outcome = "refused_invalid_color"
 		return err
 	}
 	l.Color = color
 
-	return updateLabelCols(ctx, l, "name", "description", "color", "exclusive", "exclusive_order", "archived_unix")
+	before, err := readInt64Cols(ctx, "label", l.ID, "repo_id", "org_id", "num_issues", "num_closed_issues")
+	if err != nil {
+		return err
+	}
+	if err = updateLabelCols(ctx, l, "name", "description", "color", "exclusive", "exclusive_order", "archived_unix"); err != nil {
+		return err
+	}
+	after, err := readInt64Cols(ctx, "label", l.ID, "repo_id", "org_id", "num_issues", "num_closed_issues")
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.String("label_color_stored", l.Color),
+		attribute.Int64("label_repo_id_before", before[0]),
+		attribute.Int64("label_org_id_before", before[1]),
+		attribute.Int64("label_repo_id_after", after[0]),
+		attribute.Int64("label_org_id_after", after[1]),
+		attribute.Int64("label_num_issues_after", after[2]),
+		attribute.Int64("label_num_closed_issues_after", after[3]),
+	)
+	return nil
 }
 
 // DeleteRepoLabel deletes a repository label.
 func DeleteRepoLabel(ctx context.Context, repoID, labelID int64) error {
-	return deleteLabel(ctx, labelID, builder.Eq{"repo_id": repoID, "org_id": 0})
+	return deleteLabel(ctx, labelID, repoID, 0)
 }
 
 // DeleteOrgLabel deletes an organization label.
 func DeleteOrgLabel(ctx context.Context, orgID, labelID int64) error {
-	return deleteLabel(ctx, labelID, builder.Eq{"org_id": orgID, "repo_id": 0})
+	return deleteLabel(ctx, labelID, 0, orgID)
 }
 
-func deleteLabel(ctx context.Context, labelID int64, ownerCond builder.Cond) error {
+func deleteLabel(ctx context.Context, labelID, repoID, orgID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "label_record_delete", trace.WithAttributes(
+		attribute.Int64("label_id", labelID),
+		attribute.Int64("label_repo_id", repoID),
+		attribute.Int64("label_org_id", orgID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	ownerCond := builder.Eq{"repo_id": repoID, "org_id": orgID}
 	return db.WithTx(ctx, func(ctx context.Context) error {
-		deleted, err := db.GetEngine(ctx).ID(labelID).Where(ownerCond).Delete(new(Label))
-		if err != nil || deleted == 0 {
+		existed, err := countRows(ctx, "label", "id = ?", labelID)
+		if err != nil {
 			return err
+		}
+		stored, err := readInt64Cols(ctx, "label", labelID, "repo_id", "org_id")
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int64("labels_existing_before", existed),
+			attribute.Int64("label_repo_id_before", stored[0]),
+			attribute.Int64("label_org_id_before", stored[1]),
+		)
+		deleted, err := db.GetEngine(ctx).ID(labelID).Where(ownerCond).Delete(new(Label))
+		span.SetAttributes(attribute.Int64("labels_deleted", deleted))
+		if err != nil {
+			return err
+		}
+		if deleted == 0 {
+			outcome = "skipped_not_owned"
+			return nil
 		}
 		if _, err = db.GetEngine(ctx).
 			Where("label_id = ?", labelID).
@@ -292,8 +385,27 @@ func deleteLabel(ctx context.Context, labelID int64, ownerCond builder.Cond) err
 		}
 
 		// delete comments about now deleted label_id
-		_, err = db.GetEngine(ctx).Where("label_id = ?", labelID).Cols("label_id").Delete(&Comment{})
-		return err
+		if _, err = db.GetEngine(ctx).Where("label_id = ?", labelID).Cols("label_id").Delete(&Comment{}); err != nil {
+			return err
+		}
+		labelsLeft, err := countRows(ctx, "label", "id = ?", labelID)
+		if err != nil {
+			return err
+		}
+		linksLeft, err := countRows(ctx, "issue_label", "label_id = ?", labelID)
+		if err != nil {
+			return err
+		}
+		commentsLeft, err := countRows(ctx, "comment", "label_id = ?", labelID)
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int64("labels_left", labelsLeft),
+			attribute.Int64("label_issue_links_left", linksLeft),
+			attribute.Int64("label_comments_left", commentsLeft),
+		)
+		return nil
 	})
 }
 

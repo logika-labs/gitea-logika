@@ -23,6 +23,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -37,6 +39,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 }
 
 func PackagesUniverse(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeChef).End()
 	pvs, _, err := packages_model.SearchVersions(ctx, &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages_model.TypeChef,
@@ -81,6 +84,7 @@ func PackagesUniverse(ctx *context.Context) {
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_list.rb
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_search.rb
 func EnumeratePackages(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeChef).End()
 	opts := &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages_model.TypeChef,
@@ -104,6 +108,8 @@ func EnumeratePackages(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	searchSkip, searchTake := opts.Paginator.GetSkipTake()
+	helper.LogPackageSearch(ctx, opts.OwnerID, opts.Name.Value, searchSkip, searchTake, len(pvs), total)
 
 	pds, err := packages_model.GetPackageDescriptors(ctx, pvs)
 	if err != nil {
@@ -149,6 +155,7 @@ func EnumeratePackages(ctx *context.Context) {
 
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_show.rb
 func PackageMetadata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeChef).End()
 	packageName := ctx.PathParam("name")
 
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeChef, packageName)
@@ -210,6 +217,7 @@ func PackageMetadata(ctx *context.Context) {
 
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_show.rb
 func PackageVersionMetadata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeChef).End()
 	packageName := ctx.PathParam("name")
 	packageVersion := strings.ReplaceAll(ctx.PathParam("version"), "_", ".") // Chef calls this endpoint with "_" instead of "."?!
 
@@ -256,6 +264,7 @@ func PackageVersionMetadata(ctx *context.Context) {
 
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_share.rb
 func UploadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeChef).End()
 	file, _, err := ctx.Req.FormFile("tarball")
 	if err != nil {
 		apiError(ctx, http.StatusBadRequest, err)
@@ -269,6 +278,7 @@ func UploadPackage(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pck, err := chef_module.ParsePackage(buf)
 	if err != nil {
@@ -324,6 +334,7 @@ func UploadPackage(ctx *context.Context) {
 
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_download.rb
 func DownloadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeChef).End()
 	pv, err := packages_model.GetVersionByNameAndVersion(ctx, ctx.Package.Owner.ID, packages_model.TypeChef, ctx.PathParam("name"), ctx.PathParam("version"))
 	if err != nil {
 		if errors.Is(err, packages_model.ErrPackageNotExist) {
@@ -353,6 +364,7 @@ func DownloadPackage(ctx *context.Context) {
 
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_unshare.rb
 func DeletePackageVersion(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeChef).End()
 	packageName := ctx.PathParam("name")
 	packageVersion := ctx.PathParam("version")
 
@@ -374,12 +386,14 @@ func DeletePackageVersion(ctx *context.Context) {
 		}
 		return
 	}
+	helper.LogVersionRemaining(ctx, ctx.Package.Owner.ID, packages_model.TypeChef, packageName, packageVersion)
 
 	ctx.Status(http.StatusOK)
 }
 
 // https://github.com/chef/chef/blob/main/knife/lib/chef/knife/supermarket_unshare.rb
 func DeletePackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeChef).End()
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeChef, ctx.PathParam("name"))
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)

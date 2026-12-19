@@ -12,6 +12,7 @@ import (
 	"gitea.dev/services/versioned_migration"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newMigrateCommand() *cli.Command {
@@ -19,7 +20,7 @@ func newMigrateCommand() *cli.Command {
 		Name:        "migrate",
 		Usage:       "Migrate the database",
 		Description: `This is a command for migrating the database, so that you can run "gitea admin create user" before starting the server.`,
-		Action:      runMigrate,
+		Action:      withCommandSpan(runMigrate),
 	}
 }
 
@@ -34,7 +35,10 @@ func runMigrate(ctx context.Context, c *cli.Command) error {
 	log.Info("Log path: %s", setting.Log.RootPath)
 	log.Info("Configuration file: %s", setting.CustomConf)
 
-	if err := db.InitEngineWithMigration(context.Background(), versioned_migration.Migrate); err != nil {
+	// not cancelled by a signal, as before, but still traced under this command
+	span := trace.SpanFromContext(ctx)
+	if err := db.InitEngineWithMigration(trace.ContextWithSpan(context.Background(), span), versioned_migration.Migrate); err != nil {
+		endSpan(span, "", err)
 		log.Fatal("Failed to initialize ORM engine: %v", err)
 		return err
 	}

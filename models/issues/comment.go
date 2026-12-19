@@ -33,6 +33,8 @@ import (
 	"gitea.dev/modules/translation"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm"
 )
@@ -635,21 +637,40 @@ func (c *Comment) LoadAttachments(ctx context.Context) error {
 }
 
 // UpdateCommentAttachments update attachments by UUIDs for the comment
-func UpdateCommentAttachments(ctx context.Context, c *Comment, uuids []string) error {
+func UpdateCommentAttachments(ctx context.Context, c *Comment, uuids []string) (err error) {
 	if len(uuids) == 0 {
 		return nil
 	}
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "attachments_link", trace.WithAttributes(
+		attribute.Int64("issue_id", c.IssueID),
+		attribute.Int64("comment_id", c.ID),
+		attribute.Int64("attachments_requested", int64(len(uuids))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
 		issue, err := GetIssueByID(ctx, c.IssueID)
 		if err != nil {
 			return err
 		}
+		if err = setAttachmentsBefore(ctx, span, issue, uuids); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setAttachmentsAfter(ctx, span, c.IssueID, c.ID, uuids)
+			}
+		}()
 		attachments, err := repo_model.GetAttachmentsByUUIDs(ctx, uuids)
 		if err != nil {
 			return fmt.Errorf("getAttachmentsByUUIDs [uuids: %v]: %w", uuids, err)
 		}
 		for i := range attachments {
 			if err := validateAttachmentForIssue(ctx, issue, attachments[i]); err != nil {
+				if errors.Is(err, util.ErrPermissionDenied) {
+					outcome = "refused_not_allowed"
+				}
 				return err
 			}
 			attachments[i].IssueID = c.IssueID
@@ -825,7 +846,24 @@ func (c *Comment) TimelineRequestedReviewTr(locale translation.Locale, createdSt
 
 // CreateComment creates comment with context
 func CreateComment(ctx context.Context, opts *CreateCommentOptions) (_ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "comment_create", trace.WithAttributes(
+		attribute.Int64("issue_id", opts.Issue.ID),
+		attribute.Int64("repo_id", opts.Repo.ID),
+		attribute.Int64("actor_id", actorID(opts.Doer)),
+		attribute.String("comment_type", opts.Type.String()),
+		attribute.Int64("review_id", opts.ReviewID),
+		attribute.Int64("attachments_requested", int64(len(opts.Attachments))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx2(ctx, func(ctx context.Context) (*Comment, error) {
+		numBefore, err := readInt64Cols(ctx, "issue", opts.Issue.ID, "num_comments")
+		if err != nil {
+			return nil, err
+		}
+		span.SetAttributes(attribute.Int64("issue_num_comments_before", numBefore[0]))
+
 		var LabelID int64
 		if opts.Label != nil {
 			LabelID = opts.Label.ID
@@ -895,6 +933,14 @@ func CreateComment(ctx context.Context, opts *CreateCommentOptions) (_ *Comment,
 		if err = comment.AddCrossReferences(ctx, opts.Doer, false); err != nil {
 			return nil, err
 		}
+		numAfter, err := readInt64Cols(ctx, "issue", opts.Issue.ID, "num_comments")
+		if err != nil {
+			return nil, err
+		}
+		span.SetAttributes(
+			attribute.Int64("comment_id", comment.ID),
+			attribute.Int64("issue_num_comments_after", numAfter[0]),
+		)
 		return comment, nil
 	})
 }
@@ -1157,14 +1203,43 @@ func CountComments(ctx context.Context, opts *FindCommentsOptions) (int64, error
 }
 
 // UpdateCommentInvalidate updates comment invalidated column
-func UpdateCommentInvalidate(ctx context.Context, c *Comment) error {
-	_, err := db.GetEngine(ctx).ID(c.ID).Cols("invalidated").Update(c)
-	return err
+func UpdateCommentInvalidate(ctx context.Context, c *Comment) (err error) {
+	ctx, span := tracer.Start(ctx, "comment_invalidate_set", trace.WithAttributes(
+		attribute.Int64("comment_id", c.ID),
+		attribute.Bool("comment_invalidated_requested", c.Invalidated),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if _, err = db.GetEngine(ctx).ID(c.ID).Cols("invalidated").Update(c); err != nil {
+		return err
+	}
+	var invalidated bool
+	if _, err = db.GetEngine(ctx).Table("comment").Where("id = ?", c.ID).Cols("invalidated").Get(&invalidated); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Bool("comment_invalidated_after", invalidated))
+	return nil
 }
 
 // UpdateComment updates information of comment.
-func UpdateComment(ctx context.Context, c *Comment, contentVersion int, doer *user_model.User) error {
+func UpdateComment(ctx context.Context, c *Comment, contentVersion int, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "comment_update", trace.WithAttributes(
+		attribute.Int64("comment_id", c.ID),
+		attribute.Int64("issue_id", c.IssueID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.String("comment_type", c.Type.String()),
+		attribute.Int64("content_version_requested", int64(contentVersion)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		stored, err := readInt64Cols(ctx, "comment", c.ID, "content_version")
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("content_version_before", stored[0]))
+
 		c.ContentVersion = contentVersion + 1
 
 		affected, err := db.GetEngine(ctx).ID(c.ID).AllCols().Where("content_version = ?", contentVersion).Update(c)
@@ -1172,6 +1247,7 @@ func UpdateComment(ctx context.Context, c *Comment, contentVersion int, doer *us
 			return err
 		}
 		if affected == 0 {
+			outcome = "refused_changed_concurrently"
 			return ErrCommentAlreadyChanged
 		}
 		if c.Type == CommentTypeReview {
@@ -1182,16 +1258,40 @@ func UpdateComment(ctx context.Context, c *Comment, contentVersion int, doer *us
 		if err := c.LoadIssue(ctx); err != nil {
 			return err
 		}
-		return c.AddCrossReferences(ctx, doer, true)
+		if err := c.AddCrossReferences(ctx, doer, true); err != nil {
+			return err
+		}
+		stored, err = readInt64Cols(ctx, "comment", c.ID, "content_version")
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("content_version_after", stored[0]))
+		return nil
 	})
 }
 
 // DeleteComment deletes the comment
-func DeleteComment(ctx context.Context, comment *Comment) error {
-	e := db.GetEngine(ctx)
-	if _, err := e.ID(comment.ID).NoAutoCondition().Delete(comment); err != nil {
+func DeleteComment(ctx context.Context, comment *Comment) (err error) {
+	ctx, span := tracer.Start(ctx, "comment_delete", trace.WithAttributes(
+		attribute.Int64("comment_id", comment.ID),
+		attribute.Int64("issue_id", comment.IssueID),
+		attribute.String("comment_type", comment.Type.String()),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	numBefore, err := readInt64Cols(ctx, "issue", comment.IssueID, "num_comments")
+	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("issue_num_comments_before", numBefore[0]))
+
+	e := db.GetEngine(ctx)
+	deleted, err := e.ID(comment.ID).NoAutoCondition().Delete(comment)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("comments_deleted", deleted))
 
 	if _, err := db.DeleteByBean(ctx, &ContentHistory{
 		CommentID: comment.ID,
@@ -1216,12 +1316,53 @@ func DeleteComment(ctx context.Context, comment *Comment) error {
 		return err
 	}
 
-	return DeleteReaction(ctx, &ReactionOptions{CommentID: comment.ID})
+	if err := DeleteReaction(ctx, &ReactionOptions{CommentID: comment.ID}); err != nil {
+		return err
+	}
+
+	numAfter, err := readInt64Cols(ctx, "issue", comment.IssueID, "num_comments")
+	if err != nil {
+		return err
+	}
+	commentsLeft, err := countRows(ctx, "comment", "id = ?", comment.ID)
+	if err != nil {
+		return err
+	}
+	reactionsLeft, err := countRows(ctx, "reaction", "comment_id = ?", comment.ID)
+	if err != nil {
+		return err
+	}
+	historyLeft, err := countRows(ctx, "issue_content_history", "comment_id = ?", comment.ID)
+	if err != nil {
+		return err
+	}
+	actionsLeft, err := countRows(ctx, "action", "comment_id = ? AND is_deleted = ?", comment.ID, false)
+	if err != nil {
+		return err
+	}
+	xrefsLeft, err := countRows(ctx, "comment", "ref_issue_id = ? AND ref_comment_id = ? AND ref_action <> ?", comment.IssueID, comment.ID, references.XRefActionNeutered)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("issue_num_comments_after", numAfter[0]),
+		attribute.Int64("comments_left", commentsLeft),
+		attribute.Int64("comment_reactions_left", reactionsLeft),
+		attribute.Int64("comment_history_left", historyLeft),
+		attribute.Int64("comment_actions_visible_left", actionsLeft),
+		attribute.Int64("comment_xrefs_active_left", xrefsLeft),
+	)
+	return nil
 }
 
 // UpdateCommentsMigrationsByType updates comments' migrations information via given git service type and original id and poster id
-func UpdateCommentsMigrationsByType(ctx context.Context, tp structs.GitServiceType, originalAuthorID string, posterID int64) error {
-	_, err := db.GetEngine(ctx).Table("comment").
+func UpdateCommentsMigrationsByType(ctx context.Context, tp structs.GitServiceType, originalAuthorID string, posterID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "remap_comment_authors"),
+		attribute.String("git_service_type", tp.Name()),
+		attribute.Int64("user_id", posterID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	affected, err := db.GetEngine(ctx).Table("comment").
 		Join("INNER", "issue", "issue.id = comment.issue_id").
 		Join("INNER", "repository", "issue.repo_id = repository.id").
 		Where("repository.original_service_type = ?", tp).
@@ -1231,7 +1372,10 @@ func UpdateCommentsMigrationsByType(ctx context.Context, tp structs.GitServiceTy
 			"original_author":    "",
 			"original_author_id": 0,
 		})
-	return err
+	if err != nil {
+		return err
+	}
+	return setBulkResult(ctx, span, affected, "SELECT count(*) FROM comment WHERE original_author_id = ? AND issue_id IN (SELECT issue.id FROM issue INNER JOIN repository ON issue.repo_id = repository.id WHERE repository.original_service_type = ?)", originalAuthorID, tp)
 }
 
 // CreateAutoMergeComment is a internal function, only use it for CommentTypePRScheduledToAutoMerge and CommentTypePRUnScheduledToAutoMerge CommentTypes
@@ -1279,8 +1423,14 @@ func CountCommentTypeLabelWithEmptyLabel(ctx context.Context) (int64, error) {
 }
 
 // FixCommentTypeLabelWithEmptyLabel count label comments with empty label
-func FixCommentTypeLabelWithEmptyLabel(ctx context.Context) (int64, error) {
-	return db.GetEngine(ctx).Where(builder.Eq{"type": CommentTypeLabel, "label_id": 0}).Delete(new(Comment))
+func FixCommentTypeLabelWithEmptyLabel(ctx context.Context) (affected int64, err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "fix_label_comments_without_label")))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if affected, err = db.GetEngine(ctx).Where(builder.Eq{"type": CommentTypeLabel, "label_id": 0}).Delete(new(Comment)); err != nil {
+		return affected, err
+	}
+	return affected, setBulkResult(ctx, span, affected, "SELECT count(*) FROM comment WHERE type = ? AND label_id = 0", CommentTypeLabel)
 }
 
 // CountCommentTypeLabelWithOutsideLabels count label comments with outside label
@@ -1294,7 +1444,15 @@ func CountCommentTypeLabelWithOutsideLabels(ctx context.Context) (int64, error) 
 }
 
 // FixCommentTypeLabelWithOutsideLabels count label comments with outside label
-func FixCommentTypeLabelWithOutsideLabels(ctx context.Context) (int64, error) {
+func FixCommentTypeLabelWithOutsideLabels(ctx context.Context) (affected int64, err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "fix_label_comments_outside_labels")))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	defer func() {
+		if err == nil {
+			err = setBulkResult(ctx, span, affected, "SELECT count(*) FROM comment INNER JOIN label ON label.id = comment.label_id INNER JOIN issue ON issue.id = comment.issue_id INNER JOIN repository ON repository.id = issue.repo_id WHERE comment.type = ? AND NOT (label.repo_id = issue.repo_id OR label.org_id = repository.owner_id)", CommentTypeLabel)
+		}
+	}()
 	res, err := db.GetEngine(ctx).Exec(`DELETE FROM comment WHERE comment.id IN (
 		SELECT il_too.id FROM (
 			SELECT com.id
@@ -1333,10 +1491,16 @@ func UpdateIssueNumComments(ctx context.Context, issueID int64) error {
 }
 
 // InsertIssueComments inserts many comments of issues.
-func InsertIssueComments(ctx context.Context, comments []*Comment) error {
+func InsertIssueComments(ctx context.Context, comments []*Comment) (err error) {
 	if len(comments) == 0 {
 		return nil
 	}
+	ctx, span := tracer.Start(ctx, "migration_records_insert", trace.WithAttributes(
+		attribute.String("migration_record_kind", "comment"),
+		attribute.Int64("migration_records_requested", int64(len(comments))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 
 	issueIDs := container.FilterSlice(comments, func(comment *Comment) (int64, bool) {
 		return comment.IssueID, true
@@ -1364,6 +1528,10 @@ func InsertIssueComments(ctx context.Context, comments []*Comment) error {
 				return err
 			}
 		}
-		return nil
+		ids := make([]int64, 0, len(comments))
+		for _, c := range comments {
+			ids = append(ids, c.ID)
+		}
+		return setMigratedStored(ctx, span, "comment", ids)
 	})
 }

@@ -20,24 +20,39 @@ import (
 	"gitea.dev/routers/common"
 	"gitea.dev/routers/web/misc"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func authInternal(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		tokens := req.Header.Get("X-Gitea-Internal-Auth") // TODO: use something like JWT or HMAC to avoid passing the token in the clear
+		after, found := strings.CutPrefix(tokens, "Bearer ")
+		_, span := tracer.Start(req.Context(), "private_auth", trace.WithAttributes(
+			attribute.Bool("internal_token_configured", setting.InternalToken != ""),
+			attribute.Bool("auth_header_bearer", found),
+			attribute.Int("auth_token_length", len(after)),
+			attribute.Int("internal_token_length", len(setting.InternalToken)),
+		))
 		if setting.InternalToken == "" {
+			span.SetAttributes(attribute.String("outcome", "refused_no_internal_token"))
+			span.End()
 			log.Warn(`The INTERNAL_TOKEN setting is missing from the configuration file: %q, internal API can't work.`, setting.CustomConf)
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}
 
-		tokens := req.Header.Get("X-Gitea-Internal-Auth") // TODO: use something like JWT or HMAC to avoid passing the token in the clear
-		after, found := strings.CutPrefix(tokens, "Bearer ")
 		authSucceeded := found && subtle.ConstantTimeCompare([]byte(after), []byte(setting.InternalToken)) == 1
 		if !authSucceeded {
+			span.SetAttributes(attribute.String("outcome", "refused_bad_token"))
+			span.End()
 			log.Debug("Forbidden attempt to access internal url: Authorization header: %s", tokens)
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}
+		span.SetAttributes(attribute.String("outcome", "granted"))
+		span.End()
 		next.ServeHTTP(w, req)
 	})
 }

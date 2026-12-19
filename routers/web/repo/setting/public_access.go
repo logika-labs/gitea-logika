@@ -13,7 +13,10 @@ import (
 	"gitea.dev/models/unit"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const tplRepoSettingsPublicAccess templates.TplName = "repo/settings/public_access"
@@ -125,6 +128,9 @@ func repoUnitPublicAccesses(ctx *context.Context) []*repoUnitPublicAccess {
 }
 
 func PublicAccess(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_public_access")
+	defer span.End()
+
 	ctx.Data["PageIsSettingsPublicAccess"] = true
 	ctx.Data["RepoUnitPublicAccesses"] = repoUnitPublicAccesses(ctx)
 	ctx.Data["GlobalForcePrivate"] = setting.Repository.ForcePrivate
@@ -135,7 +141,11 @@ func PublicAccess(ctx *context.Context) {
 }
 
 func PublicAccessPost(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "public_access")
+	defer span.End()
+
 	accesses := repoUnitPublicAccesses(ctx)
+	span.Span.SetAttributes(attribute.Bool("force_private", setting.Repository.ForcePrivate), attribute.Int("public_access_units", len(accesses)))
 	for _, ua := range accesses {
 		formVal := ctx.FormString(ua.FormKey)
 		parsed := parsePublicAccessMode(formVal, ua.PublicAccessTypes)
@@ -150,6 +160,7 @@ func PublicAccessPost(ctx *context.Context) {
 			return
 		}
 	}
+	logPublicAccessStored(ctx, span)
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
 	ctx.Redirect(ctx.Repo.Repository.Link() + "/settings/public_access")
 }

@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -107,11 +109,23 @@ func artifactExpiry(requested optional.Option[timeutil.TimeStamp]) timeutil.Time
 }
 
 // CreateArtifact returns the artifact for the name and path, creating it on first upload and refreshing its expiry either way.
-func CreateArtifact(ctx context.Context, t *ActionTask, artifactName, artifactPath string, expiry optional.Option[timeutil.TimeStamp]) (*ActionArtifact, error) {
+func CreateArtifact(ctx context.Context, t *ActionTask, artifactName, artifactPath string, expiry optional.Option[timeutil.TimeStamp]) (_ *ActionArtifact, err error) {
+	ctx, span := tracer.Start(ctx, "actions_artifact_create", trace.WithAttributes(
+		attribute.Int64("task_id", t.ID),
+		attribute.Int64("repo_id", t.RepoID),
+		attribute.Int64("artifact_retention_days", setting.Actions.ArtifactRetentionDays),
+		attribute.Int64("artifact_now_unix", int64(timeutil.TimeStampNow())),
+	))
+	outcome := "failed"
+	defer func() { endSpan(span, err, outcome) }()
+	if expiry.Has() {
+		span.SetAttributes(attribute.Int64("artifact_requested_expiry_unix", int64(expiry.Value())))
+	}
 	if err := t.LoadJob(ctx); err != nil {
 		return nil, err
 	}
 	expiredUnix := artifactExpiry(expiry)
+	span.SetAttributes(attribute.Int64("run_id", t.Job.RunID), attribute.Int64("artifact_expired_unix", int64(expiredUnix)))
 
 	artifact, exist, err := db.Get[ActionArtifact](ctx, builder.Eq{
 		"run_id": t.Job.RunID, "run_attempt_id": t.Job.RunAttemptID,
@@ -136,6 +150,7 @@ func CreateArtifact(ctx context.Context, t *ActionTask, artifactName, artifactPa
 		if _, err := db.GetEngine(ctx).Insert(artifact); err != nil {
 			return nil, err
 		}
+		outcome = "created"
 		return artifact, nil
 	}
 
@@ -144,6 +159,7 @@ func CreateArtifact(ctx context.Context, t *ActionTask, artifactName, artifactPa
 		return nil, err
 	}
 
+	outcome = "refreshed"
 	return artifact, nil
 }
 
@@ -252,9 +268,17 @@ func ListPendingDeleteArtifacts(ctx context.Context, limit int) ([]*ActionArtifa
 		Where("status = ?", ArtifactStatusPendingDeletion).Limit(limit).Find(&arts)
 }
 
-func setConfirmedArtifactsStatus(ctx context.Context, status ArtifactStatus, cond builder.Cond) error {
-	_, err := db.GetEngine(ctx).Where(cond).And(builder.Eq{"status": ArtifactStatusUploadConfirmed}).
+func setConfirmedArtifactsStatus(ctx context.Context, status ArtifactStatus, cond builder.Cond) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_artifact_status_update", trace.WithAttributes(attribute.String("artifact_status_requested", artifactStatusName(status))))
+	defer func() { endSpan(span, err, "done") }()
+	affected, err := db.GetEngine(ctx).Where(cond).And(builder.Eq{"status": ArtifactStatusUploadConfirmed}).
 		Cols("status").Update(&ActionArtifact{Status: status})
+	if err != nil {
+		return err
+	}
+	// counted apart from the update: what the request named and still shows as available
+	left, err := db.GetEngine(ctx).Where(cond).And(builder.Eq{"status": ArtifactStatusUploadConfirmed}).Count(new(ActionArtifact))
+	span.SetAttributes(attribute.Int64("artifact_rows_affected", affected), attribute.Int64("artifacts_left_confirmed", left))
 	return err
 }
 
@@ -282,6 +306,17 @@ func GetArtifactsByRunAttemptAndName(ctx context.Context, runID, runAttemptID in
 		Find(&arts)
 }
 
-func SetArtifactDeleted(ctx context.Context, artifactID int64) error {
+func SetArtifactDeleted(ctx context.Context, artifactID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_artifact_status_update", trace.WithAttributes(
+		attribute.Int64("artifact_id", artifactID),
+		attribute.String("artifact_status_requested", artifactStatusName(ArtifactStatusDeleted)),
+	))
+	defer func() { endSpan(span, err, "done") }()
+	var before ArtifactStatus
+	if has, err := db.GetEngine(ctx).Table("action_artifact").Where("id = ?", artifactID).Cols("status").Get(&before); err != nil {
+		return err
+	} else if has {
+		span.SetAttributes(attribute.String("artifact_status_before", artifactStatusName(before)))
+	}
 	return UpdateArtifact(ctx, &ActionArtifact{ID: artifactID, Status: ArtifactStatusDeleted}, "status")
 }

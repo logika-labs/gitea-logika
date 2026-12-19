@@ -13,7 +13,7 @@ import (
 func UpdatePublicKeyLastUsed(ctx context.Context, keyID, repoID int64) error {
 	reqURL := setting.LocalURL + fmt.Sprintf("api/internal/ssh/%d/update/%d", keyID, repoID)
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	_, extra := requestJSONResp(req, &ResponseText{})
+	_, extra := requestJSONResp(ctx, "ssh/update", req, &ResponseText{})
 	return extra.Error
 }
 
@@ -21,5 +21,5 @@ func AuthorizedPublicKeyForSSH(ctx context.Context, content string) (*ResponseTe
 	reqURL := setting.LocalURL + "api/internal/ssh/authorized_keys"
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
 	req.Param("content", content)
-	return requestJSONResp(req, &ResponseText{})
+	return requestJSONResp(ctx, "ssh/authorized_keys", req, &ResponseText{})
 }

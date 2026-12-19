@@ -28,6 +28,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const maxChecksumSize = sha512.Size*2 + 1
@@ -57,11 +59,13 @@ func apiError(ctx *context.Context, status int, obj any) {
 
 // DownloadPackageFile serves the content of a package
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeMaven).End()
 	handlePackageFile(ctx, true)
 }
 
 // ProvidePackageFileHeader provides only the headers describing a package
 func ProvidePackageFileHeader(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeMaven).End()
 	handlePackageFile(ctx, false)
 }
 
@@ -236,6 +240,7 @@ func mavenPkgNameKey(packageName string) string {
 
 // UploadPackageFile adds a file to the package. If the package does not exist, it gets created.
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeMaven).End()
 	params, err := extractPathParameters(ctx)
 	if err != nil {
 		apiError(ctx, http.StatusBadRequest, err)
@@ -273,6 +278,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 	if isChecksumExtension(ext) && !isChecksumSizeAllowed(buf.Size()) {
 		apiError(ctx, http.StatusRequestEntityTooLarge, "checksum is too large")
 		return

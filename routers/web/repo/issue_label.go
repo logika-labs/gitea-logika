@@ -10,15 +10,19 @@ import (
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/models/organization"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/label"
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared_label "gitea.dev/routers/web/shared/label"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -27,6 +31,9 @@ const (
 
 // Labels render issue's labels page
 func Labels(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "labels", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.labels")
 	ctx.Data["PageIsIssueList"] = true
 	ctx.Data["PageIsLabels"] = true
@@ -36,6 +43,9 @@ func Labels(ctx *context.Context) {
 
 // InitializeLabels init labels for a repository
 func InitializeLabels(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "labels_initialize")
+	defer span.End()
+
 	form := web.GetForm[*forms.InitializeLabelsForm](ctx)
 	if ctx.HasError() {
 		ctx.Redirect(ctx.Repo.RepoLink + "/labels")
@@ -101,8 +111,11 @@ func RetrieveLabelsForList(ctx *context.Context) {
 
 // NewLabel create new label for repository
 func NewLabel(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "label_create")
+	defer span.End()
 	form := shared_label.GetLabelEditForm(ctx)
 	if ctx.Written() {
+		span.Refuse("invalid_form")
 		return
 	}
 
@@ -115,6 +128,7 @@ func NewLabel(ctx *context.Context) {
 		Color:          form.Color,
 	}
 	if err := issues_model.NewLabel(ctx, l); err != nil {
+		span.Fail(err)
 		ctx.ServerError("NewLabel", err)
 		return
 	}
@@ -123,19 +137,26 @@ func NewLabel(ctx *context.Context) {
 
 // UpdateLabel update a label's name and color
 func UpdateLabel(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "label_update")
+	defer span.End()
 	form := shared_label.GetLabelEditForm(ctx)
 	if ctx.Written() {
+		span.Refuse("invalid_form")
 		return
 	}
 
+	span.Span.SetAttributes(attribute.Int64("label_id", form.ID))
 	l, err := issues_model.GetLabelInRepoByID(ctx, ctx.Repo.Repository.ID, form.ID)
 	if errors.Is(err, util.ErrNotExist) {
+		span.Refuse("not_found")
 		ctx.JSONErrorNotFound()
 		return
 	} else if err != nil {
+		span.Fail(err)
 		ctx.ServerError("GetLabelInRepoByID", err)
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("label_repo_id", l.RepoID), attribute.Int64("label_org_id", l.OrgID))
 
 	l.Name = form.Title
 	l.Exclusive = form.Exclusive
@@ -144,6 +165,7 @@ func UpdateLabel(ctx *context.Context) {
 	l.Color = form.Color
 	l.SetArchived(form.IsArchived)
 	if err := issues_model.UpdateLabel(ctx, l); err != nil {
+		span.Fail(err)
 		ctx.ServerError("UpdateLabel", err)
 		return
 	}
@@ -152,7 +174,10 @@ func UpdateLabel(ctx *context.Context) {
 
 // DeleteLabel delete a label
 func DeleteLabel(ctx *context.Context) {
+	span := startTrackerWrite(ctx, "label_delete", attribute.Int64("label_id", ctx.FormInt64("id")))
+	defer span.End()
 	if err := issues_model.DeleteRepoLabel(ctx, ctx.Repo.Repository.ID, ctx.FormInt64("id")); err != nil {
+		span.Fail(err)
 		ctx.Flash.Error("DeleteLabel: " + err.Error())
 	} else {
 		ctx.Flash.Success(ctx.Tr("repo.issues.label_deletion_success"))
@@ -163,6 +188,8 @@ func DeleteLabel(ctx *context.Context) {
 
 // UpdateIssueLabel change issue's labels
 func UpdateIssueLabel(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "labels")
+	defer span.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
@@ -172,6 +199,7 @@ func UpdateIssueLabel(ctx *context.Context) {
 	case "clear":
 		for _, issue := range issues {
 			if err := issue_service.ClearLabels(ctx, issue, ctx.Doer); err != nil {
+				span.Fail(err)
 				ctx.ServerError("ClearLabels", err)
 				return
 			}
@@ -179,15 +207,18 @@ func UpdateIssueLabel(ctx *context.Context) {
 	case "attach", "detach", "toggle", "toggle-alt":
 		// scope the label to this repo (or its org) so a foreign label ID is 404, not an oracle
 		labelID := ctx.FormInt64("id")
+		span.Span.SetAttributes(attribute.Int64("label_id", labelID))
 		label, err := issues_model.GetLabelInRepoOrOrgByID(ctx, ctx.Repo.Repository.ID, ctx.Repo.Owner.ID, ctx.Repo.Owner.IsOrganization(), labelID)
 		if err != nil {
 			if errors.Is(err, util.ErrNotExist) {
 				ctx.HTTPError(http.StatusNotFound, "GetLabelByID")
 			} else {
+				span.Fail(err)
 				ctx.ServerError("GetLabelByID", err)
 			}
 			return
 		}
+		span.Span.SetAttributes(attribute.Int64("label_repo_id", label.RepoID), attribute.Int64("label_org_id", label.OrgID))
 
 		if action == "toggle" {
 			// detach if any issues already have label, otherwise attach
@@ -209,6 +240,7 @@ func UpdateIssueLabel(ctx *context.Context) {
 		if action == "attach" {
 			for _, issue := range issues {
 				if err = issue_service.AddLabel(ctx, issue, ctx.Doer, label); err != nil {
+					span.Fail(err)
 					ctx.ServerError("AddLabel", err)
 					return
 				}
@@ -216,12 +248,14 @@ func UpdateIssueLabel(ctx *context.Context) {
 		} else {
 			for _, issue := range issues {
 				if err = issue_service.RemoveLabel(ctx, issue, ctx.Doer, label); err != nil {
+					span.Fail(err)
 					ctx.ServerError("RemoveLabel", err)
 					return
 				}
 			}
 		}
 	default:
+		span.Refuse("invalid_action")
 		ctx.JSONError("invalid action: " + action)
 		return
 	}

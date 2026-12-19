@@ -14,11 +14,14 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/optional"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListIssueComments list all the comments of an issue
@@ -60,6 +63,8 @@ func ListIssueComments(ctx *context.APIContext) {
 	//     "$ref": "#/responses/CommentList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_issue_comments")
+	defer span.End()
 
 	before, since, err := context.GetQueryBeforeSince(ctx.Base)
 	if err != nil {
@@ -89,6 +94,8 @@ func ListIssueComments(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("search_since_unix", opts.Since), attribute.Int64("search_before_unix", opts.Before))
+	logListedComments(ctx, comments, totalCount, opts)
 
 	if err := comments.LoadPosters(ctx); err != nil {
 		ctx.APIErrorInternal(err)
@@ -157,6 +164,8 @@ func ListIssueCommentsAndTimeline(ctx *context.APIContext) {
 	//     "$ref": "#/responses/TimelineList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_issue_timeline")
+	defer span.End()
 
 	before, since, err := context.GetQueryBeforeSince(ctx.Base)
 	if err != nil {
@@ -198,6 +207,16 @@ func ListIssueCommentsAndTimeline(ctx *context.APIContext) {
 			apiComments = append(apiComments, convert.ToTimelineComment(ctx, issue.Repo, comment, ctx.Doer))
 		}
 	}
+	var codeComments, otherIssue int64
+	for _, c := range apiComments {
+		codeComments += util.Iif[int64](c.Type == issues_model.CommentTypeCode.String(), 1, 0)
+	}
+	for _, c := range comments {
+		otherIssue += util.Iif[int64](c.IssueID != issue.ID, 1, 0)
+	}
+	span.LogAPIAttrs(attribute.Int64("comments_found", int64(len(comments))), attribute.Int64("listed_count", int64(len(apiComments))),
+		attribute.Int64("listed_code_comment_count", codeComments), attribute.Int64("listed_other_issue_count", otherIssue),
+		attribute.Int64("search_page_size", int64(opts.PageSize)))
 
 	ctx.SetTotalCountHeader(int64(len(apiComments)))
 	ctx.JSON(http.StatusOK, &apiComments)
@@ -244,6 +263,8 @@ func ListRepoIssueComments(ctx *context.APIContext) {
 	//     "$ref": "#/responses/CommentList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_repo_issue_comments")
+	defer span.End()
 
 	before, since, err := context.GetQueryBeforeSince(ctx.Base)
 	if err != nil {
@@ -254,6 +275,8 @@ func ListRepoIssueComments(ctx *context.APIContext) {
 	var isPull optional.Option[bool]
 	canReadIssue := ctx.Repo.Permission.CanRead(unit.TypeIssues)
 	canReadPull := ctx.Repo.Permission.CanRead(unit.TypePullRequests)
+	span.LogAPIAttrs(attribute.Int64("issues_access_mode", int64(ctx.Repo.Permission.UnitAccessMode(unit.TypeIssues))),
+		attribute.Int64("pulls_access_mode", int64(ctx.Repo.Permission.UnitAccessMode(unit.TypePullRequests))))
 	if canReadIssue && canReadPull {
 		isPull = optional.None[bool]()
 	} else if canReadIssue {
@@ -261,6 +284,7 @@ func ListRepoIssueComments(ctx *context.APIContext) {
 	} else if canReadPull {
 		isPull = optional.Some(true)
 	} else {
+		span.Outcome("refused_cannot_read")
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -296,6 +320,8 @@ func ListRepoIssueComments(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("search_since_unix", opts.Since), attribute.Int64("search_before_unix", opts.Before))
+	logListedComments(ctx, comments, totalCount, opts)
 	if err := comments.LoadAttachments(ctx); err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -310,6 +336,30 @@ func ListRepoIssueComments(ctx *context.APIContext) {
 
 	ctx.SetTotalCountHeader(totalCount)
 	ctx.JSON(http.StatusOK, &apiComments)
+}
+
+// logListedComments logs what a comment list answered, counted from the rows it returns rather than from the query's filter.
+func logListedComments(ctx *context.APIContext, comments issues_model.CommentList, total int64, opts *issues_model.FindCommentsOptions) {
+	var otherIssue, otherRepo, pulls, nonComment, outsideWindow int64
+	for _, c := range comments {
+		otherIssue += util.Iif[int64](c.IssueID != opts.IssueID, 1, 0)
+		if c.Issue != nil {
+			otherRepo += util.Iif[int64](c.Issue.RepoID != ctx.Repo.Repository.ID, 1, 0)
+			pulls += util.Iif[int64](c.Issue.IsPull, 1, 0)
+		}
+		nonComment += util.Iif[int64](c.Type != issues_model.CommentTypeComment, 1, 0)
+		if (opts.Since > 0 && int64(c.UpdatedUnix) < opts.Since) || (opts.Before > 0 && int64(c.UpdatedUnix) > opts.Before) {
+			outsideWindow++
+		}
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("listed_count", int64(len(comments))), attribute.Int64("listed_total", total),
+		attribute.Int64("listed_non_comment_count", nonComment), attribute.Int64("listed_outside_window_count", outsideWindow))
+	if opts.IssueID > 0 {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("listed_other_issue_count", otherIssue))
+	} else {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("search_page_size", int64(opts.PageSize)), attribute.Int64("listed_other_repo_count", otherRepo),
+			attribute.Int64("listed_pull_count", pulls))
+	}
 }
 
 // CreateIssueComment create a comment for an issue
@@ -351,6 +401,8 @@ func CreateIssueComment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_issue_comment")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateIssueCommentOption](ctx)
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
@@ -365,12 +417,14 @@ func CreateIssueComment(ctx *context.APIContext) {
 	comment, err := issue_service.CreateIssueComment(ctx, ctx.Doer, ctx.Repo.Repository, issue, form.Body, nil)
 	if err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {
+			span.Outcome("refused_blocked")
 			ctx.APIError(http.StatusForbidden, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("comment_id", comment.ID), attribute.Int64("comment_poster_id_after", comment.PosterID), attribute.Int64("comment_issue_id_after", comment.IssueID))
 
 	ctx.JSON(http.StatusCreated, convert.ToAPIComment(ctx, ctx.Repo.Repository, comment))
 }
@@ -410,6 +464,8 @@ func GetIssueComment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetIssueComment"))
+	defer span.End()
 
 	comment, err := issues_model.GetCommentWithRepoID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
 	if err != nil {
@@ -476,6 +532,8 @@ func EditIssueComment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_issue_comment")
+	defer span.End()
 
 	form := web.GetForm[*api.EditIssueCommentOption](ctx)
 	editIssueComment(ctx, *form)
@@ -526,6 +584,9 @@ func EditIssueCommentDeprecated(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_issue_comment_deprecated")
+	defer span.End()
+	span.LogAPIAttrs(attribute.Int64("issue_index_requested", ctx.PathParamInt64("index")))
 
 	form := web.GetForm[*api.EditIssueCommentOption](ctx)
 	editIssueComment(ctx, *form)
@@ -537,16 +598,20 @@ func editIssueComment(ctx *context.APIContext, form api.EditIssueCommentOption) 
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logCommentFound(ctx, comment)
 	if !issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, comment.Issue, comment.PosterID, perm.AccessModeWrite) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_poster_or_writer")
 		ctx.Status(http.StatusForbidden)
 		return
 	}
 
 	if !comment.Type.HasContentSupport() {
+		utils.CurrentAPISpan(ctx).Outcome("skipped_no_content_support")
 		ctx.Status(http.StatusNoContent)
 		return
 	}
 
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("comment_body_length_requested", int64(len(form.Body))))
 	if form.Body != comment.Content {
 		oldContent := comment.Content
 		comment.Content = form.Body
@@ -558,6 +623,11 @@ func editIssueComment(ctx *context.APIContext, form api.EditIssueCommentOption) 
 			}
 			return
 		}
+	}
+	if stored, err := issues_model.GetCommentByID(ctx, comment.ID); err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+	} else {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("comment_body_length_after", int64(len(stored.Content))))
 	}
 
 	ctx.JSON(http.StatusOK, convert.ToAPIComment(ctx, ctx.Repo.Repository, comment))
@@ -592,6 +662,8 @@ func DeleteIssueComment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_issue_comment")
+	defer span.End()
 
 	deleteIssueComment(ctx)
 }
@@ -631,6 +703,9 @@ func DeleteIssueCommentDeprecated(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_issue_comment_deprecated")
+	defer span.End()
+	span.LogAPIAttrs(attribute.Int64("issue_index_requested", ctx.PathParamInt64("index")))
 
 	deleteIssueComment(ctx)
 }
@@ -641,11 +716,14 @@ func deleteIssueComment(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logCommentFound(ctx, comment)
 	if !issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, comment.Issue, comment.PosterID, perm.AccessModeWrite) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_poster_or_writer")
 		ctx.Status(http.StatusForbidden)
 		return
 	}
 	if !comment.Type.HasContentSupport() {
+		utils.CurrentAPISpan(ctx).Outcome("refused_no_content_support")
 		ctx.Status(http.StatusBadRequest)
 		return
 	}
@@ -654,6 +732,24 @@ func deleteIssueComment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	_, err = issues_model.GetCommentByID(ctx, comment.ID)
+	if err != nil && !issues_model.IsErrCommentNotExist(err) {
+		utils.CurrentAPISpan(ctx).Fail(err)
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("comment_exists_after", err == nil))
 
 	ctx.Status(http.StatusNoContent)
+}
+
+// logCommentFound logs the comment as found, beside the actor's access to its issue's unit.
+func logCommentFound(ctx *context.APIContext, comment *issues_model.Comment) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("comment_id", comment.ID), attribute.Int64("comment_poster_id", comment.PosterID),
+		attribute.String("comment_type", comment.Type.String()), attribute.Int64("comment_review_id", comment.ReviewID))
+	if comment.Issue != nil {
+		unitType := util.Iif(comment.Issue.IsPull, unit.TypePullRequests, unit.TypeIssues)
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("issue_id", comment.Issue.ID), attribute.Bool("issue_locked", comment.Issue.IsLocked),
+			attribute.Int64("issue_index", comment.Issue.Index), attribute.Int64("issue_poster_id", comment.Issue.PosterID),
+			attribute.Int64("issue_repo_id", comment.Issue.RepoID), attribute.Bool("issue_is_pull", comment.Issue.IsPull),
+			attribute.Int64("unit_access_mode", int64(ctx.Repo.Permission.UnitAccessMode(unitType))))
+	}
 }

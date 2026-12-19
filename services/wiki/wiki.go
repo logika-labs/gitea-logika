@@ -24,6 +24,9 @@ import (
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/audit"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func getWikiWorkingLockKey(repoID int64) string {
@@ -32,11 +35,27 @@ func getWikiWorkingLockKey(repoID int64) string {
 
 // InitWiki initializes a wiki for repository,
 // it does nothing when repository already has wiki.
-func InitWiki(ctx context.Context, repo *repo_model.Repository) error {
+func InitWiki(ctx context.Context, repo *repo_model.Repository) (err error) {
+	ctx, span := tracer.Start(ctx, "wiki_init", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("wiki_default_branch_requested", repo.DefaultWikiBranch),
+	))
+	outcome := "failed"
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	// don't use HasWiki because the error should not be ignored.
-	if exist, err := git.IsRepositoryExist(ctx, repo.WikiStorageRepo()); err != nil {
+	exist, err := git.IsRepositoryExist(ctx, repo.WikiStorageRepo())
+	if err != nil {
 		return err
-	} else if exist {
+	}
+	span.SetAttributes(attribute.Bool("wiki_repo_existed_before", exist))
+	if exist {
+		outcome = "skipped_exists"
 		return nil
 	}
 
@@ -47,6 +66,12 @@ func InitWiki(ctx context.Context, repo *repo_model.Repository) error {
 		return fmt.Errorf("createDelegateHooks: %w", err)
 	} else if err = git.SetDefaultBranch(ctx, repo.WikiStorageRepo(), repo.DefaultWikiBranch); err != nil {
 		return fmt.Errorf("unable to set default wiki branch to %q: %w", repo.DefaultWikiBranch, err)
+	}
+	outcome = "created"
+	if gitDefault, err := git.GetDefaultBranch(ctx, repo.WikiStorageRepo()); err != nil {
+		failSpan(span, err)
+	} else {
+		span.SetAttributes(attribute.String("wiki_git_default_branch_after", gitDefault))
 	}
 	return nil
 }
@@ -84,6 +109,22 @@ func prepareGitPath(ctx context.Context, gitRepo *git.Repository, defaultWikiBra
 
 // updateWikiPage adds a new page or edits an existing page in repository wiki.
 func updateWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, oldWikiName, newWikiName WebPath, content, message string, isNew bool) (err error) {
+	var oldPage WebPath
+	if !isNew && oldWikiName != newWikiName {
+		oldPage = oldWikiName
+	}
+	ctx, span := tracer.Start(ctx, "wiki_page_write", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.String("wiki_action", util.Iif(isNew, "add", "edit")),
+		attribute.Bool("repo_is_archived", repo.IsArchived),
+		attribute.Bool("wiki_page_renamed", oldPage != ""),
+		attribute.StringSlice("wiki_page_segments", WebPathSegments(newWikiName)),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", wikiWriteOutcome(span, err)))
+		span.End()
+	}()
 	err = repo.MustNotBeArchived()
 	if err != nil {
 		return err
@@ -101,6 +142,7 @@ func updateWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model
 	if err = InitWiki(ctx, repo); err != nil {
 		return fmt.Errorf("InitWiki: %w", err)
 	}
+	setWikiTreeAttrs(ctx, span, repo, "before", newWikiName, oldPage)
 
 	hasDefaultBranch := git.IsBranchExist(ctx, repo.WikiStorageRepo(), repo.DefaultWikiBranch)
 
@@ -236,6 +278,7 @@ func updateWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model
 		}
 		return fmt.Errorf("failed to push: %w", err)
 	}
+	setWikiTreeAttrs(ctx, span, repo, "after", newWikiName, oldPage)
 
 	return nil
 }
@@ -253,6 +296,18 @@ func EditWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model.R
 
 // DeleteWikiPage deletes a wiki page identified by its path.
 func DeleteWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, wikiName WebPath) (err error) {
+	ctx, span := tracer.Start(ctx, "wiki_page_write", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.String("wiki_action", "delete"),
+		attribute.Bool("repo_is_archived", repo.IsArchived),
+		attribute.Bool("wiki_page_renamed", false),
+		attribute.StringSlice("wiki_page_segments", WebPathSegments(wikiName)),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", wikiWriteOutcome(span, err)))
+		span.End()
+	}()
 	err = repo.MustNotBeArchived()
 	if err != nil {
 		return err
@@ -267,6 +322,7 @@ func DeleteWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model
 	if err = InitWiki(ctx, repo); err != nil {
 		return fmt.Errorf("InitWiki: %w", err)
 	}
+	setWikiTreeAttrs(ctx, span, repo, "before", wikiName, "")
 
 	basePath, _, cleanup, err := repo_module.CreateTemporaryGitRepo("update-wiki")
 	if err != nil {
@@ -359,17 +415,42 @@ func DeleteWikiPage(ctx context.Context, doer *user_model.User, repo *repo_model
 		}
 		return fmt.Errorf("Push: %w", err)
 	}
+	setWikiTreeAttrs(ctx, span, repo, "after", wikiName, "")
 
 	return nil
 }
 
 // DeleteWiki removes the actual and local copy of repository wiki.
-func DeleteWiki(ctx context.Context, repo *repo_model.Repository) error {
+func DeleteWiki(ctx context.Context, repo *repo_model.Repository) (err error) {
+	ctx, span := tracer.Start(ctx, "wiki_delete", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("wiki_unit_rows_before", countWikiUnits(ctx, repo.ID)),
+		attribute.Bool("wiki_repo_existed_before", repo_service.HasWiki(ctx, repo)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		exists, existErr := git.IsRepositoryExist(ctx, repo.WikiStorageRepo())
+		if existErr != nil {
+			failSpan(span, existErr)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("wiki_unit_rows_after", countWikiUnits(ctx, repo.ID)),
+			attribute.Bool("wiki_repo_exists_after", exists),
+		)
+		span.End()
+	}()
 	if err := repo_service.UpdateRepositoryUnits(ctx, repo, nil, []unit.Type{unit.TypeWiki}); err != nil {
 		return err
 	}
 
+	outcome = "done"
 	if err := git.DeleteRepository(ctx, repo.WikiStorageRepo()); err != nil {
+		outcome = "failed_files_left" // the unit is off; the files are reported as a notice
+		failSpan(span, err)
 		desc := fmt.Sprintf("Delete wiki repository files (%s): %v", repo.FullName(), err)
 		// Note we use the db.DefaultContext here rather than passing in a context as the context may be cancelled
 		if err = system_model.CreateNotice(graceful.GetManager().ShutdownContext(), system_model.NoticeRepository, desc); err != nil {
@@ -382,17 +463,36 @@ func DeleteWiki(ctx context.Context, repo *repo_model.Repository) error {
 	return nil
 }
 
-func ChangeDefaultWikiBranch(ctx context.Context, repo *repo_model.Repository, newBranch string) error {
+func ChangeDefaultWikiBranch(ctx context.Context, repo *repo_model.Repository, newBranch string) (err error) {
+	ctx, span := tracer.Start(ctx, "wiki_default_branch_change", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("wiki_default_branch_before", repo.DefaultWikiBranch),
+		attribute.String("wiki_default_branch_requested", newBranch),
+	))
+	outcome := "failed"
+	defer func() {
+		if outcome == "failed" && err != nil {
+			failSpan(span, err)
+		}
+		if outcome != "refused_invalid_branch" {
+			span.SetAttributes(attribute.String("wiki_default_branch_after", readDefaultWikiBranch(ctx, repo.ID)))
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if !git.IsValidRefPattern(newBranch) {
+		outcome = "refused_invalid_branch"
 		return fmt.Errorf("invalid branch name: %s", newBranch)
 	}
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		repo.DefaultWikiBranch = newBranch
 		if err := repo_model.UpdateRepositoryColsNoAutoTime(ctx, repo, "default_wiki_branch"); err != nil {
 			return fmt.Errorf("unable to update database: %w", err)
 		}
 
-		if !repo_service.HasWiki(ctx, repo) {
+		hasWiki := repo_service.HasWiki(ctx, repo)
+		span.SetAttributes(attribute.Bool("wiki_repo_existed_before", hasWiki))
+		if !hasWiki {
 			return nil
 		}
 
@@ -400,14 +500,21 @@ func ChangeDefaultWikiBranch(ctx context.Context, repo *repo_model.Repository, n
 		if err != nil {
 			return fmt.Errorf("unable to get default branch: %w", err)
 		}
-		if oldDefBranch == newBranch {
-			return nil
+		span.SetAttributes(attribute.String("wiki_git_default_branch_before", oldDefBranch))
+		if oldDefBranch != newBranch {
+			if err = git.RenameBranch(ctx, repo.WikiStorageRepo(), oldDefBranch, newBranch); err != nil {
+				return fmt.Errorf("unable to rename default branch: %w", err)
+			}
 		}
-
-		err = git.RenameBranch(ctx, repo.WikiStorageRepo(), oldDefBranch, newBranch)
-		if err != nil {
-			return fmt.Errorf("unable to rename default branch: %w", err)
+		if gitDefault, err := git.GetDefaultBranch(ctx, repo.WikiStorageRepo()); err != nil {
+			failSpan(span, err)
+		} else {
+			span.SetAttributes(attribute.String("wiki_git_default_branch_after", gitDefault))
 		}
 		return nil
 	})
+	if err == nil {
+		outcome = "done"
+	}
+	return err
 }

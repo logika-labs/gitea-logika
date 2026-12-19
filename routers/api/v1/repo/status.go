@@ -4,17 +4,22 @@
 package repo
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"gitea.dev/models/db"
 	git_model "gitea.dev/models/git"
+	"gitea.dev/models/unit"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	commitstatus_service "gitea.dev/services/repository/commitstatus"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // NewCommitStatus creates a new CommitStatus
@@ -51,9 +56,13 @@ func NewCommitStatus(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_new_commit_status")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateStatusOption](ctx)
 	sha := ctx.PathParam("sha")
+	span.LogAPIAttrs(attribute.String("commit_sha_requested", sha), attribute.String("status_state", string(form.State)),
+		attribute.String("status_context", form.Context), attribute.Int("code_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeCode))))
 	if len(sha) == 0 {
 		ctx.APIError(http.StatusBadRequest, "sha not provided")
 		return
@@ -67,6 +76,13 @@ func NewCommitStatus(ctx *context.APIContext) {
 	if err := commitstatus_service.CreateCommitStatus(ctx, ctx.Repo.Repository, ctx.Doer, sha, status); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, has, err := db.GetByID[git_model.CommitStatus](ctx, status.ID); err != nil || !has {
+		span.Fail(util.Iif(err != nil, err, errors.New("created commit status not found")))
+	} else {
+		span.LogAPIAttrs(attribute.String("commit_sha", stored.SHA), attribute.String("status_state_after", string(stored.State)),
+			attribute.String("status_context_after", stored.Context), attribute.Int64("status_repo_id_after", stored.RepoID),
+			attribute.Int64("status_creator_id_after", stored.CreatorID), attribute.Int64("status_index_after", stored.Index))
 	}
 
 	ctx.JSON(http.StatusCreated, convert.ToCommitStatus(ctx, status))
@@ -122,6 +138,8 @@ func GetCommitStatuses(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_commit_statuses", attribute.String("api_operation", "repo.GetCommitStatuses"))
+	defer span.End()
 
 	getCommitStatuses(ctx, ctx.PathParam("sha"))
 }
@@ -176,6 +194,8 @@ func GetCommitStatusesByRef(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_commit_statuses", attribute.String("api_operation", "repo.GetCommitStatusesByRef"))
+	defer span.End()
 
 	refCommit := resolveRefCommit(ctx, ctx.PathParam("ref"), 7)
 	if ctx.Written() {
@@ -189,12 +209,13 @@ func getCommitStatuses(ctx *context.APIContext, commitID string) {
 
 	listOptions := utils.GetListOptions(ctx)
 
+	state := ctx.FormTrim("state")
 	statuses, maxResults, err := db.FindAndCount[git_model.CommitStatus](ctx, &git_model.CommitStatusOptions{
 		ListOptions: listOptions,
 		RepoID:      repo.ID,
 		SHA:         commitID,
 		SortType:    ctx.FormTrim("sort"),
-		State:       ctx.FormTrim("state"),
+		State:       state,
 	})
 	if err != nil {
 		ctx.APIErrorInternal(fmt.Errorf("GetCommitStatuses[%s, %s, %d]: %w", repo.FullName(), commitID, ctx.FormInt("page"), err))
@@ -202,9 +223,18 @@ func getCommitStatuses(ctx *context.APIContext, commitID string) {
 	}
 
 	apiStatuses := make([]*api.CommitStatus, 0, len(statuses))
+	var otherRepo, otherSHA, otherState int
 	for _, status := range statuses {
 		apiStatuses = append(apiStatuses, convert.ToCommitStatus(ctx, status))
+		otherRepo += util.Iif(status.RepoID != repo.ID, 1, 0)
+		otherSHA += util.Iif(status.SHA != commitID, 1, 0)
+		otherState += util.Iif(state != "" && string(status.State) != state, 1, 0)
 	}
+	utils.CurrentAPISpan(ctx).LogAPIAttrs(attribute.String("commit_sha", commitID), attribute.String("status_filter_state", state),
+		attribute.Int("list_page", listOptions.Page), attribute.Int("list_page_size", listOptions.PageSize),
+		attribute.Int("list_items_returned", len(statuses)), attribute.Int64("list_total", maxResults),
+		attribute.Int("statuses_other_repo_returned", otherRepo), attribute.Int("statuses_other_commit_returned", otherSHA),
+		attribute.Int("statuses_other_state_returned", otherState))
 
 	ctx.SetLinkHeader(maxResults, listOptions.PageSize)
 	ctx.SetTotalCountHeader(maxResults)
@@ -250,6 +280,8 @@ func GetCombinedCommitStatusByRef(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetCombinedCommitStatusByRef"))
+	defer span.End()
 
 	refCommit := resolveRefCommit(ctx, ctx.PathParam("ref"), 7)
 	if ctx.Written() {

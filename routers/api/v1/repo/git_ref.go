@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetGitAllRefs get ref or a list of all the refs of a repository
@@ -38,8 +41,10 @@ func GetGitAllRefs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ReferenceList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.GetGitAllRefs"))
+	defer span.End()
 
-	getGitRefsInternal(ctx, "")
+	getGitRefsInternal(ctx, span, "")
 }
 
 // GetGitRefs get ref or an filteresd list of refs of a repository
@@ -71,16 +76,26 @@ func GetGitRefs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ReferenceList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.GetGitRefs"))
+	defer span.End()
 
-	getGitRefsInternal(ctx, ctx.PathParam("*"))
+	getGitRefsInternal(ctx, span, ctx.PathParam("*"))
 }
 
-func getGitRefsInternal(ctx *context.APIContext, filter string) {
+func getGitRefsInternal(ctx *context.APIContext, span *utils.APISpan, filter string) {
+	span.LogAPIAttrs(attribute.Int64("search_keyword_length", int64(len(filter))))
 	refs, lastMethodName, err := utils.GetGitRefs(ctx, filter)
 	if err != nil {
 		ctx.APIErrorInternal(fmt.Errorf("%s: %w", lastMethodName, err))
 		return
 	}
+	outside := 0
+	for _, ref := range refs {
+		if !strings.HasPrefix(ref.Name, "refs/"+filter) {
+			outside++
+		}
+	}
+	logListResult(span, len(refs), int64(len(refs)), outside)
 
 	if len(refs) == 0 {
 		ctx.APIErrorNotFound()

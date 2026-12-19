@@ -5,6 +5,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"gitea.dev/actionslib/pkg/exprparser"
@@ -25,9 +26,28 @@ import (
 	"gitea.dev/services/audit"
 	gitea_context "gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
-func EnableOrDisableWorkflow(ctx *gitea_context.APIContext, workflowID string, isEnable bool) error {
+func EnableOrDisableWorkflow(ctx *gitea_context.APIContext, workflowID string, isEnable bool) (err error) {
+	_, span := tracer.Start(ctx, "actions_workflow_toggle", trace.WithAttributes(
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.String("workflow_id", workflowID),
+		attribute.Bool("workflow_enable_requested", isEnable),
+	))
+	if ctx.Doer != nil {
+		span.SetAttributes(attribute.Int64("actor_id", ctx.Doer.ID))
+	}
+	outcome := "failed"
+	defer func() {
+		if errors.Is(err, util.ErrNotExist) {
+			finishSpan(span, nil, "refused_workflow_missing")
+			return
+		}
+		finishSpan(span, err, outcome)
+	}()
 	workflow, err := convert.GetActionWorkflow(ctx, ctx.Repo.GitRepo, ctx.Repo.Repository, workflowID)
 	if err != nil {
 		return err
@@ -36,6 +56,7 @@ func EnableOrDisableWorkflow(ctx *gitea_context.APIContext, workflowID string, i
 	cfgUnit := ctx.Repo.Repository.MustGetUnit(ctx, unit.TypeActions)
 	cfg := cfgUnit.ActionsConfig()
 
+	span.SetAttributes(attribute.Int64("workflows_disabled_before", int64(len(cfg.DisabledWorkflows))))
 	if isEnable {
 		cfg.EnableWorkflow(workflow.ID)
 	} else {
@@ -45,6 +66,11 @@ func EnableOrDisableWorkflow(ctx *gitea_context.APIContext, workflowID string, i
 	if err := repo_model.UpdateRepoUnitConfig(ctx, cfgUnit); err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.Bool("workflow_disabled_after", cfg.IsWorkflowDisabled(workflow.ID)),
+		attribute.Int64("workflows_disabled_after", int64(len(cfg.DisabledWorkflows))),
+	)
+	outcome = "done"
 
 	RecordWorkflowToggle(ctx, ctx.Repo.Repository, workflow.ID, isEnable)
 	return nil
@@ -61,7 +87,32 @@ func RecordWorkflowToggle(ctx context.Context, repo *repo_model.Repository, work
 
 // DispatchActionWorkflow manually triggers a workflow_dispatch run.
 // scopedWorkflowSourceRepoID selects the workflow source: 0 means a repo-level workflow in this repo; a non-zero value is the source repo of a scoped workflow.
-func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, repo *repo_model.Repository, gitRepo *git.Repository, workflowID, ref string, scopedWorkflowSourceRepoID int64, processInputs func(model *model.WorkflowDispatch, inputs map[string]any) error) (runID int64, _ error) {
+func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, repo *repo_model.Repository, gitRepo *git.Repository, workflowID, ref string, scopedWorkflowSourceRepoID int64, processInputs func(model *model.WorkflowDispatch, inputs map[string]any) error) (runID int64, retErr error) {
+	_, span := tracer.Start(ctx, "actions_workflow_dispatch", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.String("workflow_id", workflowID),
+		attribute.String("event_ref", ref),
+		attribute.Int64("workflow_repo_id", scopedWorkflowSourceRepoID),
+	))
+	defer func() {
+		span.SetAttributes(attribute.Int64("run_id", runID))
+		if runID > 0 {
+			span.SetAttributes(attribute.Int64("run_workflow_repo_id", readRunWorkflowRepoID(ctx, span, runID)))
+		}
+		switch {
+		case retErr == nil:
+			finishSpan(span, nil, "dispatched")
+		case errors.Is(retErr, util.ErrNotExist):
+			finishSpan(span, nil, "refused_not_found")
+		case errors.Is(retErr, util.ErrPermissionDenied):
+			finishSpan(span, nil, "refused_disabled")
+		case errors.Is(retErr, util.ErrInvalidArgument):
+			finishSpan(span, nil, "refused_invalid")
+		default:
+			finishSpan(span, retErr, "failed")
+		}
+	}()
 	if workflowID == "" {
 		return 0, util.ErrorWrapTranslatable(
 			util.NewNotExistErrorf("workflowID is empty"),
@@ -77,6 +128,7 @@ func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, re
 	}
 
 	isScoped := scopedWorkflowSourceRepoID > 0
+	span.SetAttributes(attribute.Bool("is_scoped_run", isScoped))
 
 	cfgUnit := repo.MustGetUnit(ctx, unit.TypeActions)
 	cfg := cfgUnit.ActionsConfig()
@@ -89,6 +141,7 @@ func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, re
 	} else {
 		workflowDisabled = cfg.IsWorkflowDisabled(workflowID)
 	}
+	span.SetAttributes(attribute.Bool("workflow_disabled", workflowDisabled))
 	if workflowDisabled {
 		return 0, util.ErrorWrapTranslatable(
 			util.NewPermissionDeniedErrorf("workflow is disabled"),
@@ -135,7 +188,8 @@ func DispatchActionWorkflow(ctx reqctx.RequestContext, doer *user_model.User, re
 	}
 
 	// resolve the workflow content and record its source on the run (scoped runs read from the source repo)
-	content, err := resolveDispatchWorkflowContent(ctx, repo, gitRepo, runTargetCommit, workflowID, scopedWorkflowSourceRepoID, isScoped, run)
+	span.SetAttributes(attribute.String("workflow_ref", run.Ref), attribute.String("workflow_commit_sha", runTargetCommit.ID.String()))
+	content, err := resolveDispatchWorkflowContent(ctx, span, repo, gitRepo, runTargetCommit, workflowID, scopedWorkflowSourceRepoID, isScoped, run)
 	if err != nil {
 		return 0, err
 	}
@@ -212,15 +266,16 @@ func dispatchEventInputs(inputs map[string]any) map[string]any {
 // resolveDispatchWorkflowContent returns the YAML for a dispatched workflow and records its source on the run.
 //   - Repo-level: from the consumer's runTargetCommit.
 //   - Scoped: from the source repo's default branch.
-func resolveDispatchWorkflowContent(ctx reqctx.RequestContext, repo *repo_model.Repository, gitRepo *git.Repository, runTargetCommit *git.Commit, workflowID string, sourceRepoID int64, isScoped bool, run *actions_model.ActionRun) ([]byte, error) {
+func resolveDispatchWorkflowContent(ctx reqctx.RequestContext, span trace.Span, repo *repo_model.Repository, gitRepo *git.Repository, runTargetCommit *git.Commit, workflowID string, sourceRepoID int64, isScoped bool, run *actions_model.ActionRun) ([]byte, error) {
 	if isScoped {
-		return resolveScopedDispatchContent(ctx, repo, sourceRepoID, workflowID, run)
+		return resolveScopedDispatchContent(ctx, span, repo, sourceRepoID, workflowID, run)
 	}
 
 	_, entries, err := actions.ListWorkflows(ctx, gitRepo, runTargetCommit)
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int("workflows_listed", len(entries)))
 	for _, e := range entries {
 		if e.Name() == workflowID {
 			return actions.GetContentFromEntry(ctx, gitRepo, e)
@@ -232,12 +287,13 @@ func resolveDispatchWorkflowContent(ctx reqctx.RequestContext, repo *repo_model.
 	)
 }
 
-func resolveScopedDispatchContent(ctx reqctx.RequestContext, repo *repo_model.Repository, sourceRepoID int64, workflowID string, run *actions_model.ActionRun) ([]byte, error) {
+func resolveScopedDispatchContent(ctx reqctx.RequestContext, span trace.Span, repo *repo_model.Repository, sourceRepoID int64, workflowID string, run *actions_model.ActionRun) ([]byte, error) {
 	// the source must be an effective scoped source for this consumer repo
 	effective, err := actions_model.IsScopedWorkflowSourceEffective(ctx, repo.OwnerID, sourceRepoID)
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Bool("scoped_source_effective", effective))
 	if !effective {
 		return nil, util.ErrorWrapTranslatable(
 			util.NewNotExistErrorf("scoped workflow source %d is not effective for this repository", sourceRepoID),
@@ -254,6 +310,7 @@ func resolveScopedDispatchContent(ctx reqctx.RequestContext, repo *repo_model.Re
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int("workflows_listed", len(parsed)))
 	for _, p := range parsed {
 		if p.EntryName == workflowID {
 			run.WorkflowRepoID = sourceRepo.ID

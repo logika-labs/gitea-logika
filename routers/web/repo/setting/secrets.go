@@ -11,6 +11,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared "gitea.dev/routers/web/shared/secrets"
 	shared_user "gitea.dev/routers/web/shared/user"
 	"gitea.dev/services/context"
@@ -74,6 +75,9 @@ func getSecretsCtx(ctx *context.Context) (*secretsCtx, error) {
 }
 
 func Secrets(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_secrets")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("actions.actions")
 	ctx.Data["PageType"] = "secrets"
 	ctx.Data["PageIsSharedSettingsSecrets"] = true
@@ -96,6 +100,9 @@ func Secrets(ctx *context.Context) {
 }
 
 func SecretsPost(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "save_secret")
+	defer span.End()
+
 	sCtx, err := getSecretsCtx(ctx)
 	if err != nil {
 		ctx.ServerError("getSecretsCtx", err)
@@ -116,6 +123,9 @@ func SecretsPost(ctx *context.Context) {
 }
 
 func SecretsDelete(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "delete_secret")
+	defer span.End()
+
 	sCtx, err := getSecretsCtx(ctx)
 	if err != nil {
 		ctx.ServerError("getSecretsCtx", err)

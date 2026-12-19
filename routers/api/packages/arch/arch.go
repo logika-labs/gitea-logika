@@ -21,6 +21,8 @@ import (
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
 	arch_service "gitea.dev/services/packages/arch"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -29,6 +31,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 }
 
 func GetRepositoryKey(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeArch).End()
 	_, pub, err := arch_service.GetOrCreateKeyPair(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -41,6 +44,7 @@ func GetRepositoryKey(ctx *context.Context) {
 }
 
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeArch).End()
 	repository := strings.TrimSpace(ctx.PathParam("repository"))
 
 	upload, needToClose, err := ctx.UploadStream()
@@ -58,6 +62,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pck, err := arch_module.ParsePackage(buf)
 	if err != nil {
@@ -166,6 +171,7 @@ func UploadPackageFile(ctx *context.Context) {
 }
 
 func GetPackageOrRepositoryFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeArch).End()
 	repository := ctx.PathParam("repository")
 	architecture := ctx.PathParam("architecture")
 	filename := ctx.PathParam("filename")
@@ -201,6 +207,7 @@ func GetPackageOrRepositoryFile(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, opts.OwnerID, opts.VersionID, opts.CompositeKey, opts.Query, len(pfs))
 	if len(pfs) == 0 {
 		// Try again with architecture 'any'
 		if architecture == arch_module.AnyArch {
@@ -213,6 +220,7 @@ func GetPackageOrRepositoryFile(ctx *context.Context) {
 			apiError(ctx, http.StatusInternalServerError, err)
 			return
 		}
+		helper.LogPackageLookup(ctx, opts.OwnerID, opts.VersionID, opts.CompositeKey, opts.Query, len(pfs))
 	}
 	if len(pfs) != 1 {
 		apiError(ctx, http.StatusNotFound, nil)
@@ -252,6 +260,7 @@ func GetPackageOrRepositoryFile(ctx *context.Context) {
 }
 
 func DeletePackageVersion(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeArch).End()
 	repository := ctx.PathParam("repository")
 	architecture := ctx.PathParam("architecture")
 	name := ctx.PathParam("name")
@@ -274,14 +283,16 @@ func DeletePackageVersion(ctx *context.Context) {
 		return
 	}
 
+	compositeKey := fmt.Sprintf("%s|%s", repository, architecture)
 	pfs, _, err := packages_model.SearchFiles(ctx, &packages_model.PackageFileSearchOptions{
 		VersionID:    pv.ID,
-		CompositeKey: fmt.Sprintf("%s|%s", repository, architecture),
+		CompositeKey: compositeKey,
 	})
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, 0, pv.ID, compositeKey, "", len(pfs))
 	if len(pfs) != 1 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return
@@ -295,6 +306,7 @@ func DeletePackageVersion(ctx *context.Context) {
 		}
 		return
 	}
+	helper.LogFilesDeleted(ctx, len(pfs), pfs[:1])
 
 	if err := arch_service.BuildSpecificRepositoryFiles(ctx, ctx.Package.Owner.ID, repository, architecture); err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)

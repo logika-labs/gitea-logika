@@ -22,6 +22,9 @@ import (
 	incoming_payload "gitea.dev/services/mailer/incoming/payload"
 	"gitea.dev/services/mailer/token"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type MailHandler interface {
@@ -40,6 +43,10 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 	if doer == nil {
 		return util.NewInvalidArgumentErrorf("doer can't be nil")
 	}
+	span := trace.SpanFromContext(ctx)
+	handlerOutcome := "failed"
+	defer func() { span.SetAttributes(attribute.String("mail_handler_outcome", handlerOutcome)) }()
+	span.SetAttributes(attribute.Int64("mail_content_length", int64(len(content.Content))), attribute.Int64("mail_attachments_in", int64(len(content.Attachments))))
 
 	ref, err := incoming_payload.GetReferenceFromPayload(ctx, payload)
 	if err != nil {
@@ -71,16 +78,27 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Bool("mail_issue_locked", issue.IsLocked),
+		attribute.Bool("mail_doer_can_read", perm.CanReadIssuesOrPulls(issue.IsPull)),
+		attribute.Bool("mail_doer_can_write", perm.CanWriteIssuesOrPulls(issue.IsPull)),
+	)
 
 	if issue_service.IsLockedForDoer(issue, perm) {
+		handlerOutcome = "skipped_locked"
 		log.Debug("can't write issue or pull")
 		return nil
 	}
 
 	if !perm.CanReadIssuesOrPulls(issue.IsPull) {
+		handlerOutcome = "skipped_no_permission"
 		log.Debug("can't read issue or pull")
 		return nil
 	}
+	var attachmentsSkipped int64
+	defer func() { span.SetAttributes(attribute.Int64("mail_attachments_skipped", attachmentsSkipped)) }()
 
 	attachmentIDs := make([]string, 0, len(content.Attachments))
 	if setting.Attachment.Enabled {
@@ -94,10 +112,12 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 			})
 			if err != nil {
 				if upload.IsErrFileTypeForbidden(err) {
+					attachmentsSkipped++
 					log.Info("Skipping disallowed attachment type: %s", attachment.Name)
 					continue
 				}
 				if errors.Is(err, util.ErrContentTooLarge) {
+					attachmentsSkipped++
 					log.Info("Skipping attachment exceeding size limit: %s", attachment.Name)
 					continue
 				}
@@ -108,7 +128,9 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 		}
 	}
 
+	span.SetAttributes(attribute.Int64("mail_attachments_added", int64(len(attachmentIDs))), attribute.Bool("mail_attachments_enabled", setting.Attachment.Enabled))
 	if content.Content == "" && len(attachmentIDs) == 0 {
+		handlerOutcome = "skipped_empty"
 		return nil
 	}
 
@@ -146,6 +168,7 @@ func (h *ReplyHandler) Handle(ctx context.Context, content *MailContent, doer *u
 			}
 		}
 	}
+	handlerOutcome = "commented"
 	return nil
 }
 
@@ -156,6 +179,9 @@ func (h *UnsubscribeHandler) Handle(ctx context.Context, _ *MailContent, doer *u
 	if doer == nil {
 		return util.NewInvalidArgumentErrorf("doer can't be nil")
 	}
+	span := trace.SpanFromContext(ctx)
+	handlerOutcome := "failed"
+	defer func() { span.SetAttributes(attribute.String("mail_handler_outcome", handlerOutcome)) }()
 
 	ref, err := incoming_payload.GetReferenceFromPayload(ctx, payload)
 	if err != nil {
@@ -174,13 +200,23 @@ func (h *UnsubscribeHandler) Handle(ctx context.Context, _ *MailContent, doer *u
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(
+			attribute.Int64("repo_id", issue.RepoID),
+			attribute.Int64("issue_id", issue.ID),
+			attribute.Bool("mail_doer_can_read", perm.CanReadIssuesOrPulls(issue.IsPull)),
+		)
 
 		if !perm.CanReadIssuesOrPulls(issue.IsPull) {
+			handlerOutcome = "skipped_no_permission"
 			log.Debug("can't read issue or pull")
 			return nil
 		}
 
-		return issues_model.CreateOrUpdateIssueWatch(ctx, doer.ID, issue.ID, false)
+		if err := issues_model.CreateOrUpdateIssueWatch(ctx, doer.ID, issue.ID, false); err != nil {
+			return err
+		}
+		handlerOutcome = "unsubscribed"
+		return nil
 	}
 
 	return fmt.Errorf("unsupported unsubscribe reference: %v", ref)

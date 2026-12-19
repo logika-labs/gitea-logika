@@ -22,6 +22,8 @@ import (
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
 	alpine_service "gitea.dev/services/packages/alpine"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -30,6 +32,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 }
 
 func GetRepositoryKey(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeAlpine).End()
 	_, pub, err := alpine_service.GetOrCreateKeyPair(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -61,6 +64,7 @@ func GetRepositoryKey(ctx *context.Context) {
 }
 
 func GetRepositoryFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeAlpine).End()
 	pv, err := alpine_service.GetOrCreateRepositoryVersion(ctx, ctx.Package.Owner.ID)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -108,6 +112,7 @@ func GetRepositoryFile(ctx *context.Context) {
 }
 
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeAlpine).End()
 	branch := strings.TrimSpace(ctx.PathParam("branch"))
 	repository := strings.TrimSpace(ctx.PathParam("repository"))
 	if branch == "" || repository == "" {
@@ -130,6 +135,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pck, err := alpine_module.ParsePackage(buf)
 	if err != nil {
@@ -201,6 +207,7 @@ func UploadPackageFile(ctx *context.Context) {
 }
 
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeAlpine).End()
 	branch := ctx.PathParam("branch")
 	repository := ctx.PathParam("repository")
 	architecture := ctx.PathParam("architecture")
@@ -216,6 +223,7 @@ func DownloadPackageFile(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, opts.OwnerID, opts.VersionID, opts.CompositeKey, opts.Query, len(pfs))
 	if len(pfs) == 0 {
 		// Try again with architecture 'noarch'
 		if architecture == alpine_module.NoArch {
@@ -228,6 +236,7 @@ func DownloadPackageFile(ctx *context.Context) {
 			apiError(ctx, http.StatusInternalServerError, err)
 			return
 		}
+		helper.LogPackageLookup(ctx, opts.OwnerID, opts.VersionID, opts.CompositeKey, opts.Query, len(pfs))
 
 		if len(pfs) == 0 {
 			apiError(ctx, http.StatusNotFound, nil)
@@ -249,18 +258,21 @@ func DownloadPackageFile(ctx *context.Context) {
 }
 
 func DeletePackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeAlpine).End()
 	branch, repository, architecture := ctx.PathParam("branch"), ctx.PathParam("repository"), ctx.PathParam("architecture")
 
-	pfs, _, err := packages_model.SearchFiles(ctx, &packages_model.PackageFileSearchOptions{
+	opts := &packages_model.PackageFileSearchOptions{
 		OwnerID:      ctx.Package.Owner.ID,
 		PackageType:  packages_model.TypeAlpine,
 		Query:        ctx.PathParam("filename"),
 		CompositeKey: fmt.Sprintf("%s|%s|%s", branch, repository, architecture),
-	})
+	}
+	pfs, _, err := packages_model.SearchFiles(ctx, opts)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, opts.OwnerID, opts.VersionID, opts.CompositeKey, opts.Query, len(pfs))
 	if len(pfs) != 1 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return
@@ -274,6 +286,7 @@ func DeletePackageFile(ctx *context.Context) {
 		}
 		return
 	}
+	helper.LogFilesDeleted(ctx, len(pfs), pfs[:1])
 
 	if err := alpine_service.BuildSpecificRepositoryFiles(ctx, ctx.Package.Owner.ID, branch, repository, architecture); err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)

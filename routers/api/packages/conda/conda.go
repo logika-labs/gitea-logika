@@ -21,6 +21,7 @@ import (
 	packages_service "gitea.dev/services/packages"
 
 	"github.com/dsnet/compress/bzip2"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -39,6 +40,7 @@ func isCondaPackageFileName(filename string) bool {
 }
 
 func ListOrGetPackages(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConda).End()
 	filename := ctx.PathParam("filename")
 	switch filename {
 	case "repodata.json", "repodata.json.bz2", "current_repodata.json", "current_repodata.json.bz2":
@@ -53,6 +55,7 @@ func ListOrGetPackages(ctx *context.Context) {
 }
 
 func EnumeratePackages(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConda).End()
 	type Info struct {
 		Subdir string `json:"subdir"`
 	}
@@ -89,15 +92,17 @@ func EnumeratePackages(ctx *context.Context) {
 		Removed:       make(map[string]*PackageInfo),
 	}
 
-	pfs, err := conda_model.SearchFiles(ctx, &conda_model.FileSearchOptions{
+	searchOpts := &conda_model.FileSearchOptions{
 		OwnerID: ctx.Package.Owner.ID,
 		Channel: ctx.PathParam("channel"),
 		Subdir:  repoData.Info.Subdir,
-	})
+	}
+	pfs, err := conda_model.SearchFiles(ctx, searchOpts)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, searchOpts.OwnerID, 0, searchOpts.Channel+"|"+searchOpts.Subdir, "", len(pfs))
 
 	if len(pfs) == 0 {
 		apiError(ctx, http.StatusNotFound, nil)
@@ -187,6 +192,7 @@ func EnumeratePackages(ctx *context.Context) {
 }
 
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeConda).End()
 	filename := ctx.PathParam("filename")
 	if !isCondaPackageFileName(filename) {
 		apiError(ctx, http.StatusBadRequest, nil)
@@ -208,6 +214,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	var pck *conda_module.Package
 	if strings.HasSuffix(filename, ".tar.bz2") {
@@ -294,6 +301,7 @@ func UploadPackageFile(ctx *context.Context) {
 }
 
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeConda).End()
 	pfs, err := conda_model.SearchFiles(ctx, &conda_model.FileSearchOptions{
 		OwnerID:  ctx.Package.Owner.ID,
 		Channel:  ctx.PathParam("channel"),

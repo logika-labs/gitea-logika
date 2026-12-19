@@ -5,6 +5,7 @@ package private
 
 import (
 	stdCtx "context"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -16,14 +17,18 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/mailer"
 	sender_service "gitea.dev/services/mailer/sender"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // SendEmail pushes messages to mail queue
 //
 // It doesn't wait before each message will be processed
 func SendEmail(ctx *context.PrivateContext) {
+	op := startPrivateOp(ctx, "private_send_mail")
+	defer op.end()
 	if setting.MailService == nil {
-		ctx.PrivateInternalErrorf("Mail service is not enabled.")
+		op.failPrivatef("Mail service is not enabled.")
 		return
 	}
 
@@ -32,16 +37,21 @@ func SendEmail(ctx *context.PrivateContext) {
 	defer rd.Close()
 
 	if err := json.NewDecoder(rd).Decode(&mail); err != nil {
-		ctx.PrivateInternalErrorf("JSON Decode failed: %v", err)
+		op.refusePrivateAs500("refused_invalid_request", fmt.Sprintf("JSON Decode failed: %v", err))
 		return
 	}
+	op.setPrivateAttrs(attribute.Bool("mail_to_all", len(mail.To) == 0), attribute.Int("mail_recipients_requested", len(mail.To)))
 
 	var emails []string
 	if len(mail.To) > 0 {
 		for _, uname := range mail.To {
 			user, err := user_model.GetUserByName(ctx, uname)
 			if err != nil {
-				ctx.PrivateInternalErrorf("Failed to get user information: %v", err)
+				if user_model.IsErrUserNotExist(err) {
+					op.refusePrivateAs500("refused_unknown_user", fmt.Sprintf("Failed to get user information: %v", err))
+					return
+				}
+				op.failPrivatef("Failed to get user information: %v", err)
 				return
 			}
 
@@ -57,11 +67,19 @@ func SendEmail(ctx *context.PrivateContext) {
 			return nil
 		})
 		if err != nil {
-			ctx.PrivateInternalErrorf("Failed to find users: %v", err)
+			op.failPrivatef("Failed to find users: %v", err)
 			return
+		}
+		activeWithEmail, err := db.GetEngine(ctx).Where("type = ? AND is_active = ? AND email <> ?", user_model.UserTypeIndividual, true, "").Count(new(user_model.User))
+		if err != nil {
+			op.recordPrivateError(fmt.Errorf("count active users with email: %w", err))
+		} else {
+			op.setPrivateAttrs(attribute.Int64("mail_active_users_with_email", activeWithEmail))
 		}
 	}
 
+	op.setPrivateAttrs(attribute.Int("mail_queued", len(emails)))
+	op.setPrivateOutcome("queued")
 	sendEmail(ctx, mail.Subject, mail.Message, emails)
 }
 

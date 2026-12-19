@@ -13,15 +13,19 @@ import (
 	"strings"
 	"unicode"
 
+	"gitea.dev/models/db"
 	packages_model "gitea.dev/models/packages"
 	"gitea.dev/modules/globallock"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/optional"
 	packages_module "gitea.dev/modules/packages"
 	terraform_module "gitea.dev/modules/packages/terraform"
+	"gitea.dev/modules/util"
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 var packageNameRegex = regexp.MustCompile(`\A[-_+.\w]+\z`)
@@ -37,6 +41,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 
 // GetTerraformState serves the latest version of the state
 func GetTerraformState(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeTerraformState).End()
 	stateName := ctx.PathParam("name")
 	pv, err := getLatestVersion(ctx, stateName)
 	if errors.Is(err, packages_model.ErrPackageNotExist) {
@@ -51,6 +56,7 @@ func GetTerraformState(ctx *context.Context) {
 
 // GetTerraformStateBySerial serves a specific version of terraform state.
 func GetTerraformStateBySerial(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeTerraformState).End()
 	streamState(ctx, ctx.PathParam("name"), ctx.PathParam("serial"))
 }
 
@@ -86,6 +92,7 @@ func isValidPackageName(packageName string) bool {
 
 // UploadState uploads the specific terraform package.
 func UploadState(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeTerraformState).End()
 	packageName := ctx.PathParam("name")
 
 	if !isValidPackageName(packageName) {
@@ -136,6 +143,7 @@ func UploadState(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	state, err := terraform_module.ParseState(buf)
 	if err != nil {
@@ -185,6 +193,7 @@ func UploadState(ctx *context.Context) {
 
 // DeleteStateBySerial deletes the specific serial of a terraform package as long as it's not the latest one.
 func DeleteStateBySerial(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeTerraformState).End()
 	lockKey := getLockKey(ctx)
 	release, err := globallock.Lock(ctx, lockKey)
 	if err != nil {
@@ -211,6 +220,7 @@ func DeleteStateBySerial(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_version_id", pv.ID), attribute.Int64("package_latest_version_id", pvLatest.ID))
 	if pvLatest.ID == pv.ID {
 		apiError(ctx, http.StatusForbidden, errors.New("cannot delete the latest version"))
 		return
@@ -227,6 +237,7 @@ func DeleteStateBySerial(ctx *context.Context) {
 // DeleteState deletes the specific file of a terraform package.
 // Fails if the state is locked
 func DeleteState(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeTerraformState).End()
 	packageName := ctx.PathParam("name")
 
 	lockKey := getLockKey(ctx)
@@ -252,19 +263,24 @@ func DeleteState(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_id", p.ID), attribute.Bool("terraform_state_locked", lock.ID != ""))
 	if lock.IsLocked() {
 		apiError(ctx, http.StatusLocked, errors.New("terraform state is locked"))
 		return
 	}
 
-	pvs, _, err := packages_model.SearchVersions(ctx, &packages_model.PackageSearchOptions{
+	versionOpts := &packages_model.PackageSearchOptions{
 		PackageID:  p.ID,
-		IsInternal: optional.None[bool](),
-	})
+		IsInternal: optional.None[bool](), // internal versions go too
+	}
+	pvs, _, err := packages_model.SearchVersions(ctx, versionOpts)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_id", versionOpts.PackageID), attribute.Int("package_versions_found", len(pvs)))
+	removed := 0
+	defer func() { logStateRemaining(ctx, p.ID, removed) }()
 
 	err = packages_model.DeleteAllProperties(ctx, packages_model.PropertyTypePackage, p.ID)
 	if err != nil {
@@ -277,6 +293,7 @@ func DeleteState(ctx *context.Context) {
 			apiError(ctx, http.StatusInternalServerError, err)
 			return
 		}
+		removed++
 	}
 
 	if err := packages_model.DeletePackageByID(ctx, p.ID); err != nil {
@@ -291,6 +308,7 @@ func DeleteState(ctx *context.Context) {
 // Internally, it adds a property to the package with the lock information
 // Caveat being that it allocates a package if one doesn't exist to attach the property
 func LockState(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeTerraformState).End()
 	packageName := ctx.PathParam("name")
 	if !isValidPackageName(packageName) {
 		apiError(ctx, http.StatusBadRequest, errors.New("invalid package name"))
@@ -355,6 +373,7 @@ func LockState(ctx *context.Context) {
 // UnlockState unlock the specific terraform state.
 // Internally, it clears the package property
 func UnlockState(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeTerraformState).End()
 	packageName := ctx.PathParam("name")
 	if !isValidPackageName(packageName) {
 		apiError(ctx, http.StatusBadRequest, errors.New("invalid package name"))
@@ -423,10 +442,25 @@ func getLatestVersion(ctx *context.Context, packageName string) (*packages_model
 	if err != nil {
 		return nil, err
 	}
+	helper.LogPackageLookup(ctx, ctx.Package.Owner.ID, 0, packageName, "", len(pvs))
 	if len(pvs) == 0 {
 		return nil, packages_model.ErrPackageNotExist
 	}
 	return pvs[0], nil
+}
+
+// logStateRemaining counts, after deleting a state, its versions and package row left, by lookups of their own.
+func logStateRemaining(ctx *context.Context, packageID int64, removed int) {
+	attrs := []attribute.KeyValue{attribute.Int("package_versions_removed", removed)}
+	if n, err := db.GetEngine(ctx).Where("package_id = ?", packageID).Count(new(packages_model.PackageVersion)); err == nil {
+		attrs = append(attrs, attribute.Int64("package_versions_remaining", n))
+	}
+	if _, err := packages_model.GetPackageByID(ctx, packageID); err == nil {
+		attrs = append(attrs, attribute.Int("package_rows_left", 1))
+	} else if errors.Is(err, util.ErrNotExist) {
+		attrs = append(attrs, attribute.Int("package_rows_left", 0))
+	}
+	helper.SetPackageAttrs(ctx, attrs...)
 }
 
 func getLockKey(ctx *context.Context) string {

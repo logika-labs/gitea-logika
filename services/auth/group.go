@@ -7,7 +7,11 @@ import (
 	"net/http"
 	"strings"
 
+	auth_model "gitea.dev/models/auth"
 	user_model "gitea.dev/models/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Ensure the struct implements the interface.
@@ -41,7 +45,33 @@ func (b *Group) Name() string {
 	return strings.Join(names, ",")
 }
 
-func (b *Group) Verify(req *http.Request, w http.ResponseWriter, store DataStore, sess SessionStore) (*user_model.User, error) {
+func (b *Group) Verify(req *http.Request, w http.ResponseWriter, store DataStore, sess SessionStore) (_ *user_model.User, err error) {
+	_, span := tracer.Start(req.Context(), "auth_verify", trace.WithAttributes(
+		attribute.String("auth_methods", b.Name()),
+		attribute.Int64("request_unix", unixNow()),
+	))
+	outcome := "anonymous"
+	prevSpan, hadPrev := store.GetData()[authVerifySpanKey]
+	store.GetData()[authVerifySpanKey] = span
+	defer func() {
+		if hadPrev {
+			store.GetData()[authVerifySpanKey] = prevSpan
+		} else {
+			delete(store.GetData(), authVerifySpanKey)
+		}
+		var spanErr error
+		if err != nil {
+			if kind := clientAuthErrorKind(err); kind != "" {
+				outcome = "refused"
+				span.SetAttributes(attribute.String("auth_error_kind", kind))
+			} else {
+				outcome, spanErr = "failed", err
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, spanErr)
+	}()
+
 	// Try to sign in with each of the enabled plugins
 	var retErr error
 	for _, m := range b.methods {
@@ -63,6 +93,22 @@ func (b *Group) Verify(req *http.Request, w http.ResponseWriter, store DataStore
 			if store.GetData()["AuthedMethod"] == nil {
 				store.GetData()["AuthedMethod"] = m.Name()
 			}
+			outcome = "signed_in"
+			attrs := []attribute.KeyValue{
+				attribute.String("auth_method", m.Name()),
+				attribute.Int64("actor_id", user.ID),
+				attribute.Bool("actor_is_admin", user.IsAdmin),
+				attribute.Bool("actor_is_active", user.IsActive),
+				attribute.Bool("actor_prohibit_login", user.ProhibitLogin),
+				attribute.String("actor_user_type", userTypeName(user)),
+			}
+			if lm, ok := store.GetData()["LoginMethod"].(string); ok {
+				attrs = append(attrs, attribute.String("login_method", lm))
+			}
+			if scope, ok := store.GetData()["ApiTokenScope"].(auth_model.AccessTokenScope); ok {
+				attrs = append(attrs, attribute.String("token_scope", string(scope)))
+			}
+			span.SetAttributes(attrs...)
 			return user, nil
 		}
 	}

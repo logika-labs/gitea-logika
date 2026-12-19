@@ -16,6 +16,9 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // GenerateIssueLabels generates issue labels from a template repository
@@ -68,6 +71,32 @@ func GenerateProtectedBranch(ctx context.Context, templateRepo, generateRepo *re
 
 // GenerateRepository generates a repository from a template
 func GenerateRepository(ctx context.Context, doer, owner *user_model.User, templateRepo *repo_model.Repository, opts GenerateRepoOptions) (_ *repo_model.Repository, err error) {
+	ctx, span := tracer.Start(ctx, "repo_generate", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Int64("owner_id", owner.ID),
+		attribute.Bool("owner_is_org", owner.IsOrganization()),
+		attribute.Int("owner_repo_limit", owner.MaxCreationLimit()),
+		attribute.Int64("owner_num_repos_before", readIntCol(ctx, "user", "num_repos", owner.ID)),
+		attribute.String("repo_name_requested", opts.Name),
+		attribute.Bool("is_private_requested", opts.Private),
+		attribute.Int64("template_repo_id", templateRepo.ID),
+		attribute.Bool("copy_issue_labels", opts.IssueLabels),
+		attribute.Bool("copy_protected_branches", opts.ProtectedBranch),
+		attribute.Int64("template_labels", countRows(ctx, "label", "repo_id=?", templateRepo.ID)),
+		attribute.Int64("template_protected_branches", countRows(ctx, "protected_branch", "repo_id=?", templateRepo.ID)),
+	))
+	var created *repo_model.Repository
+	defer func() {
+		if created != nil && err == nil {
+			span.SetAttributes(
+				attribute.Int64("labels_after", countRows(ctx, "label", "repo_id=?", created.ID)),
+				attribute.Int64("protected_branches_after", countRows(ctx, "protected_branch", "repo_id=?", created.ID)),
+				attribute.Int64("template_id_after", readIntCol(ctx, "repository", "template_id", created.ID)),
+			)
+		}
+		endRepoCreateSpan(ctx, span, doer, created, err)
+	}()
 	if !doer.CanCreateRepoIn(owner) {
 		return nil, repo_model.ErrReachLimitOfRepo{
 			Limit: owner.MaxRepoCreation,
@@ -97,6 +126,7 @@ func GenerateRepository(ctx context.Context, doer, owner *user_model.User, templ
 	}); err != nil {
 		return nil, err
 	}
+	created = generateRepo
 
 	// last - clean up the repository if something goes wrong
 	defer func() {

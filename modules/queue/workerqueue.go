@@ -27,7 +27,7 @@ type WorkerPoolQueue[T any] struct {
 	shutdownTimeout atomic.Int64 // in case some buggy handlers (workers) would hang forever, "shutdown" should finish in predictable time
 
 	origHandler HandlerFuncT[T]
-	safeHandler HandlerFuncT[T]
+	safeHandler func(t ...T) (unhandled []T, panicErr error)
 
 	baseQueueType string
 	baseConfig    *BaseConfig
@@ -169,7 +169,7 @@ func (q *WorkerPoolQueue[T]) Push(data T) error {
 		// FIXME: the "immediate" queue is only for testing, but it really causes problems because its behavior is different from a real queue.
 		// Even if tests pass, it doesn't mean that there is no bug in code.
 		if data, ok := q.unmarshal(q.marshal(data)); ok {
-			q.safeHandler(data)
+			q.handleBatch(handleModeImmediate, []T{data})
 		}
 	}
 	return q.baseQueue.PushItem(q.ctxRun, q.marshal(data))
@@ -240,20 +240,20 @@ func NewWorkerPoolQueueWithContext[T any](ctx context.Context, name string, queu
 	w.batchLength = queueSetting.BatchLength
 
 	w.origHandler = handler
-	w.safeHandler = func(t ...T) (unhandled []T) {
+	w.safeHandler = func(t ...T) (unhandled []T, panicErr error) {
 		defer func() {
 			// FIXME: there is no ctx support in the handler, so process manager is unable to restore the labels
 			// so here we explicitly set the "queue ctx" labels again after the handler is done
 			pprof.SetGoroutineLabels(w.ctxRun)
-			err := recover()
-			if err != nil {
-				log.Error("Recovered from panic in queue %q handler: %v\n%s", name, err, log.Stack(2))
+			if r := recover(); r != nil {
+				log.Error("Recovered from panic in queue %q handler: %v\n%s", name, r, log.Stack(2))
+				panicErr = fmt.Errorf("panic in queue %q handler: %v", name, r)
 			}
 		}()
 		if w.origHandler != nil {
-			return w.origHandler(t...)
+			return w.origHandler(t...), nil
 		}
-		return nil
+		return nil, nil
 	}
 
 	return &w, nil

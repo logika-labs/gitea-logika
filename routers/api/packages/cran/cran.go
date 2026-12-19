@@ -19,6 +19,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -27,6 +29,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 }
 
 func EnumerateSourcePackages(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeCran).End()
 	enumeratePackages(ctx, ctx.PathParam("format"), &cran_model.SearchOptions{
 		OwnerID:  ctx.Package.Owner.ID,
 		FileType: cran_module.TypeSource,
@@ -34,6 +37,7 @@ func EnumerateSourcePackages(ctx *context.Context) {
 }
 
 func EnumerateBinaryPackages(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeCran).End()
 	enumeratePackages(ctx, ctx.PathParam("format"), &cran_model.SearchOptions{
 		OwnerID:  ctx.Package.Owner.ID,
 		FileType: cran_module.TypeBinary,
@@ -53,6 +57,7 @@ func enumeratePackages(ctx *context.Context, format string, opts *cran_model.Sea
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, opts.OwnerID, 0, opts.FileType+"|"+opts.Platform+"|"+opts.RVersion, "", len(pvs))
 	if len(pvs) == 0 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return
@@ -122,6 +127,7 @@ func enumeratePackages(ctx *context.Context, format string, opts *cran_model.Sea
 }
 
 func UploadSourcePackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeCran).End()
 	uploadPackageFile(
 		ctx,
 		packages_model.EmptyFileKey,
@@ -132,6 +138,7 @@ func UploadSourcePackageFile(ctx *context.Context) {
 }
 
 func UploadBinaryPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeCran).End()
 	platform, rversion := ctx.FormTrim("platform"), ctx.FormTrim("rversion")
 	if platform == "" || rversion == "" {
 		apiError(ctx, http.StatusBadRequest, nil)
@@ -165,6 +172,7 @@ func uploadPackageFile(ctx *context.Context, compositeKey string, properties map
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pck, err := cran_module.ParsePackage(buf, buf.Size())
 	if err != nil {
@@ -221,6 +229,7 @@ func uploadPackageFile(ctx *context.Context, compositeKey string, properties map
 }
 
 func DownloadSourcePackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeCran).End()
 	downloadPackageFile(ctx, &cran_model.SearchOptions{
 		OwnerID:  ctx.Package.Owner.ID,
 		FileType: cran_module.TypeSource,
@@ -229,6 +238,7 @@ func DownloadSourcePackageFile(ctx *context.Context) {
 }
 
 func DownloadBinaryPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeCran).End()
 	downloadPackageFile(ctx, &cran_model.SearchOptions{
 		OwnerID:  ctx.Package.Owner.ID,
 		FileType: cran_module.TypeBinary,
@@ -240,14 +250,17 @@ func DownloadBinaryPackageFile(ctx *context.Context) {
 
 func downloadPackageFile(ctx *context.Context, opts *cran_model.SearchOptions) {
 	pf, err := cran_model.SearchFile(ctx, opts)
+	lookupKey := opts.FileType + "|" + opts.Platform + "|" + opts.RVersion
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
+			helper.LogPackageLookup(ctx, opts.OwnerID, 0, lookupKey, opts.Filename, 0)
 			apiError(ctx, http.StatusNotFound, err)
 		} else {
 			apiError(ctx, http.StatusInternalServerError, err)
 		}
 		return
 	}
+	helper.LogPackageLookup(ctx, opts.OwnerID, 0, lookupKey, opts.Filename, 1)
 
 	s, u, _, err := packages_service.OpenFileForDownload(ctx, pf, ctx.Req.Method)
 	if err != nil {

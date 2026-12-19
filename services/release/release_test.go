@@ -437,3 +437,10 @@ func TestRelease_DatedByTargetCommit(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, recent.ID, latest.ID)
 }
+
+func TestSyncRepoTagsJob(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+	syncRepoTagsJob(t.Context(), 1)
+	unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: "v1.1"})
+	syncRepoTagsJob(t.Context(), unittest.NonexistentID)
+}

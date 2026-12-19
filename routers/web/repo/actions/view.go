@@ -41,17 +41,23 @@ import (
 	"gitea.dev/modules/web"
 	"gitea.dev/modules/web/middleware"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	actions_service "gitea.dev/services/actions"
 	context_module "gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func findCurrentJobByPathParam(ctx *context_module.Context, jobs []*actions_model.ActionRunJob) (job *actions_model.ActionRunJob, hasPathParam bool) {
 	selectedJobID := ctx.PathParamInt64("job")
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("job_id_requested", selectedJobID))
 	if selectedJobID <= 0 {
 		return nil, false
 	}
 	for _, job = range jobs {
 		if job.ID == selectedJobID {
+			trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("job_id", job.ID), attribute.Int64("job_repo_id", job.RepoID))
 			return job, true
 		}
 	}
@@ -70,6 +76,9 @@ func getCurrentRunByPathParam(ctx *context_module.Context) (run *actions_model.A
 		ctx.NotFound(nil)
 	} else if err != nil {
 		ctx.ServerError("GetRun:"+ctx.PathParam("run"), err)
+	}
+	if run != nil {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("run_id", run.ID), attribute.Int64("run_repo_id", run.RepoID), attribute.String("workflow_id", run.WorkflowID))
 	}
 	return run
 }
@@ -203,11 +212,15 @@ func resolveCurrentRunForView(ctx *context_module.Context) *actions_model.Action
 }
 
 func View(ctx *context_module.Context) {
+	span := repotrace.StartPageView(ctx, "actions_run", unit.TypeActions)
+	defer span.End()
+
 	ctx.Data["PageIsActions"] = true
 	run := resolveCurrentRunForView(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("run_id", run.ID), attribute.Int64("run_repo_id", run.RepoID))
 	run.Repo = ctx.Repo.Repository
 
 	jobID := ctx.PathParamInt64("job")
@@ -240,6 +253,9 @@ func View(ctx *context_module.Context) {
 }
 
 func ViewWorkflowFile(ctx *context_module.Context) {
+	span := repotrace.StartPageView(ctx, "actions_workflow_file", unit.TypeActions)
+	defer span.End()
+
 	run := getCurrentRunByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -541,6 +557,9 @@ func getViewSummaryRefInfo(ctx context.Context, run *actions_model.ActionRun) vi
 }
 
 func ViewPost(ctx *context_module.Context) {
+	span := repotrace.StartPageView(ctx, "actions_run_status", unit.TypeActions)
+	defer span.End()
+
 	run, attempt, jobs := getCurrentRunJobsByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -921,7 +940,10 @@ func convertToViewModel(ctx context.Context, locale translation.Locale, cursors 
 // checkRunRerunAllowed checks whether a rerun is permitted for the given run,
 // writing the appropriate JSON error to ctx and returning false when it is not.
 func checkRunRerunAllowed(ctx *context_module.Context, run *actions_model.ActionRun) bool {
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.Bool("run_is_done", run.Status.IsDone()))
 	if !run.Status.IsDone() {
+		repotrace.CurrentRepoHandler(ctx).Refuse("run_not_done")
 		ctx.JSONError(ctx.Locale.Tr("actions.runs.not_done"))
 		return false
 	}
@@ -936,7 +958,9 @@ func checkRunRerunAllowed(ctx *context_module.Context, run *actions_model.Action
 		}
 		disabled = optedOut
 	}
+	span.SetAttributes(attribute.Bool("workflow_disabled", disabled))
 	if disabled {
+		repotrace.CurrentRepoHandler(ctx).Refuse("workflow_disabled")
 		ctx.JSONError(ctx.Locale.Tr("actions.workflow.disabled"))
 		return false
 	}
@@ -945,6 +969,7 @@ func checkRunRerunAllowed(ctx *context_module.Context, run *actions_model.Action
 
 func checkLatestAttempt(ctx *context_module.Context, run *actions_model.ActionRun, attempt *actions_model.ActionRunAttempt) bool {
 	if attempt != nil && run.LatestAttemptID != attempt.ID {
+		repotrace.CurrentRepoHandler(ctx).Refuse("not_latest_attempt", attribute.Int64("run_attempt_id", attempt.ID), attribute.Int64("run_latest_attempt_id", run.LatestAttemptID))
 		ctx.NotFound(nil)
 		return false
 	}
@@ -954,6 +979,9 @@ func checkLatestAttempt(ctx *context_module.Context, run *actions_model.ActionRu
 // Rerun will rerun jobs in the given run
 // If jobIDStr is a blank string, it means rerun all jobs
 func Rerun(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "rerun")
+	defer span.End()
+
 	run, attempt, jobs := getCurrentRunJobsByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -964,7 +992,9 @@ func Rerun(ctx *context_module.Context) {
 	if !checkRunRerunAllowed(ctx, run) {
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("run_jobs_found", int64(len(jobs))))
 	if len(jobs) == 0 {
+		span.Refuse("no_job")
 		ctx.JSONError(ctx.Locale.Tr("actions.runs.no_job"))
 		return
 	}
@@ -990,6 +1020,9 @@ func Rerun(ctx *context_module.Context) {
 
 // RerunFailed reruns all failed jobs in the given run
 func RerunFailed(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "rerun_failed")
+	defer span.End()
+
 	run, attempt, jobs := getCurrentRunJobsByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -1004,7 +1037,9 @@ func RerunFailed(ctx *context_module.Context) {
 	// An empty job list means "re-run the whole run" to RerunWorkflowRunJobs, which is right for the plain
 	// rerun button but wrong here, so a direct POST on a fully successful run cannot re-run everything.
 	failedJobs := actions_service.GetFailedJobsForRerun(jobs)
+	span.Span.SetAttributes(attribute.Int64("run_jobs_found", int64(len(jobs))), attribute.Int64("run_jobs_failed", int64(len(failedJobs))))
 	if len(failedJobs) == 0 {
+		span.Refuse("no_failed_jobs")
 		ctx.JSONError(ctx.Locale.Tr("actions.runs.no_failed_jobs"))
 		return
 	}
@@ -1019,10 +1054,12 @@ func RerunFailed(ctx *context_module.Context) {
 
 func handleWorkflowRerunError(ctx *context_module.Context, err error) {
 	if errors.Is(err, util.ErrAlreadyExist) {
+		repotrace.CurrentRepoHandler(ctx).Refuse("rerun_exists")
 		ctx.JSON(http.StatusConflict, map[string]any{"message": err.Error()})
 		return
 	}
 	if errors.Is(err, util.ErrInvalidArgument) {
+		repotrace.CurrentRepoHandler(ctx).Refuse("rerun_invalid")
 		ctx.JSON(http.StatusBadRequest, map[string]any{"message": err.Error()})
 		return
 	}
@@ -1030,6 +1067,9 @@ func handleWorkflowRerunError(ctx *context_module.Context, err error) {
 }
 
 func Logs(ctx *context_module.Context) {
+	span := repotrace.StartPageView(ctx, "actions_job_logs", unit.TypeActions)
+	defer span.End()
+
 	run := getCurrentRunByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -1044,6 +1084,9 @@ func Logs(ctx *context_module.Context) {
 }
 
 func Cancel(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "cancel")
+	defer span.End()
+
 	run, attempt, jobs := getCurrentRunJobsByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -1060,6 +1103,9 @@ func Cancel(ctx *context_module.Context) {
 }
 
 func Approve(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "approve")
+	defer span.End()
+
 	run := getCurrentRunByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -1075,6 +1121,9 @@ func Approve(ctx *context_module.Context) {
 }
 
 func Delete(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "delete_run")
+	defer span.End()
+
 	run := getCurrentRunByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -1195,10 +1244,14 @@ func resolveArtifactAttemptIDFromQuery(ctx *context_module.Context, run *actions
 }
 
 func ArtifactsDeleteView(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "delete_artifact")
+	defer span.End()
+
 	run := getCurrentRunByPathParam(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("run_id", run.ID), attribute.Int64("run_attempt_num_requested", ctx.FormInt64("attempt")))
 	resolvedAttemptID, err := resolveArtifactAttemptIDFromQuery(ctx, run)
 	if err != nil {
 		ctx.NotFoundOrServerError("resolveArtifactAttemptIDFromQuery", func(err error) bool {
@@ -1207,6 +1260,7 @@ func ArtifactsDeleteView(ctx *context_module.Context) {
 		return
 	}
 	artifactName := ctx.PathParam("artifact_name")
+	span.Span.SetAttributes(attribute.Int64("run_attempt_id", resolvedAttemptID), attribute.String("artifact_name", artifactName))
 	if err := actions_model.SetArtifactNeedDeleteByRunAttempt(ctx, run.ID, resolvedAttemptID, artifactName); err != nil {
 		ctx.ServerError("SetArtifactNeedDeleteByRunAttempt", err)
 		return
@@ -1215,6 +1269,9 @@ func ArtifactsDeleteView(ctx *context_module.Context) {
 }
 
 func ArtifactsDownloadView(ctx *context_module.Context) {
+	span := repotrace.StartPageView(ctx, "actions_artifact_zip", unit.TypeActions)
+	defer span.End()
+
 	run := getCurrentRunByPathParam(ctx)
 	if ctx.Written() {
 		return
@@ -1227,6 +1284,7 @@ func ArtifactsDownloadView(ctx *context_module.Context) {
 		return
 	}
 	artifactName := ctx.PathParam("artifact_name")
+	span.Span.SetAttributes(attribute.Int64("run_attempt_id", resolvedAttemptID), attribute.String("artifact_name", artifactName))
 	artifacts, err := actions_model.GetArtifactsByRunAttemptAndName(ctx, run.ID, resolvedAttemptID, artifactName)
 	if err != nil {
 		ctx.ServerError("GetArtifactsByRunAttemptAndName", err)
@@ -1300,6 +1358,9 @@ func ArtifactsDownloadView(ctx *context_module.Context) {
 }
 
 func ApproveAllChecks(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "approve_all_checks")
+	defer span.End()
+
 	repo := ctx.Repo.Repository
 	commitID := ctx.FormString("commit_id")
 
@@ -1338,10 +1399,16 @@ func ApproveAllChecks(ctx *context_module.Context) {
 }
 
 func DisableWorkflowFile(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "disable_workflow")
+	defer span.End()
+
 	disableOrEnableWorkflowFile(ctx, false)
 }
 
 func EnableWorkflowFile(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "enable_workflow")
+	defer span.End()
+
 	disableOrEnableWorkflowFile(ctx, true)
 }
 
@@ -1396,6 +1463,9 @@ func disableOrEnableWorkflowFile(ctx *context_module.Context, isEnable bool) {
 }
 
 func Run(ctx *context_module.Context) {
+	span := repotrace.StartActionsWrite(ctx, "dispatch")
+	defer span.End()
+
 	redirectURL := actionsListRedirectURL(ctx.Repo.RepoLink, ctx.FormString("workflow"), ctx.FormString("scoped_workflow_source_repo_id"),
 		ctx.FormString("actor"), ctx.FormString("status"), ctx.FormString("branch"))
 

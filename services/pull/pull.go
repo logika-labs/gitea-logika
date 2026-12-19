@@ -36,6 +36,9 @@ import (
 	git_service "gitea.dev/services/git"
 	issue_service "gitea.dev/services/issue"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func getPullWorkingLockKey(prID int64) string {
@@ -55,13 +58,53 @@ type NewPullRequestOptions struct {
 }
 
 // NewPullRequest creates new pull request with labels for repository.
-func NewPullRequest(ctx context.Context, opts *NewPullRequestOptions) error {
+func NewPullRequest(ctx context.Context, opts *NewPullRequestOptions) (err error) {
 	repo, issue, labelIDs, uuids, pr, assigneeIDs := opts.Repo, opts.Issue, opts.LabelIDs, opts.AttachmentUUIDs, opts.PullRequest, opts.AssigneeIDs
+	ctx, span := tracer.Start(ctx, "pull_open", trace.WithAttributes(
+		attribute.Int64("actor_id", issue.PosterID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("head_repo_id", pr.HeadRepoID),
+		attribute.Int("pr_flow", int(pr.Flow)),
+		attribute.String("base_branch", pr.BaseBranch),
+		attribute.Int("assignees_requested", len(assigneeIDs)),
+		attribute.Int("labels_requested", len(labelIDs)),
+		attribute.Int("projects_requested", len(opts.ProjectIDs)),
+	))
+	outcome := "failed"
+	assigneesMissing := 0
+	defer func() {
+		if err != nil && outcome == "done" {
+			outcome = "failed_after_create"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int("assignees_missing", assigneesMissing))
+		if outcome == "done" {
+			span.SetAttributes(
+				attribute.Int64("pull_id", pr.ID),
+				attribute.Int64("issue_id", issue.ID),
+				attribute.Int64("assignees_after", countRows(ctx, "issue_assignees", "issue_id=?", issue.ID)),
+				attribute.Int64("projects_after", countRows(ctx, "project_issue", "issue_id=?", issue.ID)),
+			)
+			if pr.Flow == issues_model.PullRequestFlowGithub && pr.HeadRepo != nil {
+				headRef, errRef := git.GetFullCommitID(ctx, pr.BaseRepo, pr.GetGitHeadRefName())
+				headBranch, errBranch := git.GetFullCommitID(ctx, pr.HeadRepo, git.BranchPrefix+pr.HeadBranch)
+				if errRef != nil || errBranch != nil {
+					failSpan(span, errors.Join(errRef, errBranch))
+				}
+				span.SetAttributes(attribute.String("pull_head_ref_sha", headRef), attribute.String("head_branch_sha", headBranch))
+			}
+		}
+		if err != nil && !strings.HasPrefix(outcome, "refused") {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if err := issue.LoadPoster(ctx); err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("actor_is_admin", issue.Poster.IsAdmin))
 
 	if user_model.IsUserBlockedBy(ctx, issue.Poster, repo.OwnerID) || user_model.IsUserBlockedBy(ctx, issue.Poster, assigneeIDs...) {
+		outcome = "refused_blocked"
 		return user_model.ErrBlockedUser
 	}
 
@@ -73,6 +116,7 @@ func NewPullRequest(ctx context.Context, opts *NewPullRequestOptions) error {
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("actor_has_base_code_access", canCreate))
 		canAssignProject = canCreate
 
 		if !canCreate {
@@ -84,12 +128,15 @@ func NewPullRequest(ctx context.Context, opts *NewPullRequestOptions) error {
 			if err != nil {
 				return err
 			}
+			span.SetAttributes(attribute.Bool("actor_can_write_head_code", perm.CanWrite(unit.TypeCode)))
 			if !perm.CanWrite(unit.TypeCode) {
+				outcome = "refused_must_collaborate"
 				return issues_model.ErrMustCollaborator
 			}
 			canAssignProject = perm.CanWrite(unit.TypeProjects)
 		}
 	}
+	span.SetAttributes(attribute.Bool("actor_can_assign_project", canAssignProject))
 
 	if err := checkPullRequestBranchMergeable(ctx, pr); err != nil {
 		return err
@@ -98,7 +145,7 @@ func NewPullRequest(ctx context.Context, opts *NewPullRequestOptions) error {
 	assigneeCommentMap := make(map[int64]*issues_model.Comment)
 	assignees := make(map[int64]*user_model.User)
 	var reviewNotifiers []*issue_service.ReviewRequestNotifier
-	err := db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		err := issues_model.NewPullRequest(ctx, repo, issue, labelIDs, uuids, pr)
 		if err != nil {
 			return err
@@ -108,6 +155,10 @@ func NewPullRequest(ctx context.Context, opts *NewPullRequestOptions) error {
 			assignee, err := user_model.GetUserByID(ctx, assigneeID)
 			if err != nil {
 				log.Error("GetUserByID: %v", err)
+				assigneesMissing++
+				if !user_model.IsErrUserNotExist(err) {
+					failSpan(span, err)
+				}
 				continue
 			}
 			comment, err := issue_service.AddAssigneeIfNotAssigned(ctx, issue, issue.Poster, assignee)
@@ -157,9 +208,11 @@ func NewPullRequest(ctx context.Context, opts *NewPullRequestOptions) error {
 		// cleanup: this will only remove the reference, the real commit will be clean up when next GC
 		if err1 := git.RemoveRef(ctx, pr.BaseRepo, pr.GetGitHeadRefName()); err1 != nil {
 			log.Error("RemoveRef: %v", err1)
+			failSpan(span, err1)
 		}
 		return err
 	}
+	outcome = "done"
 
 	issue_service.ReviewRequestNotify(ctx, issue, issue.Poster, reviewNotifiers)
 
@@ -222,6 +275,32 @@ func (err ErrPullRequestHasMerged) Error() string {
 
 // ChangeTargetBranch changes the target branch of this pull request, as the given user.
 func ChangeTargetBranch(ctx context.Context, pr *issues_model.PullRequest, doer *user_model.User, targetBranch string) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_retarget", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.String("base_branch_before", pr.BaseBranch),
+		attribute.String("target_branch", targetBranch),
+		attribute.Bool("issue_is_closed", pr.Issue.IsClosed),
+		attribute.Bool("pr_has_merged", pr.HasMerged),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil && outcome == "failed" {
+			outcome = "done"
+		}
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		if outcome == "done" {
+			if v, ok := readStr(ctx, "pull_request", "base_branch", pr.ID); ok {
+				span.SetAttributes(attribute.String("base_branch_after", v))
+			}
+			span.SetAttributes(attribute.Int64("push_comments_after", countRows(ctx, "comment", "issue_id = ? AND type = ?", pr.IssueID, issues_model.CommentTypePullRequestPush)))
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	releaser, err := globallock.Lock(ctx, getPullWorkingLockKey(pr.ID))
 	if err != nil {
 		log.Error("lock.Lock(): %v", err)
@@ -231,10 +310,12 @@ func ChangeTargetBranch(ctx context.Context, pr *issues_model.PullRequest, doer 
 
 	// Current target branch is already the same
 	if pr.BaseBranch == targetBranch {
+		outcome = "skipped_same"
 		return nil
 	}
 
 	if pr.Issue.IsClosed {
+		outcome = "refused_closed"
 		return issues_model.ErrIssueIsClosed{
 			ID:     pr.Issue.ID,
 			RepoID: pr.Issue.RepoID,
@@ -244,6 +325,7 @@ func ChangeTargetBranch(ctx context.Context, pr *issues_model.PullRequest, doer 
 	}
 
 	if pr.HasMerged {
+		outcome = "refused_merged"
 		return ErrPullRequestHasMerged{
 			ID:         pr.ID,
 			IssueID:    pr.Index,
@@ -258,7 +340,9 @@ func ChangeTargetBranch(ctx context.Context, pr *issues_model.PullRequest, doer 
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("target_branch_exists", exist))
 	if !exist {
+		outcome = "refused_target_missing"
 		return git_model.ErrBranchNotExist{
 			RepoID:     pr.BaseRepoID,
 			BranchName: targetBranch,
@@ -271,6 +355,7 @@ func ChangeTargetBranch(ctx context.Context, pr *issues_model.PullRequest, doer 
 		return err
 	}
 	if branchesEqual {
+		outcome = "refused_branches_equal"
 		return git_model.ErrBranchesEqual{
 			HeadBranchName: pr.HeadBranch,
 			BaseBranchName: targetBranch,
@@ -280,6 +365,8 @@ func ChangeTargetBranch(ctx context.Context, pr *issues_model.PullRequest, doer 
 	// Check if pull request for the new target branch already exists
 	existingPr, err := issues_model.GetUnmergedPullRequest(ctx, pr.HeadRepoID, pr.BaseRepoID, pr.HeadBranch, targetBranch, issues_model.PullRequestFlowGithub)
 	if existingPr != nil {
+		span.SetAttributes(attribute.Int64("existing_pull_id", existingPr.ID))
+		outcome = "refused_pull_exists"
 		return issues_model.ErrPullRequestAlreadyExists{
 			ID:         existingPr.ID,
 			IssueID:    existingPr.Index,
@@ -317,6 +404,7 @@ func ChangeTargetBranch(ctx context.Context, pr *issues_model.PullRequest, doer 
 			return err
 		}
 		if updated == 0 {
+			outcome = "refused_changed_concurrently"
 			return util.ErrorWrap(util.ErrInvalidArgument, "pull request status has changed")
 		}
 
@@ -386,6 +474,7 @@ type TestPullRequestOptions struct {
 	IsForcePush bool
 	OldCommitID string
 	NewCommitID string
+	CausedBy    trace.SpanContext // the push or merge that triggered the task, linked from its span
 }
 
 // AddTestPullRequestTask adds new test tasks by given head/base repository and head/base branch,
@@ -393,29 +482,61 @@ type TestPullRequestOptions struct {
 func AddTestPullRequestTask(opts TestPullRequestOptions) {
 	log.Trace("AddTestPullRequestTask [head_repo_id: %d, head_branch: %s]: finding pull requests", opts.RepoID, opts.Branch)
 	graceful.GetManager().RunWithShutdownContext(func(ctx context.Context) {
+		ctx, span := tracer.Start(ctx, "pull_sync_after_push", trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: opts.CausedBy}), trace.WithAttributes(
+			attribute.Int64("repo_id", opts.RepoID),
+			attribute.Int64("actor_id", idOf(opts.Doer)),
+			attribute.String("branch_name", opts.Branch),
+			attribute.Bool("is_sync", opts.IsSync),
+			attribute.Bool("is_force_push", opts.IsForcePush),
+			attribute.String("old_commit_sha", opts.OldCommitID),
+			attribute.String("new_commit_sha", opts.NewCommitID),
+		))
+		var headFound, headPushed, headSkippedAgit, headPushFailed, baseFound, baseChecked, baseGone, baseFailed, stalePulls, dismissedPulls int
+		defer func() {
+			span.SetAttributes(
+				attribute.Int("head_pulls_found", headFound),
+				attribute.Int("head_pulls_pushed", headPushed),
+				attribute.Int("head_pulls_agit_skipped", headSkippedAgit),
+				attribute.Int("head_pulls_push_failed", headPushFailed),
+				attribute.Int("head_pulls_content_changed", stalePulls),
+				attribute.Int("head_pulls_stale_approvals_dismissed", dismissedPulls),
+				attribute.Int("base_pulls_found", baseFound),
+				attribute.Int("base_pulls_checked", baseChecked),
+				attribute.Int("base_pulls_gone", baseGone),
+				attribute.Int("base_pulls_failed", baseFailed),
+			)
+			span.End()
+		}()
 		// this function does a lot of operations to various models, if the process gets killed in the middle,
 		// there is no way to recover at the moment. The best workaround is to let end user push again.
 		repo, err := repo_model.GetRepositoryByID(ctx, opts.RepoID)
 		if err != nil {
 			log.Error("GetRepositoryByID: %v", err)
+			failSpan(span, err)
 			return
 		}
 		// GetUnmergedPullRequestsByHeadInfo() only return open and unmerged PR.
 		headBranchPRs, err := issues_model.GetUnmergedPullRequestsByHeadInfo(ctx, opts.RepoID, opts.Branch)
 		if err != nil {
 			log.Error("Find pull requests [head_repo_id: %d, head_branch: %s]: %v", opts.RepoID, opts.Branch, err)
+			failSpan(span, err)
 			return
 		}
 
+		headFound = len(headBranchPRs)
 		for _, pr := range headBranchPRs {
 			log.Trace("Updating PR[%d]: composing new test task", pr.ID)
 			pr.HeadRepo = repo // avoid loading again
 			if pr.Flow == issues_model.PullRequestFlowGithub {
 				if err := PushToBaseRepo(ctx, pr); err != nil {
 					log.Error("PushToBaseRepo: %v", err)
+					failSpan(span, err)
+					headPushFailed++
 					continue
 				}
+				headPushed++
 			} else {
+				headSkippedAgit++
 				continue
 			}
 
@@ -424,6 +545,7 @@ func AddTestPullRequestTask(opts TestPullRequestOptions) {
 			comment, commentCreated, err := CreatePushPullComment(ctx, opts.Doer, pr, opts.OldCommitID, opts.NewCommitID, opts.IsForcePush)
 			if err != nil {
 				log.Error("CreatePushPullComment: %v", err)
+				failSpan(span, err)
 			} else if commentCreated {
 				notify_service.PullRequestPushCommits(ctx, opts.Doer, pr, comment)
 			}
@@ -435,9 +557,11 @@ func AddTestPullRequestTask(opts TestPullRequestOptions) {
 		if opts.IsSync {
 			if err = headBranchPRs.LoadAttributes(ctx); err != nil {
 				log.Error("PullRequestList.LoadAttributes: %v", err)
+				failSpan(span, err)
 			}
 			if invalidationErr := checkForInvalidation(ctx, headBranchPRs, opts.RepoID, opts.Doer, opts.Branch); invalidationErr != nil {
 				log.Error("checkForInvalidation: %v", invalidationErr)
+				failSpan(span, invalidationErr)
 			}
 			if err == nil {
 				for _, pr := range headBranchPRs {
@@ -446,35 +570,44 @@ func AddTestPullRequestTask(opts TestPullRequestOptions) {
 						changed, newMergeBase, err := checkIfPRContentChanged(ctx, pr, opts.OldCommitID, opts.NewCommitID)
 						if err != nil {
 							log.Error("checkIfPRContentChanged: %v", err)
+							failSpan(span, err)
 						}
 						if newMergeBase != "" && pr.MergeBase != newMergeBase {
 							pr.MergeBase = newMergeBase
 							if _, err := pr.UpdateColsIfNotMerged(ctx, "merge_base"); err != nil {
 								log.Error("Update merge base for %-v: %v", pr, err)
+								failSpan(span, err)
 							}
 						}
 						if changed {
 							// Mark old reviews as stale if diff to mergebase has changed
+							stalePulls++
 							if err := issues_model.MarkReviewsAsStale(ctx, pr.IssueID); err != nil {
 								log.Error("MarkReviewsAsStale: %v", err)
+								failSpan(span, err)
 							}
 
 							// dismiss all approval reviews if protected branch rule item enabled.
 							pb, err := git_model.GetFirstMatchProtectedBranchRule(ctx, pr.BaseRepoID, pr.BaseBranch)
 							if err != nil {
 								log.Error("GetFirstMatchProtectedBranchRule: %v", err)
+								failSpan(span, err)
 							}
 							if pb != nil && pb.DismissStaleApprovals {
+								dismissedPulls++
 								if err := DismissApprovalReviews(ctx, opts.Doer, pr); err != nil {
 									log.Error("DismissApprovalReviews: %v", err)
+									failSpan(span, err)
 								}
 							}
 						}
 						if err := issues_model.MarkReviewsAsNotStale(ctx, pr.IssueID, opts.NewCommitID); err != nil {
 							log.Error("MarkReviewsAsNotStale: %v", err)
+							failSpan(span, err)
 						}
 						if err = syncCommitDivergence(ctx, pr); err != nil {
 							log.Error("syncCommitDivergence: %v", err)
+							failSpan(span, err)
 						}
 					}
 
@@ -482,6 +615,7 @@ func AddTestPullRequestTask(opts TestPullRequestOptions) {
 						reviewNotifiers, err := issue_service.PullRequestCodeOwnersReview(ctx, pr)
 						if err != nil {
 							log.Error("PullRequestCodeOwnersReview: %v", err)
+							failSpan(span, err)
 						}
 						if len(reviewNotifiers) > 0 {
 							issue_service.ReviewRequestNotify(ctx, pr.Issue, opts.Doer, reviewNotifiers)
@@ -498,20 +632,26 @@ func AddTestPullRequestTask(opts TestPullRequestOptions) {
 		baseBranchPRs, err := issues_model.GetUnmergedPullRequestsByBaseInfo(ctx, opts.RepoID, opts.Branch)
 		if err != nil {
 			log.Error("Find pull requests [base_repo_id: %d, base_branch: %s]: %v", opts.RepoID, opts.Branch, err)
+			failSpan(span, err)
 			return
 		}
+		baseFound = len(baseBranchPRs)
 		for _, pr := range baseBranchPRs {
 			pr.BaseRepo = repo // avoid loading again
 			err = syncCommitDivergence(ctx, pr)
 			if err != nil {
 				if errors.Is(err, util.ErrNotExist) {
 					log.Warn("Cannot test PR %s/%d with base=%s head=%s: no longer exists", pr.BaseRepo.FullName(), pr.IssueID, pr.BaseBranch, pr.HeadBranch)
+					baseGone++
 				} else {
+					baseFailed++
 					log.Error("syncCommitDivergence: %v", err)
+					failSpan(span, err)
 				}
 				continue
 			}
 			StartPullRequestCheckDelayable(ctx, pr)
+			baseChecked++
 		}
 	})
 }
@@ -640,12 +780,36 @@ func retargetBranchPulls(ctx context.Context, doer *user_model.User, repoID int6
 // AdjustPullsCausedByBranchDeleted close all the pull requests who's head branch is the branch
 // Or Close all the plls who's base branch is the branch if setting.Repository.PullRequest.RetargetChildrenOnMerge is false.
 // If it's true, Retarget all these pulls to the default branch.
-func AdjustPullsCausedByBranchDeleted(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, branch string) error {
+func AdjustPullsCausedByBranchDeleted(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, branch string) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_branch_deleted_adjust", trace.WithAttributes(
+		attribute.Int64("actor_id", idOf(doer)),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("branch_name", branch),
+		attribute.Bool("retarget_children", setting.Repository.PullRequest.RetargetChildrenOnMerge),
+	))
+	var headFound, headClosed, headKeptOpen, baseFound, baseClosed, baseKeptOpen int
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.Int("head_pulls_found", headFound), attribute.Int("head_pulls_closed", headClosed), attribute.Int("head_pulls_kept_open", headKeptOpen),
+			attribute.Int("base_pulls_found", baseFound), attribute.Int("base_pulls_closed", baseClosed), attribute.Int("base_pulls_kept_open", baseKeptOpen),
+		)
+		if left, errLeft := issues_model.GetUnmergedPullRequestsByHeadInfo(ctx, repo.ID, branch); errLeft == nil {
+			span.SetAttributes(attribute.Int("head_pulls_open_after", len(left)))
+		}
+		if left, errLeft := issues_model.GetUnmergedPullRequestsByBaseInfo(ctx, repo.ID, branch); errLeft == nil {
+			span.SetAttributes(attribute.Int("base_pulls_open_after", len(left)))
+		}
+		span.End()
+	}()
 	// branch as head branch
 	prs, err := issues_model.GetUnmergedPullRequestsByHeadInfo(ctx, repo.ID, branch)
 	if err != nil {
 		return err
 	}
+	headFound = len(prs)
 
 	if err := prs.LoadAttributes(ctx); err != nil {
 		return err
@@ -660,7 +824,11 @@ func AdjustPullsCausedByBranchDeleted(ctx context.Context, doer *user_model.User
 		if err = issue_service.CloseIssue(ctx, pr.Issue, doer, ""); err != nil && !issues_model.IsErrIssueIsClosed(err) && !issues_model.IsErrDependenciesLeft(err) {
 			errs = append(errs, err)
 		}
+		if issues_model.IsErrDependenciesLeft(err) {
+			headKeptOpen++
+		}
 		if err == nil {
+			headClosed++
 			if err := issues_model.AddDeletePRBranchComment(ctx, doer, pr.BaseRepo, pr.Issue.ID, pr.HeadBranch); err != nil {
 				log.Error("AddDeletePRBranchComment: %v", err)
 				errs = append(errs, err)
@@ -681,6 +849,7 @@ func AdjustPullsCausedByBranchDeleted(ctx context.Context, doer *user_model.User
 	if err != nil {
 		return err
 	}
+	baseFound = len(prs)
 
 	if err := prs.LoadAttributes(ctx); err != nil {
 		return err
@@ -699,6 +868,11 @@ func AdjustPullsCausedByBranchDeleted(ctx context.Context, doer *user_model.User
 		if err == nil {
 			if err = issue_service.CloseIssue(ctx, pr.Issue, doer, ""); err != nil && !issues_model.IsErrIssueIsClosed(err) && !issues_model.IsErrDependenciesLeft(err) {
 				errs = append(errs, err)
+			}
+			if issues_model.IsErrDependenciesLeft(err) {
+				baseKeptOpen++
+			} else if err == nil {
+				baseClosed++
 			}
 		}
 	}

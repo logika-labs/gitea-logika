@@ -6,13 +6,18 @@ package token
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	auth_model "gitea.dev/models/auth"
+	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/auth/httpauth"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetCurrentToken returns metadata about the currently authenticated token.
@@ -25,6 +30,9 @@ func GetCurrentToken(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/CurrentAccessToken"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "token.GetCurrentToken"))
+	defer span.End()
+
 	accessToken, err := getToken(ctx)
 	if err != nil {
 		ctx.APIErrorAuto(err)
@@ -61,17 +69,28 @@ func DeleteCurrentToken(ctx *context.APIContext) {
 	// responses:
 	//   "204":
 	//     description: token deleted
+	span := utils.StartAPISpan(ctx, "api_token_delete_current_token")
+	defer span.End()
+	scheme, _, _ := strings.Cut(strings.TrimSpace(ctx.Req.Header.Get("Authorization")), " ")
+	span.LogAPIAttrs(attribute.String("auth_header_scheme", strings.ToLower(scheme)))
+
 	accessToken, err := getToken(ctx)
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
 
+	span.LogAPIAttrs(attribute.Int64("token_id", accessToken.ID), attribute.Int64("token_owner_id", accessToken.UID))
 	// Delete the token
 	err = auth_model.DeleteAccessTokenByID(ctx, accessToken.ID, accessToken.UID)
 	if err != nil && !errors.Is(err, util.ErrNotExist) {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if left, err := db.GetEngine(ctx).ID(accessToken.ID).Count(new(auth_model.AccessToken)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("token_rows_left", left))
 	}
 	ctx.Status(http.StatusNoContent)
 }

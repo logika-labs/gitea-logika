@@ -6,8 +6,11 @@ package repo
 import (
 	"net/http"
 
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	files_service "gitea.dev/services/repository/files"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetTree get the tree of a repository.
@@ -55,6 +58,8 @@ func GetTree(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetTree"))
+	defer span.End()
 
 	sha := ctx.PathParam("sha")
 	if len(sha) == 0 {

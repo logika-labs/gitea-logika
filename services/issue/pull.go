@@ -17,6 +17,10 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ReviewRequestNotifier struct {
@@ -48,6 +52,8 @@ func getCodeOwnerRules(ctx context.Context, repo *git.Repository, pr *issues_mod
 
 	pr.Issue.Repo = pr.BaseRepo
 
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.Bool("repo_is_fork", pr.BaseRepo.IsFork))
 	if pr.BaseRepo.IsFork {
 		return nil, nil
 	}
@@ -75,6 +81,7 @@ func getCodeOwnerRules(ctx context.Context, repo *git.Repository, pr *issues_mod
 		if err != nil {
 			return nil, err
 		}
+		span.SetAttributes(attribute.String("codeowner_file", file))
 		break
 	}
 
@@ -87,6 +94,7 @@ func getCodeOwnerRules(ctx context.Context, repo *git.Repository, pr *issues_mod
 	for _, w := range warnings {
 		log.Warn("CODEOWNERS parsing for PR %s#%d: %s", pr.BaseRepo.FullName(), pr.ID, w)
 	}
+	span.SetAttributes(attribute.Int("codeowner_rules", len(rules)), attribute.Int("codeowner_rule_warnings", len(warnings)))
 	if len(rules) == 0 {
 		return nil, nil
 	}
@@ -118,6 +126,14 @@ func getMatchingCodeOwnerRules(ctx context.Context, repo *git.Repository, pr *is
 	if err != nil {
 		return nil, false, err
 	}
+	span := trace.SpanFromContext(ctx)
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("codeowner_changed_files", len(changedFiles)),
+			attribute.Int("codeowner_rules_matched", len(matchingRules)),
+			attribute.Bool("codeowner_match_complete", complete),
+		)
+	}()
 
 	matchingRules = make([]*issues_model.CodeOwnerRule, 0)
 	complete = true
@@ -145,19 +161,43 @@ ruleLoop:
 	return matchingRules, complete, nil
 }
 
-func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.ProtectedBranch, pr *issues_model.PullRequest) bool {
+func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.ProtectedBranch, pr *issues_model.PullRequest) (passed bool) {
+	ctx, span := tracer.Start(ctx, "pull_codeowner_review_check", trace.WithAttributes(
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.Int64("protected_branch_rule_id", pb.ID),
+		attribute.Bool("rule_blocks_on_codeowner_reviews", pb.BlockOnCodeownerReviews),
+		attribute.Bool("rule_ignores_stale_approvals", pb.IgnoreStaleApprovals),
+	))
+	var failErr error
+	var approved, waived int
+	defer func() {
+		outcome := util.Iif(passed, "passed", "blocked")
+		if failErr != nil {
+			outcome = "failed" // answered as blocked: the gate fails closed
+			failSpan(span, failErr)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("codeowner_rules_approved", approved),
+			attribute.Int("codeowner_rules_waived", waived),
+		)
+		span.End()
+	}()
 	if !pb.BlockOnCodeownerReviews {
 		return true
 	}
 
 	if err := pr.LoadBaseRepo(ctx); err != nil {
 		log.Error("HasAllRequiredCodeownerReviews: failed to load base repository for PR %d: %v", pr.ID, err)
+		failErr = err
 		return false
 	}
 
 	repo, closer, err := git.RepositoryFromContextOrOpen(ctx, pr.BaseRepo)
 	if err != nil {
 		log.Error("HasAllRequiredCodeownerReviews: failed to open base repository for PR %d: %v", pr.ID, err)
+		failErr = err
 		return false
 	}
 
@@ -166,8 +206,10 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 	matchingRules, complete, err := getMatchingCodeOwnerRules(ctx, repo, pr)
 	if err != nil {
 		log.Error("HasAllRequiredCodeownerReviews: failed to match code owner rules for PR %d: %v", pr.ID, err)
+		failErr = err
 		return false
 	}
+	span.SetAttributes(attribute.Int("codeowner_rules_matched", len(matchingRules)), attribute.Bool("codeowner_match_complete", complete))
 	// Rule matching was truncated by the match budget, so matchingRules is only a
 	// partial set. Fail closed rather than let an un-evaluated rule pass the gate.
 	if !complete {
@@ -189,7 +231,13 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 	})
 	if err != nil {
 		log.Warn("Failed to get approving reviews for PR review %d, error: %v", pr.ID, err)
+		failErr = err
 		return false
+	}
+	if err := pr.LoadIssue(ctx); err == nil {
+		span.SetAttributes(attribute.Int64("approvals_by_others", countRows(ctx, "review",
+			"issue_id = ? AND `type` = ? AND dismissed = ? AND reviewer_id <> ?",
+			pr.IssueID, issues_model.ReviewTypeApprove, false, pr.Issue.PosterID)))
 	}
 
 	if pb.IgnoreStaleApprovals {
@@ -216,6 +264,7 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 			if !ok {
 				if err := t.LoadMembers(ctx); err != nil {
 					log.Error("HasAllRequiredCodeownerReviews: failed to load members of team %d for PR %d: %v", t.ID, pr.ID, err)
+					failErr = err
 					return false
 				}
 				members = t.Members
@@ -232,6 +281,7 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 		// author cannot approve their own PR), so it is intentionally waived rather
 		// than left permanently unmergeable.
 		if len(ruleReviewers) == 0 {
+			waived++
 			continue
 		}
 
@@ -245,17 +295,46 @@ func HasAllRequiredCodeownerReviews(ctx context.Context, pb *git_model.Protected
 		if !hasRuleApproval {
 			return false
 		}
+		approved++
 	}
 
 	return true
 }
 
-func PullRequestCodeOwnersReview(ctx context.Context, pr *issues_model.PullRequest) ([]*ReviewRequestNotifier, error) {
+func PullRequestCodeOwnersReview(ctx context.Context, pr *issues_model.PullRequest) (_ []*ReviewRequestNotifier, err error) {
+	ctx, span := tracer.Start(ctx, "pull_codeowner_review_request", trace.WithAttributes(
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+	))
+	outcome := "done"
+	var users, teams, usersRequested, usersSkipped, teamsRequested int
+	defer func() {
+		if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("codeowner_users", users),
+			attribute.Int("codeowner_teams", teams),
+			attribute.Int("codeowner_users_requested", usersRequested),
+			attribute.Int("codeowner_users_skipped", usersSkipped),
+			attribute.Int("codeowner_teams_requested", teamsRequested),
+		)
+		if pr.Issue != nil {
+			span.SetAttributes(attribute.Int64("poster_review_requests_after", countRows(ctx, "review",
+				"issue_id = ? AND reviewer_id = ? AND `type` = ?", pr.IssueID, pr.Issue.PosterID, issues_model.ReviewTypeRequest)))
+		}
+		span.End()
+	}()
 	if err := pr.LoadIssue(ctx); err != nil {
 		return nil, err
 	}
 	issue := pr.Issue
-	if pr.IsWorkInProgress(ctx) {
+	isWIP := pr.IsWorkInProgress(ctx)
+	span.SetAttributes(attribute.Bool("pr_is_work_in_progress", isWIP))
+	if isWIP {
+		outcome = "skipped_wip"
 		return nil, nil
 	}
 
@@ -279,6 +358,7 @@ func PullRequestCodeOwnersReview(ctx context.Context, pr *issues_model.PullReque
 		return nil, err
 	}
 	if len(matchingRules) == 0 {
+		outcome = "skipped_no_rules"
 		return nil, nil
 	}
 
@@ -294,6 +374,7 @@ func PullRequestCodeOwnersReview(ctx context.Context, pr *issues_model.PullReque
 	}
 
 	notifiers := make([]*ReviewRequestNotifier, 0, len(uniqUsers)+len(uniqTeams))
+	users, teams = len(uniqUsers), len(uniqTeams)
 
 	if err := issue.LoadPoster(ctx); err != nil {
 		return nil, err
@@ -315,12 +396,15 @@ func PullRequestCodeOwnersReview(ctx context.Context, pr *issues_model.PullReque
 	}
 
 	for _, u := range uniqUsers {
-		if u.ID != issue.Poster.ID && !contain(latestReviews, u) {
+		if u.ID == issue.Poster.ID || contain(latestReviews, u) {
+			usersSkipped++
+		} else {
 			comment, err := issues_model.AddReviewRequest(ctx, issue, u, issue.Poster, true)
 			if err != nil {
 				log.Warn("Failed add review user: %s to PR review: %s#%d, error: %s", u.Name, pr.BaseRepo.Name, pr.ID, err)
 				return nil, err
 			}
+			usersRequested++
 			if comment == nil { // comment maybe nil if review type is ReviewTypeRequest
 				continue
 			}
@@ -338,6 +422,7 @@ func PullRequestCodeOwnersReview(ctx context.Context, pr *issues_model.PullReque
 			log.Warn("Failed add reviewer team: %s to PR review: %s#%d, error: %s", t.Name, pr.BaseRepo.Name, pr.ID, err)
 			return nil, err
 		}
+		teamsRequested++
 		if comment == nil { // comment maybe nil if review type is ReviewTypeRequest
 			continue
 		}

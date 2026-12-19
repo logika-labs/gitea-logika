@@ -9,6 +9,8 @@ import (
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/modules/templates"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -17,13 +19,17 @@ const (
 
 // IssueWatch sets issue watching
 func IssueWatch(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "watch")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if issue == nil {
 		return
 	}
 
 	watch := ctx.FormBool("watch")
+	span.Span.SetAttributes(attribute.Bool("watch_requested", watch))
 	if err := issues_model.CreateOrUpdateIssueWatch(ctx, ctx.Doer.ID, issue.ID, watch); err != nil {
+		span.Fail(err)
 		ctx.ServerError("CreateOrUpdateIssueWatch", err)
 		return
 	}

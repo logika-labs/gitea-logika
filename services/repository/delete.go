@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	actions_model "gitea.dev/models/actions"
 	activities_model "gitea.dev/models/activities"
@@ -35,8 +36,45 @@ import (
 	"gitea.dev/services/audit"
 	issue_service "gitea.dev/services/issue"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/repository")
+
+func failSpan(span trace.Span, err error) {
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+}
+
+func countRows(ctx context.Context, table, cond string, args ...any) int64 {
+	n, err := db.GetEngine(ctx).Table(table).Where(cond, args...).Count()
+	if err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+		return -1
+	}
+	return n
+}
+
+func readBoolCol(ctx context.Context, table, col string, id int64) bool {
+	var v bool
+	if _, err := db.GetEngine(ctx).Table(table).Where("id=?", id).Cols(col).Get(&v); err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+	}
+	return v
+}
+
+func readIntCol(ctx context.Context, table, col string, id int64) int64 {
+	var n int64
+	if _, err := db.GetEngine(ctx).Table(table).Where("id=?", id).Cols(col).Get(&n); err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+		return -1
+	}
+	return n
+}
 
 func deleteDBRepository(ctx context.Context, repoID int64) error {
 	if cnt, err := db.GetEngine(ctx).ID(repoID).Delete(&repo_model.Repository{}); err != nil {
@@ -52,7 +90,18 @@ func deleteDBRepository(ctx context.Context, repoID int64) error {
 }
 
 // DeleteRepositoryDirectly deletes a repository for a user or organization.
-func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams ...bool) error {
+func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams ...bool) (err error) {
+	outerCtx, span := tracer.Start(ctx, "repo_purge", trace.WithAttributes(attribute.Int64("repo_id", repoID)))
+	outcome := "failed"
+	storageFailures := 0
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int("storage_delete_failures", storageFailures))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
+	ctx = outerCtx
 	if db.InTransaction(ctx) {
 		return errors.New("DeleteRepositoryDirectly must not be called within a transaction, it deletes storage once its own transaction commits")
 	}
@@ -68,11 +117,21 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 	if err != nil {
 		return err
 	} else if !has {
+		outcome = "refused_not_exist"
 		return repo_model.ErrRepoNotExist{
 			ID:        repoID,
 			OwnerName: "",
 			Name:      "",
 		}
+	}
+	span.SetAttributes(
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Bool("repo_is_fork", repo.IsFork),
+		attribute.Int64("fork_parent_id", repo.ForkID),
+		attribute.Int64("owner_num_repos_before", readIntCol(ctx, "user", "num_repos", repo.OwnerID)),
+	)
+	if repo.IsFork {
+		span.SetAttributes(attribute.Int64("fork_parent_num_forks_before", readIntCol(ctx, "repository", "num_forks", repo.ForkID)))
 	}
 
 	// Query the action tasks of this repo, they will be needed after they have been deleted to remove the logs
@@ -127,6 +186,7 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 		Find(&attachments); err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int("release_attachments_found", len(attachments)))
 	releaseAttachments := make([]string, 0, len(attachments))
 	for i := 0; i < len(attachments); i++ {
 		releaseAttachments = append(releaseAttachments, attachments[i].RelativePath())
@@ -257,6 +317,7 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 		lfsPaths = append(lfsPaths, v.RelativePath())
 	}
 
+	span.SetAttributes(attribute.Int("lfs_objects_found", len(lfsObjects)), attribute.Int("lfs_files_orphaned", len(lfsPaths)))
 	if _, err := db.DeleteByBean(ctx, &git_model.LFSMetaObject{RepositoryID: repoID}); err != nil {
 		return err
 	}
@@ -279,6 +340,7 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 	if repo.NumForks > 0 {
 		if _, err = sess.Exec("UPDATE `repository` SET fork_id=0,is_fork=? WHERE fork_id=?", false, repo.ID); err != nil {
 			log.Error("reset 'fork_id' and 'is_fork': %v", err)
+			failSpan(span, err)
 		}
 	}
 
@@ -315,6 +377,7 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 	if needRewriteKeysFile {
 		if err := asymkey_service.RewriteAllPublicKeys(ctx); err != nil {
 			log.Error("RewriteAllPublicKeys failed: %v", err)
+			failSpan(span, err)
 		}
 	}
 
@@ -323,6 +386,7 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 
 	// Remove repository files.
 	if err := git.DeleteRepository(ctx, repo); err != nil {
+		failSpan(span, err)
 		desc := fmt.Sprintf("Delete repository files (%s): %v", repo.FullName(), err)
 		if err = system_model.CreateNotice(graceful.GetManager().ShutdownContext(), system_model.NoticeRepository, desc); err != nil {
 			log.Error("CreateRepositoryNotice: %v", err)
@@ -331,6 +395,7 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 
 	// Remove wiki files if it exists.
 	if err := git.DeleteRepository(ctx, repo.WikiStorageRepo()); err != nil {
+		failSpan(span, err)
 		desc := fmt.Sprintf("Delete wiki repository files (%s): %v", repo.FullName(), err)
 		// Note we use the db.DefaultContext here rather than passing in a context as the context may be cancelled
 		if err = system_model.CreateNotice(graceful.GetManager().ShutdownContext(), system_model.NoticeRepository, desc); err != nil {
@@ -366,6 +431,8 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 	if len(repo.Avatar) > 0 {
 		if err := storage.RepoAvatars.Delete(repo.CustomAvatarRelativePath()); err != nil {
 			log.Error("remove avatar file %q: %v", repo.CustomAvatarRelativePath(), err)
+			storageFailures++
+			failSpan(span, err)
 			// go on
 		}
 	}
@@ -373,20 +440,49 @@ func DeleteRepositoryDirectly(ctx context.Context, repoID int64, ignoreOrgTeams 
 	// Finally, delete action logs after the actions have already been deleted to avoid new log files
 	for _, task := range tasks {
 		err := actions_module.RemoveLogs(ctx, task.LogInStorage, task.LogFilename)
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Error("remove log file %q: %v", task.LogFilename, err)
+			storageFailures++
+			failSpan(span, err)
 			// go on
 		}
 	}
 
 	// delete actions artifacts in ObjectStorage after the repo have already been deleted
 	for _, art := range artifacts {
-		if err := storage.ActionsArtifacts.Delete(art.StoragePath); err != nil {
+		if err := storage.ActionsArtifacts.Delete(art.StoragePath); err != nil && !errors.Is(err, os.ErrNotExist) { // minio already treats a missing object as deleted
 			log.Error("remove artifact file %q: %v", art.StoragePath, err)
+			storageFailures++
+			failSpan(span, err)
 			// go on
 		}
 	}
 
+	gitExists, errExist := git.IsRepositoryExist(outerCtx, repo)
+	if errExist != nil {
+		failSpan(span, errExist)
+	}
+	span.SetAttributes(
+		attribute.Int64("repo_rows_left", countRows(outerCtx, "repository", "id=?", repoID)),
+		attribute.Int64("issues_left", countRows(outerCtx, "issue", "repo_id=?", repoID)),
+		attribute.Int64("pulls_left", countRows(outerCtx, "pull_request", "base_repo_id=?", repoID)),
+		attribute.Int64("releases_left", countRows(outerCtx, "release", "repo_id=?", repoID)),
+		attribute.Int64("branches_left", countRows(outerCtx, "branch", "repo_id=?", repoID)),
+		attribute.Int64("collaborations_left", countRows(outerCtx, "collaboration", "repo_id=?", repoID)),
+		attribute.Int64("accesses_left", countRows(outerCtx, "access", "repo_id=?", repoID)),
+		attribute.Int64("forks_pointing_left", countRows(outerCtx, "repository", "fork_id=?", repoID)),
+		attribute.Int64("lfs_meta_left", countRows(outerCtx, "lfs_meta_object", "repository_id=?", repoID)),
+		attribute.Int64("archives_left", countRows(outerCtx, "repo_archiver", "repo_id=?", repoID)),
+		attribute.Int64("attachments_left", countRows(outerCtx, "attachment", "repo_id=?", repoID)),
+		attribute.Int64("team_links_left", countRows(outerCtx, "team_repo", "repo_id=?", repoID)),
+		attribute.Bool("git_repo_exists_after", gitExists),
+		attribute.Int64("owner_num_repos_after", readIntCol(outerCtx, "user", "num_repos", repo.OwnerID)),
+		attribute.Int64("owner_repos_counted", countRows(outerCtx, "repository", "owner_id=?", repo.OwnerID)),
+	)
+	if repo.IsFork {
+		span.SetAttributes(attribute.Int64("fork_parent_num_forks_after", readIntCol(outerCtx, "repository", "num_forks", repo.ForkID)))
+	}
+	outcome = "done"
 	return nil
 }
 

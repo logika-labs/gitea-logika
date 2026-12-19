@@ -21,6 +21,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -183,17 +185,32 @@ func GetTaskRunnerNames(ctx context.Context, taskIDs []int64) (map[int64]string,
 	return names, nil
 }
 
-func GetRunningTaskByToken(ctx context.Context, token string) (*ActionTask, error) {
+func GetRunningTaskByToken(ctx context.Context, token string) (task *ActionTask, err error) {
+	ctx, span := tracer.Start(ctx, "actions_task_token_auth", trace.WithAttributes(attribute.Int("token_length", len(token))))
+	outcome := "refused_not_found"
+	defer func() {
+		if task != nil {
+			span.SetAttributes(attribute.Int64("task_id", task.ID), attribute.String("task_status", task.Status.String()))
+		}
+		endSpan(span, err, outcome)
+	}()
+	return getRunningTaskByToken(ctx, token, &outcome)
+}
+
+func getRunningTaskByToken(ctx context.Context, token string, outcome *string) (*ActionTask, error) {
 	errNotExist := fmt.Errorf("task with token %q: %w", token, util.ErrNotExist)
 	if token == "" {
+		*outcome = "refused_malformed"
 		return nil, errNotExist
 	}
 	// A token is defined as being SHA1 sum these are 40 hexadecimal bytes long
 	if len(token) != 40 {
+		*outcome = "refused_malformed"
 		return nil, errNotExist
 	}
 	for _, x := range []byte(token) {
 		if x < '0' || (x > '9' && x < 'a') || x > 'f' {
+			*outcome = "refused_malformed"
 			return nil, errNotExist
 		}
 	}
@@ -207,9 +224,11 @@ func GetRunningTaskByToken(ctx context.Context, token string) (*ActionTask, erro
 		// Re-get the task from the db in case it has been deleted in the intervening period
 		has, err := db.GetEngine(ctx).ID(cached.TokenID).Get(task)
 		if err != nil {
+			*outcome = "failed"
 			return nil, err
 		}
 		if has && util.CryptoConstTimeEqual(task.TokenHash, cached.TokenHash) {
+			*outcome = "found_cached"
 			return task, nil
 		}
 		auth_model.TokenCache().Remove(cacheKey)
@@ -219,8 +238,11 @@ func GetRunningTaskByToken(ctx context.Context, token string) (*ActionTask, erro
 	// Cancelling tasks are still authenticating — post-run cleanup steps need API access (artifact uploads, cache saves, etc.) before the runner finalizes the task.
 	err := db.GetEngine(ctx).Where("token_last_eight = ? AND status IN (?, ?)", lastEight, StatusRunning, StatusCancelling).Find(&tasks)
 	if err != nil {
+		*outcome = "failed"
 		return nil, err
-	} else if len(tasks) == 0 {
+	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("token_candidates", len(tasks)))
+	if len(tasks) == 0 {
 		return nil, errNotExist
 	}
 
@@ -228,6 +250,7 @@ func GetRunningTaskByToken(ctx context.Context, token string) (*ActionTask, erro
 		tempHash := auth_model.HashToken(token, t.TokenSalt)
 		if util.CryptoConstTimeEqual(t.TokenHash, tempHash) {
 			auth_model.TokenCache().Add(cacheKey, &auth_model.TokenCacheItem{TokenID: t.ID, TokenHash: t.TokenHash})
+			*outcome = "found"
 			return t, nil
 		}
 	}
@@ -262,6 +285,20 @@ var pickTaskBatchSize = 100
 // concurrent claim by another runner (which would lose the optimistic lock on
 // job #1) does not leave the remaining jobs permanently unassigned.
 func CreateTaskForRunner(ctx context.Context, runner *ActionRunner) (task *ActionTask, cancelledJobs []*ActionRunJob, err error) {
+	ctx, span := tracer.Start(ctx, "actions_task_pick", trace.WithAttributes(
+		attribute.Int64("runner_id", runner.ID),
+		attribute.Int64("runner_owner_id", runner.OwnerID),
+		attribute.Int64("runner_repo_id", runner.RepoID),
+		attribute.Int("runner_labels_count", len(runner.AgentLabels)),
+	))
+	var scanned, matched int
+	defer func() {
+		span.SetAttributes(attribute.Int("pick_jobs_scanned", scanned), attribute.Int("pick_jobs_label_matched", matched), attribute.Int("pick_jobs_cancelled", len(cancelledJobs)))
+		if task != nil {
+			span.SetAttributes(attribute.Int64("task_id", task.ID))
+		}
+		endSpan(span, err, util.Iif(task != nil, "assigned", "none_assigned"))
+	}()
 	if db.InTransaction(ctx) {
 		return nil, nil, errors.New("CreateTaskForRunner must not be called within a database transaction")
 	}
@@ -294,10 +331,12 @@ func CreateTaskForRunner(ctx context.Context, runner *ActionRunner) (task *Actio
 			cursorUpdated, cursorID = last.Updated, last.ID
 		}
 
+		scanned += len(jobs)
 		for _, v := range jobs {
 			if !runner.CanMatchLabels(v.RunsOn) {
 				continue
 			}
+			matched++
 			task, cancelled, err := claimJobForRunner(ctx, runner, v)
 			if cancelled {
 				cancelledJobs = append(cancelledJobs, v)
@@ -318,9 +357,34 @@ func CreateTaskForRunner(ctx context.Context, runner *ActionRunner) (task *Actio
 // transaction. Returns the task on success, cancelled when the job's repository
 // has Actions disabled, or neither when another runner wins the optimistic-lock
 // race (the caller should try the next candidate job).
-func claimJobForRunner(ctx context.Context, runner *ActionRunner, job *ActionRunJob) (*ActionTask, bool, error) {
+func claimJobForRunner(ctx context.Context, runner *ActionRunner, job *ActionRunJob) (_ *ActionTask, _ bool, retErr error) {
 	var resultTask *ActionTask
 	var cancelled bool
+
+	ctx, span := tracer.Start(ctx, "actions_task_pick.claim", trace.WithAttributes(
+		attribute.Int64("runner_id", runner.ID),
+		attribute.Int64("runner_owner_id", runner.OwnerID),
+		attribute.Int64("runner_repo_id", runner.RepoID),
+		attribute.Int64("job_id", job.ID),
+		attribute.Int64("run_id", job.RunID),
+		attribute.Int64("repo_id", job.RepoID),
+		attribute.String("job_status_before", job.Status.String()),
+		attribute.Int64("job_task_id_before", job.TaskID),
+	))
+	outcome := "skipped_already_claimed"
+	defer func() {
+		if job.Run != nil && job.Run.Repo != nil {
+			span.SetAttributes(attribute.Int64("owner_id", job.Run.Repo.OwnerID))
+		}
+		switch {
+		case resultTask != nil:
+			outcome = "claimed"
+			span.SetAttributes(attribute.Int64("task_id", resultTask.ID))
+		case cancelled:
+			outcome = "cancelled_actions_disabled"
+		}
+		endSpan(span, retErr, outcome)
+	}()
 
 	err := db.WithTx(ctx, func(ctx context.Context) error {
 		e := db.GetEngine(ctx)
@@ -412,7 +476,13 @@ func claimJobForRunner(ctx context.Context, runner *ActionRunner, job *ActionRun
 // the task together with its steps and returns the job to the waiting queue. It is
 // used when assembling the runner response fails after the job was already claimed,
 // so the job is not stranded in running state with no runner ever executing it.
-func ReleaseTaskForRunner(ctx context.Context, task *ActionTask) error {
+func ReleaseTaskForRunner(ctx context.Context, task *ActionTask) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_task_release", trace.WithAttributes(
+		attribute.Int64("task_id", task.ID),
+		attribute.Int64("job_id", task.JobID),
+		attribute.Int64("repo_id", task.RepoID),
+	))
+	defer func() { endSpan(span, err, "released") }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		e := db.GetEngine(ctx)
 
@@ -420,6 +490,7 @@ func ReleaseTaskForRunner(ctx context.Context, task *ActionTask) error {
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.String("job_status_before", job.Status.String()), attribute.Int64("job_task_id_before", job.TaskID))
 
 		job.Status = StatusWaiting
 		job.Started = 0
@@ -473,7 +544,15 @@ func getRunIDByTaskID(ctx context.Context, taskID int64) (runID int64, _ error) 
 // UpdateTaskByState updates the task by the state.
 // It will always update the task if the state is not final, even there is no change.
 // So it will update ActionTask.Updated to avoid the task being judged as a zombie task.
-func UpdateTaskByState(ctx context.Context, runnerID int64, state *runnerv1.TaskState) (*ActionTask, error) {
+func UpdateTaskByState(ctx context.Context, runnerID int64, state *runnerv1.TaskState) (_ *ActionTask, err error) {
+	ctx, span := tracer.Start(ctx, "actions_task_report", trace.WithAttributes(
+		attribute.Int64("runner_id", runnerID),
+		attribute.Int64("task_id", state.Id),
+		attribute.String("task_result_reported", state.Result.String()),
+	))
+	outcome := "failed"
+	defer func() { endSpan(span, err, outcome) }()
+
 	stepStates := map[int64]*runnerv1.StepState{}
 	for _, v := range state.Steps {
 		stepStates[v.Id] = v
@@ -492,14 +571,20 @@ func UpdateTaskByState(ctx context.Context, runnerID int64, state *runnerv1.Task
 			return err
 		} else if !has {
 			return util.ErrNotExist
-		} else if runnerID != task.RunnerID {
+		}
+		span.SetAttributes(attribute.Int64("task_runner_id", task.RunnerID), attribute.String("task_status_before", task.Status.String()))
+		defer func() { span.SetAttributes(attribute.String("task_status_after", task.Status.String())) }()
+		if runnerID != task.RunnerID {
+			outcome = "refused_wrong_runner"
 			return errors.New("invalid runner for task")
 		}
 
 		if task.Status.IsDone() {
 			// the state is final, do nothing
+			outcome = "skipped_done"
 			return nil
 		}
+		outcome = util.Iif(state.Result != runnerv1.Result_RESULT_UNSPECIFIED, "finished", "heartbeat")
 
 		now := timeutil.TimeStampNow()
 		// state.Result is not unspecified means the task is finished
@@ -563,25 +648,41 @@ func UpdateTaskByState(ctx context.Context, runnerID int64, state *runnerv1.Task
 	return task, err
 }
 
-func StopTask(ctx context.Context, taskID int64, status Status) error {
+func StopTask(ctx context.Context, taskID int64, status Status) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_task_stop", trace.WithAttributes(
+		attribute.Int64("task_id", taskID),
+		attribute.String("task_status_requested", status.String()),
+	))
+	outcome := "failed"
+	task := &ActionTask{}
+	defer func() {
+		if task.ID > 0 {
+			span.SetAttributes(attribute.String("task_status_after", task.Status.String()))
+		}
+		endSpan(span, err, outcome)
+	}()
 	if !status.IsDone() && status != StatusCancelling {
 		return fmt.Errorf("cannot stop task with status %v", status)
 	}
 	e := db.GetEngine(ctx)
 
-	task := &ActionTask{}
 	if has, err := e.ID(taskID).Get(task); err != nil {
 		return err
 	} else if !has {
 		return util.ErrNotExist
 	}
+	span.SetAttributes(attribute.String("task_status_before", task.Status.String()), attribute.Int64("job_id", task.JobID), attribute.Int64("repo_id", task.RepoID))
 	if task.Status.IsDone() {
+		outcome = "skipped_done"
 		return nil
 	}
 
 	now := timeutil.TimeStampNow()
 	if status == StatusCancelling {
 		runner, err := GetRunnerByID(ctx, task.RunnerID)
+		if err == nil {
+			span.SetAttributes(attribute.Bool("runner_cancelling_support", runner.HasCancellingSupport), attribute.Int64("task_report_age_seconds", int64(now-task.Updated)))
+		}
 		if err != nil {
 			if !errors.Is(err, util.ErrNotExist) {
 				return err
@@ -610,6 +711,7 @@ func StopTask(ctx context.Context, taskID int64, status Status) error {
 		// NoAutoTime keeps "updated" at the runner's last contact: re-cancelling an already
 		// cancelling task must not defer the timeout above or the zombie task cleanup.
 		_, err := e.ID(task.ID).Cols("status").NoAutoTime().Update(task)
+		outcome = "cancelling"
 		return err
 	}
 
@@ -645,6 +747,7 @@ func StopTask(ctx context.Context, taskID int64, status Status) error {
 		}
 	}
 
+	outcome = "stopped"
 	return nil
 }
 

@@ -22,6 +22,10 @@ import (
 	base "gitea.dev/modules/migration"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // MigrateOptions is equal to base.MigrateOptions
@@ -77,14 +81,41 @@ func IsMigrateURLAllowed(remoteURL string, doer *user_model.User) error {
 }
 
 // MigrateRepository migrate repository according MigrateOptions
-func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (*repo_model.Repository, error) {
-	err := IsMigrateURLAllowed(opts.CloneAddr, doer)
+func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (_ *repo_model.Repository, err error) {
+	counts := &migrateCounts{}
+	ctx = context.WithValue(ctx, migrateCountsKey{}, counts)
+	ctx, span := tracer.Start(ctx, "migrate_repo", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Bool("migrate_actor_can_import_local", doer.CanImportLocal()),
+		attribute.String("migrate_service", opts.GitServiceType.Name()),
+		attribute.String("migrate_clone_scheme", cloneAddrScheme(opts.CloneAddr)),
+		attribute.Bool("migrate_mirror", opts.Mirror),
+		attribute.Int64("repo_id", opts.MigrateToRepoID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
+	err = IsMigrateURLAllowed(opts.CloneAddr, doer)
 	if err != nil {
+		if git.IsErrInvalidCloneAddr(err) {
+			outcome = "refused_url"
+		}
 		return nil, err
 	}
 	if opts.LFS && len(opts.LFSEndpoint) > 0 {
 		err := IsMigrateURLAllowed(opts.LFSEndpoint, doer)
 		if err != nil {
+			if git.IsErrInvalidCloneAddr(err) {
+				outcome = "refused_lfs_url"
+			}
 			return nil, err
 		}
 	}
@@ -104,9 +135,24 @@ func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName str
 		if err2 := system_model.CreateRepositoryNotice(noticeMsg); err2 != nil {
 			log.Error("create repository notice failed: ", err2)
 		}
+		if IsAuthenticationError(err) {
+			outcome = "refused_remote_auth"
+		}
 		return nil, err
 	}
+	outcome = "done"
+	span.SetAttributes(attribute.Int64("repo_id", uploader.repo.ID), attribute.Int64("owner_id", uploader.repo.OwnerID))
+	counts.logStored(ctx, span, uploader.repo)
 	return uploader.repo, nil
+}
+
+// cloneAddrScheme returns the scheme of the address to migrate from, "file" for a local path
+func cloneAddrScheme(addr string) string {
+	u, err := url.Parse(addr)
+	if err != nil {
+		return "invalid"
+	}
+	return util.IfZero(u.Scheme, "file")
 }
 
 func newDownloader(ctx context.Context, ownerName string, opts base.MigrateOptions) (base.Downloader, error) {
@@ -137,6 +183,7 @@ func newDownloader(ctx context.Context, ownerName string, opts base.MigrateOptio
 		log.Trace("Will migrate from git: %s", opts.OriginalURL)
 	}
 
+	downloader = &tracingDownloader{Downloader: downloader, service: opts.GitServiceType}
 	if setting.Migrations.MaxAttempts > 1 {
 		downloader = base.NewRetryDownloader(downloader, setting.Migrations.MaxAttempts, setting.Migrations.RetryBackoff)
 	}
@@ -146,16 +193,29 @@ func newDownloader(ctx context.Context, ownerName string, opts base.MigrateOptio
 // migrateRepository will download information and then upload it to Uploader, this is a simple
 // process for small repository. For a big repository, save all the data to disk
 // before upload is better
-func migrateRepository(ctx context.Context, doer *user_model.User, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger) error {
+func migrateRepository(ctx context.Context, doer *user_model.User, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger) (err error) {
 	if messenger == nil {
 		messenger = base.NilMessenger
 	}
+	counts := migrateCountsFrom(ctx)
+	ctx, span := tracer.Start(ctx, "migrate_transfer", trace.WithAttributes(
+		attribute.String("migrate_service", opts.GitServiceType.Name()),
+		attribute.String("migrate_uploader", uploaderKind(uploader)),
+		attribute.Bool("migrate_issues_requested", opts.Issues),
+		attribute.Bool("migrate_pulls_requested", opts.PullRequests),
+		attribute.Bool("migrate_comments_requested", opts.Comments),
+		attribute.Bool("migrate_releases_requested", opts.Releases),
+		attribute.Bool("migrate_labels_requested", opts.Labels),
+		attribute.Bool("migrate_milestones_requested", opts.Milestones),
+	))
+	defer func() { counts.endTransfer(span, err) }()
 
 	repo, err := downloader.GetRepoInfo(ctx)
 	if err != nil {
 		if !base.IsErrNotSupported(err) {
 			return err
 		}
+		counts.unsupported = append(counts.unsupported, "repo_info")
 		log.Info("migrating repo infos is not supported, ignored")
 	}
 	repo.IsPrivate = opts.Private
@@ -202,12 +262,15 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 		if !base.IsErrNotSupported(err) {
 			return err
 		}
+		counts.unsupported = append(counts.unsupported, "topics")
 		log.Warn("migrating topics is not supported, ignored")
 	}
+	counts.topicsFetched = int64(len(topics))
 	if len(topics) != 0 {
 		if err = uploader.CreateTopics(ctx, topics...); err != nil {
 			return err
 		}
+		counts.topicsUploaded = int64(len(topics))
 	}
 
 	if opts.Milestones {
@@ -218,8 +281,10 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if !base.IsErrNotSupported(err) {
 				return err
 			}
+			counts.unsupported = append(counts.unsupported, "milestones")
 			log.Warn("migrating milestones is not supported, ignored")
 		}
+		counts.milestonesFetched = int64(len(milestones))
 		msBatchSize := uploader.MaxBatchInsertSize("milestone")
 		for len(milestones) > 0 {
 			if len(milestones) < msBatchSize {
@@ -229,6 +294,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreateMilestones(ctx, milestones[:msBatchSize]...); err != nil {
 				return err
 			}
+			counts.milestonesUploaded += int64(msBatchSize)
 			milestones = milestones[msBatchSize:]
 		}
 	}
@@ -241,8 +307,10 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if !base.IsErrNotSupported(err) {
 				return err
 			}
+			counts.unsupported = append(counts.unsupported, "labels")
 			log.Warn("migrating labels is not supported, ignored")
 		}
+		counts.labelsFetched = int64(len(labels))
 
 		lbBatchSize := uploader.MaxBatchInsertSize("label")
 		for len(labels) > 0 {
@@ -253,6 +321,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreateLabels(ctx, labels[:lbBatchSize]...); err != nil {
 				return err
 			}
+			counts.labelsUploaded += int64(lbBatchSize)
 			labels = labels[lbBatchSize:]
 		}
 	}
@@ -265,8 +334,10 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if !base.IsErrNotSupported(err) {
 				return err
 			}
+			counts.unsupported = append(counts.unsupported, "releases")
 			log.Warn("migrating releases is not supported, ignored")
 		}
+		counts.releasesFetched = int64(len(releases))
 
 		relBatchSize := uploader.MaxBatchInsertSize("release")
 		for len(releases) > 0 {
@@ -277,6 +348,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err = uploader.CreateReleases(ctx, releases[:relBatchSize]...); err != nil {
 				return err
 			}
+			counts.releasesUploaded += int64(relBatchSize)
 			releases = releases[relBatchSize:]
 		}
 
@@ -307,11 +379,14 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 				if !base.IsErrNotSupported(err) {
 					return err
 				}
+				counts.unsupported = append(counts.unsupported, "issues")
 				log.Warn("migrating issues is not supported, ignored")
 				break
 			}
+			counts.issuesFetched += int64(len(issues))
 			for i := 0; i < len(issues); i++ {
 				if mapInsertedIssueIndexes.Contains(issues[i].Number) {
+					counts.issuesDuplicate++
 					issues = append(issues[:i], issues[i+1:]...)
 					i--
 					continue
@@ -322,6 +397,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreateIssues(ctx, issues...); err != nil {
 				return err
 			}
+			counts.issuesUploaded += int64(len(issues))
 
 			if opts.Comments && !supportAllComments {
 				allComments := make([]*base.Comment, 0, commentBatchSize)
@@ -335,12 +411,14 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 						log.Warn("migrating comments is not supported, ignored")
 					}
 
+					counts.commentsFetched += int64(len(comments))
 					allComments = append(allComments, comments...)
 
 					if len(allComments) >= commentBatchSize {
 						if err = uploader.CreateComments(ctx, allComments[:commentBatchSize]...); err != nil {
 							return err
 						}
+						counts.commentsUploaded += int64(commentBatchSize)
 
 						allComments = allComments[commentBatchSize:]
 					}
@@ -350,6 +428,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 					if err = uploader.CreateComments(ctx, allComments...); err != nil {
 						return err
 					}
+					counts.commentsUploaded += int64(len(allComments))
 				}
 			}
 
@@ -370,11 +449,19 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 				if !base.IsErrNotSupported(err) {
 					return err
 				}
+				counts.unsupported = append(counts.unsupported, "pulls")
 				log.Warn("migrating pull requests is not supported, ignored")
 				break
 			}
+			counts.pullsFetched += int64(len(prs))
+			for _, pr := range prs {
+				if !pr.EnsuredSafe {
+					counts.pullsUnchecked++
+				}
+			}
 			for i := 0; i < len(prs); i++ {
 				if mapInsertedPRIndexes.Contains(prs[i].Number) {
+					counts.pullsDuplicate++
 					prs = append(prs[:i], prs[i+1:]...)
 					i--
 					continue
@@ -385,6 +472,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err := uploader.CreatePullRequests(ctx, prs...); err != nil {
 				return err
 			}
+			counts.pullsUploaded += int64(len(prs))
 
 			if opts.Comments {
 				if !supportAllComments {
@@ -400,12 +488,14 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 							log.Warn("migrating comments is not supported, ignored")
 						}
 
+						counts.commentsFetched += int64(len(comments))
 						allComments = append(allComments, comments...)
 
 						if len(allComments) >= commentBatchSize {
 							if err = uploader.CreateComments(ctx, allComments[:commentBatchSize]...); err != nil {
 								return err
 							}
+							counts.commentsUploaded += int64(commentBatchSize)
 							allComments = allComments[commentBatchSize:]
 						}
 					}
@@ -413,6 +503,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 						if err = uploader.CreateComments(ctx, allComments...); err != nil {
 							return err
 						}
+						counts.commentsUploaded += int64(len(allComments))
 					}
 				}
 
@@ -428,12 +519,14 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 						break
 					}
 
+					counts.reviewsFetched += int64(len(reviews))
 					allReviews = append(allReviews, reviews...)
 
 					if len(allReviews) >= reviewBatchSize {
 						if err = uploader.CreateReviews(ctx, allReviews[:reviewBatchSize]...); err != nil {
 							return err
 						}
+						counts.reviewsUploaded += int64(reviewBatchSize)
 						allReviews = allReviews[reviewBatchSize:]
 					}
 				}
@@ -441,6 +534,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 					if err = uploader.CreateReviews(ctx, allReviews...); err != nil {
 						return err
 					}
+					counts.reviewsUploaded += int64(len(allReviews))
 				}
 			}
 
@@ -466,10 +560,12 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 			if err != nil {
 				return err
 			}
+			counts.commentsFetched += int64(len(comments))
 
 			if err := uploader.CreateComments(ctx, comments...); err != nil {
 				return err
 			}
+			counts.commentsUploaded += int64(len(comments))
 
 			if isEnd {
 				break

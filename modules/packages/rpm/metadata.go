@@ -4,15 +4,22 @@
 package rpm
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
 
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/validation"
 
 	"github.com/sassoftware/go-rpmutils"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/rpm")
 
 const (
 	PropertyMetadata     = "rpm.metadata"
@@ -98,8 +105,21 @@ type Changelog struct {
 	Text   string             `json:"text,omitempty" xml:",chardata"`
 }
 
-// ParsePackage parses the RPM package file
-func ParsePackage(r io.Reader) (*Package, error) {
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "rpm")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r)
+}
+
+// doParsePackage parses the RPM package file
+func doParsePackage(r io.Reader) (*Package, error) {
 	rpm, err := rpmutils.ReadRpm(r)
 	if err != nil {
 		return nil, err

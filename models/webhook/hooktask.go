@@ -14,8 +14,11 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -118,7 +121,17 @@ func HookTasks(ctx context.Context, hookID int64, page int) ([]*HookTask, error)
 
 // CreateHookTask creates a new hook task,
 // it handles conversion from Payload to PayloadContent.
-func CreateHookTask(ctx context.Context, t *HookTask) (*HookTask, error) {
+func CreateHookTask(ctx context.Context, t *HookTask) (_ *HookTask, err error) {
+	ctx, span := tracer.Start(ctx, "webhook_task_create", trace.WithAttributes(
+		attribute.Int64("hook_id", t.HookID),
+		attribute.String("hook_event", string(t.EventType)),
+		attribute.Int("payload_version", t.PayloadVersion),
+		attribute.Bool("hook_task_is_delivered", t.IsDelivered),
+	))
+	defer func() {
+		span.SetAttributes(attribute.Int64("hook_task_id", t.ID))
+		endSpan(span, err, "done")
+	}()
 	t.UUID = uuid.New().String()
 	if t.Delivered == 0 {
 		t.Delivered = timeutil.TimeStampNanoNow()
@@ -145,8 +158,16 @@ func GetHookTaskByID(ctx context.Context, id int64) (*HookTask, error) {
 }
 
 // UpdateHookTask updates information of hook task.
-func UpdateHookTask(ctx context.Context, t *HookTask) error {
-	_, err := db.GetEngine(ctx).ID(t.ID).AllCols().Update(t)
+func UpdateHookTask(ctx context.Context, t *HookTask) (err error) {
+	ctx, span := tracer.Start(ctx, "webhook_task_update", trace.WithAttributes(
+		attribute.Int64("hook_task_id", t.ID),
+		attribute.Int64("hook_id", t.HookID),
+		attribute.Bool("hook_task_delivered_after", t.IsDelivered),
+		attribute.Bool("hook_task_succeeded", t.IsSucceed),
+	))
+	defer func() { endSpan(span, err, "done") }()
+	affected, err := db.GetEngine(ctx).ID(t.ID).AllCols().Update(t)
+	span.SetAttributes(attribute.Int64("hook_task_rows_affected", affected))
 	return err
 }
 
@@ -185,8 +206,17 @@ func FindUndeliveredHookTaskIDs(ctx context.Context, lowerID int64) ([]int64, er
 		Find(&tasks)
 }
 
-func MarkTaskDelivered(ctx context.Context, task *HookTask) (bool, error) {
-	count, err := db.GetEngine(ctx).ID(task.ID).Where("is_delivered = ?", false).Cols("is_delivered").Update(&HookTask{
+func MarkTaskDelivered(ctx context.Context, task *HookTask) (_ bool, err error) {
+	ctx, span := tracer.Start(ctx, "webhook_task_claim", trace.WithAttributes(
+		attribute.Int64("hook_task_id", task.ID),
+		attribute.Int64("hook_id", task.HookID),
+	))
+	var count int64
+	defer func() {
+		span.SetAttributes(attribute.Int64("hook_task_rows_affected", count))
+		endSpan(span, err, util.Iif(count != 0, "claimed", "skipped_already_claimed"))
+	}()
+	count, err = db.GetEngine(ctx).ID(task.ID).Where("is_delivered = ?", false).Cols("is_delivered").Update(&HookTask{
 		ID:          task.ID,
 		IsDelivered: true,
 	})
@@ -195,7 +225,19 @@ func MarkTaskDelivered(ctx context.Context, task *HookTask) (bool, error) {
 }
 
 // CleanupHookTaskTable deletes rows from hook_task as needed.
-func CleanupHookTaskTable(ctx context.Context, cleanupType HookTaskCleanupType, olderThan time.Duration, numberToKeep int) error {
+func CleanupHookTaskTable(ctx context.Context, cleanupType HookTaskCleanupType, olderThan time.Duration, numberToKeep int) (err error) {
+	threshold := time.Now().Add(-olderThan).UnixNano()
+	ctx, span := tracer.Start(ctx, "webhook_task_cleanup", trace.WithAttributes(
+		attribute.String("hook_task_cleanup_type", util.Iif(cleanupType == OlderThan, "older_than", "per_webhook")),
+		attribute.Int64("hook_task_cleanup_older_than_seconds", int64(olderThan.Seconds())),
+		attribute.Int("hook_task_cleanup_keep", numberToKeep),
+	))
+	defer func() {
+		if err == nil {
+			err = logHookTasksOverRetention(ctx, span, cleanupType, threshold, numberToKeep)
+		}
+		endSpan(span, err, "done")
+	}()
 	log.Trace("Doing: CleanupHookTaskTable")
 
 	switch cleanupType {
@@ -207,6 +249,7 @@ func CleanupHookTaskTable(ctx context.Context, cleanupType HookTaskCleanupType, 
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("hook_tasks_deleted", deletes))
 		log.Trace("Deleted %d rows from hook_task", deletes)
 	case PerWebhook:
 		hookIDs := make([]int64, 0, 10)
@@ -218,6 +261,7 @@ func CleanupHookTaskTable(ctx context.Context, cleanupType HookTaskCleanupType, 
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int("hook_task_cleanup_webhooks", len(hookIDs)))
 		for _, hookID := range hookIDs {
 			select {
 			case <-ctx.Done():

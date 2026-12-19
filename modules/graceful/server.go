@@ -212,6 +212,7 @@ func (srv *Server) closeAllConnections() {
 	srv.lock.Lock()
 	if srv.connCounter > 0 {
 		log.Warn("After graceful shutdown period, %d connections are still active. Forcefully close.", srv.connCounter)
+		srv.logForceClosed(srv.connCounter)
 		srv.connCounter = 0 // OS will close all the connections after the process exits, so we just assume there is no active connection now
 	}
 	srv.lock.Unlock()

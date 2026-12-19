@@ -10,14 +10,18 @@ import (
 	"net/url"
 
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	notify_service "gitea.dev/services/notify"
 	wiki_service "gitea.dev/services/wiki"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // NewWikiPage response for wiki create request
@@ -53,9 +57,13 @@ func NewWikiPage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_new_wiki_page")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateWikiPageOptions](ctx)
 	wikiName := wiki_service.UserTitleToWebPath("", form.Title)
+	span.LogAPIAttrs(attribute.String("wiki_page_name", string(wikiName)),
+		attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeWiki))))
 
 	if len(form.Message) == 0 {
 		form.Message = fmt.Sprintf("Add %q", form.Title)
@@ -63,15 +71,19 @@ func NewWikiPage(ctx *context.APIContext) {
 
 	content, err := base64.StdEncoding.DecodeString(form.ContentBase64)
 	if err != nil {
+		span.Outcome("refused_bad_content")
 		ctx.APIError(http.StatusBadRequest, err.Error())
 		return
 	}
 	form.ContentBase64 = string(content)
+	span.LogAPIAttrs(attribute.Int("wiki_content_length", len(content)))
 
 	if err := wiki_service.AddWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, wikiName, form.ContentBase64, form.Message); err != nil {
 		if repo_model.IsErrWikiReservedName(err) {
+			span.Outcome("refused_reserved_name")
 			ctx.APIError(http.StatusBadRequest, err.Error())
 		} else if repo_model.IsErrWikiAlreadyExist(err) {
+			span.Outcome("refused_page_exists")
 			ctx.APIError(http.StatusBadRequest, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
@@ -125,6 +137,8 @@ func EditWikiPage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_wiki_page")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateWikiPageOptions](ctx)
 
@@ -134,6 +148,8 @@ func EditWikiPage(ctx *context.APIContext) {
 	if len(newWikiName) == 0 {
 		newWikiName = oldWikiName
 	}
+	span.LogAPIAttrs(attribute.String("wiki_page_name_before", string(oldWikiName)), attribute.String("wiki_page_name", string(newWikiName)),
+		attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeWiki))))
 
 	if len(form.Message) == 0 {
 		form.Message = fmt.Sprintf("Update %q", newWikiName)
@@ -141,14 +157,19 @@ func EditWikiPage(ctx *context.APIContext) {
 
 	content, err := base64.StdEncoding.DecodeString(form.ContentBase64)
 	if err != nil {
+		span.Outcome("refused_bad_content")
 		ctx.APIError(http.StatusBadRequest, err.Error())
 		return
 	}
 	form.ContentBase64 = string(content)
+	span.LogAPIAttrs(attribute.Int("wiki_content_length", len(content)))
 
 	if err := wiki_service.EditWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, oldWikiName, newWikiName, form.ContentBase64, form.Message); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if oldWikiName != newWikiName {
+		logWikiPageExists(ctx, span, oldWikiName, "wiki_old_page_found_after")
 	}
 
 	wikiPage := getWikiPage(ctx, newWikiName)
@@ -233,13 +254,18 @@ func DeleteWikiPage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_wiki_page")
+	defer span.End()
 
 	wikiName := wiki_service.WebPathFromRequest(ctx.PathParamRaw("pageName"))
+	span.LogAPIAttrs(attribute.String("wiki_page_name", string(wikiName)),
+		attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeWiki))))
 
 	if err := wiki_service.DeleteWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, wikiName); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logWikiPageExists(ctx, span, wikiName, "wiki_page_found_after")
 
 	notify_service.DeleteWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, string(wikiName))
 
@@ -277,6 +303,8 @@ func ListWikiPages(ctx *context.APIContext) {
 	//     "$ref": "#/responses/WikiPageList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_wiki_read", attribute.String("api_operation", "repo.ListWikiPages"))
+	defer span.End()
 
 	wikiRepo, commit := findWikiRepoCommit(ctx)
 	if wikiRepo != nil {
@@ -321,6 +349,8 @@ func ListWikiPages(ctx *context.APIContext) {
 		pages = append(pages, wiki_service.ToWikiPageMetaData(wikiName, c, ctx.Repo.Repository))
 	}
 
+	span.LogAPIAttrs(attribute.Int("list_page", page), attribute.Int("list_page_size", limit),
+		attribute.Int("list_items_returned", len(pages)), attribute.Int64("list_total", int64(len(entries))))
 	ctx.SetLinkHeader(int64(len(entries)), limit)
 	ctx.SetTotalCountHeader(int64(len(entries)))
 	ctx.JSON(http.StatusOK, pages)
@@ -354,6 +384,8 @@ func GetWikiPage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/WikiPage"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_wiki_read", attribute.String("api_operation", "repo.GetWikiPage"))
+	defer span.End()
 
 	// get requested pagename
 	pageName := wiki_service.WebPathFromRequest(ctx.PathParamRaw("pageName"))
@@ -396,6 +428,8 @@ func ListPageRevisions(ctx *context.APIContext) {
 	//     "$ref": "#/responses/WikiCommitList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_wiki_read", attribute.String("api_operation", "repo.ListPageRevisions"))
+	defer span.End()
 
 	wikiRepo, commit := findWikiRepoCommit(ctx)
 	if wikiRepo != nil {
@@ -476,9 +510,13 @@ func findWikiRepoCommit(ctx *context.APIContext) (*git.Repository, *git.Commit) 
 
 // wikiContentsByEntry returns the contents of the wiki page referenced by the
 // given tree entry, encoded with base64. Writes to ctx if an error occurs.
-func wikiContentsByEntry(ctx *context.APIContext, wikiRepo *git.Repository, entry *git.TreeEntry) string {
+func wikiContentsByEntry(ctx *context.APIContext, wikiRepo *git.Repository, entry *git.TreeEntry, logOmission bool) string {
 	blob := entry.Blob(wikiRepo)
-	if blob.Size(ctx) > setting.API.DefaultMaxBlobSize {
+	omitted := blob.Size(ctx) > setting.API.DefaultMaxBlobSize
+	if logOmission {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Bool("wiki_content_omitted", omitted), attribute.Int64("api_max_blob_size", setting.API.DefaultMaxBlobSize))
+	}
+	if omitted {
 		return ""
 	}
 	content, err := blob.GetBlobContentBase64(ctx, nil)
@@ -494,6 +532,13 @@ func wikiContentsByEntry(ctx *context.APIContext, wikiRepo *git.Repository, entr
 func wikiContentsByName(ctx *context.APIContext, wikiRepo *git.Repository, commit *git.Commit, wikiName wiki_service.WebPath, isSidebarOrFooter bool) (string, string) {
 	gitFilename := wiki_service.WebPathToGitPath(wikiName)
 	entry, err := findEntryForFile(ctx, wikiRepo, commit, gitFilename)
+	if !isSidebarOrFooter {
+		utils.LogCurrentAPIAttrs(ctx, attribute.String("wiki_git_filename", gitFilename), attribute.String("wiki_commit_sha", commit.ID.String()),
+			attribute.Bool("wiki_page_found", err == nil))
+		if err == nil {
+			utils.LogCurrentAPIAttrs(ctx, attribute.Int64("wiki_blob_size", entry.Blob(wikiRepo).Size(ctx)))
+		}
+	}
 	if err != nil {
 		if git.IsErrNotExist(err) {
 			if !isSidebarOrFooter {
@@ -504,5 +549,28 @@ func wikiContentsByName(ctx *context.APIContext, wikiRepo *git.Repository, commi
 		}
 		return "", ""
 	}
-	return wikiContentsByEntry(ctx, wikiRepo, entry), gitFilename
+	return wikiContentsByEntry(ctx, wikiRepo, entry, !isSidebarOrFooter), gitFilename
+}
+
+// logWikiPageExists looks the page up in the wiki's default branch apart from the write that changed it.
+func logWikiPageExists(ctx *context.APIContext, span *utils.APISpan, wikiName wiki_service.WebPath, param string) {
+	wikiRepo, err := git.OpenRepository(ctx, ctx.Repo.Repository.WikiStorageRepo())
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	defer wikiRepo.Close()
+	commit, err := wikiRepo.GetBranchCommit(ctx, ctx.Repo.Repository.DefaultWikiBranch)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	gitFilename := wiki_service.WebPathToGitPath(wikiName)
+	_, err = findEntryForFile(ctx, wikiRepo, commit, gitFilename)
+	if err != nil && !git.IsErrNotExist(err) {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.String("wiki_commit_sha", commit.ID.String()), attribute.String("wiki_git_filename_checked", gitFilename),
+		attribute.Bool(param, err == nil))
 }

@@ -31,5 +31,5 @@ func RestoreRepo(ctx context.Context, repoDir, ownerName, repoName string, units
 		Validation: validation,
 	})
 	req.SetReadWriteTimeout(0) // since the request will spend much time, don't timeout
-	return requestJSONClientMsg(req, fmt.Sprintf("Restore repo %s/%s successfully", ownerName, repoName))
+	return requestJSONClientMsg(ctx, "restore_repo", req, fmt.Sprintf("Restore repo %s/%s successfully", ownerName, repoName))
 }

@@ -16,6 +16,7 @@ import (
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	issue_indexer "gitea.dev/modules/indexer/issues"
 	db_indexer "gitea.dev/modules/indexer/issues/db"
@@ -23,12 +24,15 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/routers/web/shared/issue"
 	shared_user "gitea.dev/routers/web/shared/user"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func retrieveProjectsForIssueList(ctx *context.Context, repo *repo_model.Repository) {
@@ -45,6 +49,9 @@ func parseProjectIDsFromQuery(ctx *context.Context) []int64 {
 
 // SearchGlobalIssues searches for issues across the repositories that the user has access to
 func SearchGlobalIssues(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issues_search_global")
+	defer span.End()
+
 	before, since, err := context.GetQueryBeforeSince(ctx.Base)
 	if err != nil {
 		ctx.HTTPError(http.StatusUnprocessableEntity, err.Error())
@@ -194,6 +201,9 @@ func getUserIDForFilter(ctx *context.Context, queryName string) int64 {
 // This function was copied from API (decouple the web and API routes),
 // it is only used by frontend to search some dependency or related issues
 func SearchRepoIssuesJSON(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issues_search", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	before, since, err := context.GetQueryBeforeSince(ctx.Base)
 	if err != nil {
 		ctx.HTTPError(http.StatusUnprocessableEntity, err.Error())
@@ -233,7 +243,7 @@ func SearchRepoIssuesJSON(ctx *context.Context) {
 		}
 	}
 
-	isPull, ok := common.ParseIssueFilterTypeIsPullWithPermission(ctx.Repo.Permission, ctx.FormString("type"))
+	isPull, ok := issueTypeFilter(ctx, ctx.FormString("type"))
 	if !ok {
 		ctx.HTTPError(http.StatusForbidden, "no permission to read issues or pulls")
 		return
@@ -313,12 +323,15 @@ func SearchRepoIssuesJSON(ctx *context.Context) {
 }
 
 func BatchDeleteIssues(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "batch_delete")
+	defer span.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
 	}
 	for _, issue := range issues {
 		if err := issue_service.DeleteIssue(ctx, ctx.Doer, issue); err != nil {
+			span.Fail(err)
 			ctx.ServerError("DeleteIssue", err)
 			return
 		}
@@ -328,46 +341,59 @@ func BatchDeleteIssues(ctx *context.Context) {
 
 // UpdateIssueStatus change issue's status
 func UpdateIssueStatus(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "status")
+	defer span.End()
 	issues := getActionIssues(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	action := ctx.FormString("action")
+	span.Span.SetAttributes(attribute.String("issue_status_requested", action))
 	if action != "open" && action != "close" {
+		span.Refuse("invalid_action")
 		ctx.JSONError("invalid action: " + action)
 		return
 	}
 
 	if _, err := issues.LoadRepositories(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadRepositories", err)
 		return
 	}
 	if err := issues.LoadPullRequests(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadPullRequests", err)
 		return
 	}
 
+	var skippedMerged int64
 	for _, issue := range issues {
 		if issue.IsPull && issue.PullRequest.HasMerged {
+			skippedMerged++
 			continue
 		}
 		if action == "close" && !issue.IsClosed {
 			if err := issue_service.CloseIssue(ctx, issue, ctx.Doer, ""); err != nil {
 				if issues_model.IsErrDependenciesLeft(err) {
+					span.Refuse("dependencies_left")
 					ctx.JSONError(ctx.Tr("repo.issues.dependency.issue_batch_close_blocked", issue.Index))
 					return
 				}
+				span.Fail(err)
 				ctx.ServerError("CloseIssue", err)
 				return
 			}
 		} else if action == "open" && issue.IsClosed {
 			if err := issue_service.ReopenIssue(ctx, issue, ctx.Doer, ""); err != nil {
+				span.Fail(err)
 				ctx.ServerError("ReopenIssue", err)
 				return
 			}
 		}
 	}
+	span.Span.SetAttributes(attribute.Int64("issues_skipped_merged", skippedMerged))
+	logIssuesStatusAfter(ctx, issues, action == "close")
 	ctx.JSONOK()
 }
 
@@ -655,6 +681,9 @@ func prepareIssueFilterAndList(ctx *context.Context, milestoneID int64, projectI
 
 // Issues render issues page
 func Issues(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issues", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	isPullList := ctx.PathParam("type") == "pulls"
 	if isPullList {
 		MustAllowPulls(ctx)

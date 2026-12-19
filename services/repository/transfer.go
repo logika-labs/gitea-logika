@@ -5,6 +5,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,9 +23,13 @@ import (
 	"gitea.dev/modules/git/gitrepo"
 	"gitea.dev/modules/globallock"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/audit"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type LimitReachedError struct{ Limit int }
@@ -43,7 +48,20 @@ func getRepoWorkingLockKey(repoID int64) string {
 }
 
 // AcceptTransferOwnership transfers all corresponding setting from old user to new one.
-func AcceptTransferOwnership(ctx context.Context, repo *repo_model.Repository, doer *user_model.User) error {
+func AcceptTransferOwnership(ctx context.Context, repo *repo_model.Repository, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_transfer_accept", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	releaser, err := globallock.Lock(ctx, getRepoWorkingLockKey(repo.ID))
 	if err != nil {
 		log.Error("lock.Lock(): %v", err)
@@ -62,12 +80,15 @@ func AcceptTransferOwnership(ctx context.Context, repo *repo_model.Repository, d
 		if err := repoTransfer.LoadAttributes(ctx); err != nil {
 			return err
 		}
+		setTransferDecisionAttrs(ctx, span, repoTransfer, doer)
 
 		if !doer.CanCreateRepoIn(repoTransfer.Recipient) {
+			outcome = "refused_limit"
 			return LimitReachedError{Limit: repoTransfer.Recipient.MaxCreationLimit()}
 		}
 
 		if !repoTransfer.CanUserAcceptOrRejectTransfer(ctx, doer) {
+			outcome = "refused_permission"
 			return util.ErrPermissionDenied
 		}
 
@@ -85,10 +106,34 @@ func AcceptTransferOwnership(ctx context.Context, repo *repo_model.Repository, d
 		return err
 	}
 	releaser()
+	outcome = "done"
 
 	notify_service.TransferRepository(ctx, doer, repo, oldOwnerName)
 
 	return nil
+}
+
+// setTransferDecisionAttrs logs who may accept, reject or cancel a pending transfer, beside the actor
+func setTransferDecisionAttrs(ctx context.Context, span trace.Span, t *repo_model.RepoTransfer, doer *user_model.User) {
+	span.SetAttributes(
+		attribute.Int64("recipient_id", t.RecipientID),
+		attribute.Int64("transfer_doer_id", t.DoerID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+	)
+	if t.Recipient != nil {
+		span.SetAttributes(
+			attribute.Bool("recipient_is_org", t.Recipient.IsOrganization()),
+			attribute.Int("recipient_repo_limit", t.Recipient.MaxCreationLimit()),
+			attribute.Int("recipient_num_repos", t.Recipient.NumRepos),
+		)
+		if t.Recipient.IsOrganization() {
+			canCreate, err := organization.CanCreateOrgRepo(ctx, t.RecipientID, doer.ID)
+			if err != nil {
+				failSpan(span, err)
+			}
+			span.SetAttributes(attribute.Bool("actor_can_create_in_recipient", canCreate))
+		}
+	}
 }
 
 // isRepositoryModelOrDirExist returns true if the repository with given name under user has already existed.
@@ -104,6 +149,20 @@ func isRepositoryModelOrDirExist(ctx context.Context, u *user_model.User, repoNa
 
 // transferOwnership transfers all corresponding repository items from old user to new one.
 func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName string, repo *repo_model.Repository, teams []*organization.Team) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_transfer", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id_before", repo.OwnerID),
+		attribute.Int("teams_requested", len(teams)),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	repoRenamed := false
 	wikiRenamed := false
 	oldOwnerName := doer.Name
@@ -124,6 +183,7 @@ func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName 
 			to := gitrepo.CodeRepoByName(oldOwnerName, repo.Name)
 			if err := git.RenameRepository(ctx, from, to); err != nil {
 				log.Error("Unable to revert repository %s/%s to %s/%s: %v", newOwnerName, repo.Name, oldOwnerName, repo.Name, err)
+				failSpan(span, err)
 			}
 		}
 
@@ -132,6 +192,7 @@ func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName 
 			to := gitrepo.WikiRepoByName(oldOwnerName, repo.Name)
 			if err := git.RenameRepository(ctx, from, to); err != nil {
 				log.Error("Unable to revert wiki repository %s/%s to %s/%s: %v", newOwnerName, repo.Name, oldOwnerName, repo.Name, err)
+				failSpan(span, err)
 			}
 		}
 
@@ -154,11 +215,13 @@ func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName 
 		return fmt.Errorf("get new owner '%s': %w", newOwnerName, err)
 	}
 	newOwnerName = newOwner.Name // ensure capitalisation matches
+	span.SetAttributes(attribute.Int64("new_owner_id", newOwner.ID), attribute.Bool("new_owner_is_org", newOwner.IsOrganization()))
 
 	// Check if new owner has repository with same name.
 	if has, err := isRepositoryModelOrDirExist(ctx, newOwner, repo.Name); err != nil {
 		return fmt.Errorf("IsRepositoryExist: %w", err)
 	} else if has {
+		outcome = "refused_name_taken"
 		return repo_model.ErrRepoAlreadyExist{
 			Uname: newOwnerName,
 			Name:  repo.Name,
@@ -167,6 +230,12 @@ func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName 
 
 	oldOwner := repo.Owner
 	oldOwnerName = oldOwner.Name
+	span.SetAttributes(
+		attribute.Int64("old_owner_num_repos_before", readIntCol(ctx, "user", "num_repos", oldOwner.ID)),
+		attribute.Int64("new_owner_num_repos_before", readIntCol(ctx, "user", "num_repos", newOwner.ID)),
+		attribute.Int64("collaborators_before", countRows(ctx, "collaboration", "repo_id=?", repo.ID)),
+	)
+	collaboratorsRemoved := 0
 
 	// Note: we have to set value here to make sure recalculate accesses is based on
 	// new owner.
@@ -190,9 +259,11 @@ func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName 
 	for _, c := range collaborators {
 		if c.IsGhost() {
 			collaboration.ID = c.Collaboration.ID
-			if _, err := sess.Delete(collaboration); err != nil {
+			n, err := sess.Delete(collaboration)
+			if err != nil {
 				return fmt.Errorf("remove collaborator '%d': %w", c.ID, err)
 			}
+			collaboratorsRemoved += int(n)
 			collaboration.ID = 0
 		}
 
@@ -205,9 +276,11 @@ func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName 
 			}
 		}
 		collaboration.UserID = c.ID
-		if _, err := sess.Delete(collaboration); err != nil {
+		n, err := sess.Delete(collaboration)
+		if err != nil {
 			return fmt.Errorf("remove collaborator '%d': %w", c.ID, err)
 		}
+		collaboratorsRemoved += int(n)
 		collaboration.UserID = 0
 	}
 
@@ -358,9 +431,20 @@ func transferOwnership(ctx context.Context, doer *user_model.User, newOwnerName 
 		}
 	}
 
+	span.SetAttributes(
+		attribute.Int64("owner_id_after", newRepo.OwnerID),
+		attribute.Int64("old_owner_num_repos_after", readIntCol(ctx, "user", "num_repos", oldOwner.ID)),
+		attribute.Int64("new_owner_num_repos_after", readIntCol(ctx, "user", "num_repos", newOwner.ID)),
+		attribute.Int("collaborators_removed", collaboratorsRemoved),
+		attribute.Int64("collaborators_after", countRows(ctx, "collaboration", "repo_id=?", repo.ID)),
+		attribute.Int64("new_owner_collaborations_after", countRows(ctx, "collaboration", "repo_id=? AND user_id=?", repo.ID, newOwner.ID)),
+		attribute.Int64("pending_transfers_after", countRows(ctx, "repo_transfer", "repo_id=?", repo.ID)),
+	)
+
 	if err := committer.Commit(); err != nil {
 		return err
 	}
+	outcome = "done"
 
 	for _, team := range teams {
 		audit.Record(ctx, audit_model.RepositoryCollaboratorTeamAdd, newRepo, "team", team.Name)
@@ -409,10 +493,25 @@ func changeRepositoryName(ctx context.Context, repo *repo_model.Repository, newR
 }
 
 // ChangeRepositoryName changes all corresponding setting from old repository name to new one.
-func ChangeRepositoryName(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, newRepoName string) error {
+func ChangeRepositoryName(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, newRepoName string) (err error) {
 	log.Trace("ChangeRepositoryName: %s/%s -> %s", doer.Name, repo.Name, newRepoName)
 
 	oldRepoName := repo.Name
+	ctx, span := tracer.Start(ctx, "repo_rename", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.String("repo_name_before", oldRepoName),
+		attribute.String("repo_name_requested", newRepoName),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 
 	// Change repository directory name. We must lock the local copy of the
 	// repo so that we can automatically rename the repo path and updates the
@@ -426,9 +525,23 @@ func ChangeRepositoryName(ctx context.Context, doer *user_model.User, repo *repo
 	defer releaser()
 
 	if err := changeRepositoryName(ctx, repo, newRepoName); err != nil {
+		if repo_model.IsErrRepoAlreadyExist(err) {
+			outcome = "refused_name_taken"
+		} else if db.IsErrNameReserved(err) || db.IsErrNamePatternNotAllowed(err) || db.IsErrNameCharsNotAllowed(err) {
+			outcome = "refused_name_invalid"
+		}
 		return err
 	}
 	releaser()
+	gitAtNew, errExist := git.IsRepositoryExist(ctx, gitrepo.CodeRepoByName(repo.OwnerName, newRepoName))
+	if errExist != nil {
+		failSpan(span, errExist)
+	}
+	span.SetAttributes(
+		attribute.Bool("git_repo_at_new_name", gitAtNew),
+		attribute.Int64("redirects_from_old_name", countRows(ctx, "repo_redirect", "owner_id=? AND lower_name=? AND redirect_repo_id=?", repo.OwnerID, strings.ToLower(oldRepoName), repo.ID)),
+	)
+	outcome = "done"
 
 	repo.Name = newRepoName
 
@@ -439,7 +552,27 @@ func ChangeRepositoryName(ctx context.Context, doer *user_model.User, repo *repo
 
 // StartRepositoryTransfer transfer a repo from one owner to a new one.
 // it make repository into pending transfer state, if doer can not create repo for new owner.
-func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.User, repo *repo_model.Repository, teams []*organization.Team) error {
+func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.User, repo *repo_model.Repository, teams []*organization.Team) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_transfer_start", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("new_owner_id", newOwner.ID),
+		attribute.Bool("new_owner_is_org", newOwner.IsOrganization()),
+		attribute.Int("repo_status_before", int(repo.Status)),
+		attribute.Int("recipient_repo_limit", newOwner.MaxCreationLimit()),
+		attribute.Int("recipient_num_repos", newOwner.NumRepos),
+		attribute.Bool("fork_limit_waived", setting.Repository.AllowForkWithoutMaximumLimit),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	releaser, err := globallock.Lock(ctx, getRepoWorkingLockKey(repo.ID))
 	if err != nil {
 		return fmt.Errorf("lock.Lock: %w", err)
@@ -447,10 +580,12 @@ func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.Use
 	defer releaser()
 
 	if err := repo_model.TestRepositoryReadyForTransfer(repo.Status); err != nil {
+		outcome = "refused_not_ready"
 		return err
 	}
 
 	if !doer.CanForkRepoIn(newOwner) {
+		outcome = "refused_limit"
 		return LimitReachedError{Limit: newOwner.MaxCreationLimit()}
 	}
 
@@ -466,6 +601,7 @@ func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.Use
 		}
 
 		if user_model.IsUserBlockedBy(ctx, doer, newOwner.ID) || user_model.IsUserBlockedBy(ctx, newOwner, repo.OwnerID) {
+			outcome = "refused_blocked"
 			return user_model.ErrBlockedUser
 		}
 
@@ -475,6 +611,7 @@ func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.Use
 			if err != nil {
 				return err
 			}
+			span.SetAttributes(attribute.Bool("actor_can_create_in_new_owner", allowed))
 			if allowed {
 				isDirectTransfer = true
 				return transferOwnership(ctx, doer, newOwner.Name, repo, teams)
@@ -487,6 +624,7 @@ func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.Use
 			return err
 		}
 		grantRecipientTempAccess := !hasAccess
+		span.SetAttributes(attribute.Bool("recipient_had_access", hasAccess))
 		if grantRecipientTempAccess {
 			if err := db.Insert(ctx, &repo_model.Collaboration{RepoID: repo.ID, UserID: newOwner.ID, Mode: perm.AccessModeRead}); err != nil {
 				return err
@@ -498,9 +636,25 @@ func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.Use
 
 		// Make repo as pending for transfer
 		repo.Status = repo_model.RepositoryPendingTransfer
-		return repo_model.CreatePendingRepositoryTransfer(ctx, doer, newOwner, repo.ID, teams, grantRecipientTempAccess)
+		if err := repo_model.CreatePendingRepositoryTransfer(ctx, doer, newOwner, repo.ID, teams, grantRecipientTempAccess); err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int("repo_status_after", int(readIntCol(ctx, "repository", "status", repo.ID))),
+			attribute.Int64("pending_transfers_after", countRows(ctx, "repo_transfer", "repo_id=?", repo.ID)),
+			attribute.Int64("recipient_collaborations_after", countRows(ctx, "collaboration", "repo_id=? AND user_id=?", repo.ID, newOwner.ID)),
+		)
+		return nil
 	}); err != nil {
+		if errors.Is(err, user_model.ErrBlockedUser) {
+			outcome = "refused_blocked"
+		}
 		return err
+	}
+	if isDirectTransfer {
+		outcome = "done_direct"
+	} else {
+		outcome = "done_pending"
 	}
 
 	if isDirectTransfer {
@@ -516,7 +670,20 @@ func StartRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.Use
 // RejectRepositoryTransfer marks the repository as ready and remove pending transfer entry,
 // thus cancel the transfer process.
 // The accepter can reject the transfer.
-func RejectRepositoryTransfer(ctx context.Context, repo *repo_model.Repository, doer *user_model.User) error {
+func RejectRepositoryTransfer(ctx context.Context, repo *repo_model.Repository, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_transfer_reject", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		repoTransfer, err := repo_model.GetPendingRepositoryTransfer(ctx, repo)
 		if err != nil {
@@ -526,8 +693,10 @@ func RejectRepositoryTransfer(ctx context.Context, repo *repo_model.Repository, 
 		if err := repoTransfer.LoadAttributes(ctx); err != nil {
 			return err
 		}
+		setTransferDecisionAttrs(ctx, span, repoTransfer, doer)
 
 		if !repoTransfer.CanUserAcceptOrRejectTransfer(ctx, doer) {
+			outcome = "refused_permission"
 			return util.ErrPermissionDenied
 		}
 		if err := removeTransferRecipientCollaboration(ctx, repoTransfer); err != nil {
@@ -539,13 +708,27 @@ func RejectRepositoryTransfer(ctx context.Context, repo *repo_model.Repository, 
 			return err
 		}
 
-		return repo_model.DeleteRepositoryTransfer(ctx, repo.ID)
+		return deleteTransferAndLogRemains(ctx, span, repoTransfer)
 	}); err != nil {
 		return err
 	}
+	outcome = "done"
 
 	audit.Record(ctx, audit_model.RepositoryTransferCancel, repo)
 
+	return nil
+}
+
+func deleteTransferAndLogRemains(ctx context.Context, span trace.Span, t *repo_model.RepoTransfer) error {
+	if err := repo_model.DeleteRepositoryTransfer(ctx, t.RepoID); err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Bool("recipient_access_granted", t.RecipientAccessGranted),
+		attribute.Int("repo_status_after", int(readIntCol(ctx, "repository", "status", t.RepoID))),
+		attribute.Int64("pending_transfers_after", countRows(ctx, "repo_transfer", "repo_id=?", t.RepoID)),
+		attribute.Int64("recipient_collaborations_after", countRows(ctx, "collaboration", "repo_id=? AND user_id=?", t.RepoID, t.RecipientID)),
+	)
 	return nil
 }
 
@@ -585,13 +768,38 @@ func canUserCancelTransfer(ctx context.Context, r *repo_model.RepoTransfer, u *u
 
 // CancelRepositoryTransfer cancels the repository transfer process. The sender or
 // the users who have admin permission of the original repository can cancel the transfer
-func CancelRepositoryTransfer(ctx context.Context, repoTransfer *repo_model.RepoTransfer, doer *user_model.User) error {
+func CancelRepositoryTransfer(ctx context.Context, repoTransfer *repo_model.RepoTransfer, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_transfer_cancel", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repoTransfer.RepoID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		if err := repoTransfer.LoadAttributes(ctx); err != nil {
 			return err
 		}
+		setTransferDecisionAttrs(ctx, span, repoTransfer, doer)
+		if err := repoTransfer.Repo.LoadOwner(ctx); err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("owner_id", repoTransfer.Repo.OwnerID), attribute.Bool("owner_is_org", repoTransfer.Repo.Owner.IsOrganization()))
+		if repoTransfer.Repo.Owner.IsOrganization() {
+			p, err := access_model.GetIndividualUserRepoPermission(ctx, repoTransfer.Repo, doer)
+			if err != nil {
+				return err
+			}
+			span.SetAttributes(attribute.Bool("actor_is_repo_owner_member", p.IsOwner()))
+		}
 
 		if !canUserCancelTransfer(ctx, repoTransfer, doer) {
+			outcome = "refused_permission"
 			return util.ErrPermissionDenied
 		}
 		if err := removeTransferRecipientCollaboration(ctx, repoTransfer); err != nil {
@@ -603,10 +811,11 @@ func CancelRepositoryTransfer(ctx context.Context, repoTransfer *repo_model.Repo
 			return err
 		}
 
-		return repo_model.DeleteRepositoryTransfer(ctx, repoTransfer.RepoID)
+		return deleteTransferAndLogRemains(ctx, span, repoTransfer)
 	}); err != nil {
 		return err
 	}
+	outcome = "done"
 
 	audit.Record(ctx, audit_model.RepositoryTransferCancel, repoTransfer.Repo)
 

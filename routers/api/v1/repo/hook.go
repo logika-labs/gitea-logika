@@ -21,6 +21,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	webhook_service "gitea.dev/services/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListHooks list all hooks of a repository
@@ -54,11 +56,14 @@ func ListHooks(ctx *context.APIContext) {
 	//     "$ref": "#/responses/HookList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListHooks"))
+	defer span.End()
 
 	opts := &webhook.ListWebhookOptions{
 		ListOptions: utils.GetListOptions(ctx),
 		RepoID:      ctx.Repo.Repository.ID,
 	}
+	logListPage(ctx, span, opts.ListOptions)
 
 	hooks, count, err := db.FindAndCount[webhook.Webhook](ctx, opts)
 	if err != nil {
@@ -66,6 +71,18 @@ func ListHooks(ctx *context.APIContext) {
 		return
 	}
 
+	if counted, err := db.GetEngine(ctx).Where("repo_id = ?", opts.RepoID).Count(new(webhook.Webhook)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("list_matching_counted", counted))
+	}
+	otherScope := 0
+	for _, h := range hooks {
+		if h.RepoID != opts.RepoID || h.OwnerID != 0 {
+			otherScope++
+		}
+	}
+	logListResult(span, len(hooks), count, otherScope)
 	apiHooks := make([]*api.Hook, len(hooks))
 	for i := range hooks {
 		apiHooks[i], err = webhook_service.ToHook(ctx.Repo.RepoLink, hooks[i])
@@ -108,6 +125,8 @@ func GetHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Hook"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetHook"))
+	defer span.End()
 
 	repo := ctx.Repo
 	hookID := ctx.PathParamInt64("id")
@@ -157,6 +176,8 @@ func TestHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_test_hook")
+	defer span.End()
 
 	if ctx.Repo.Commit == nil {
 		// if repo does not have any commits, then don't send a webhook
@@ -226,6 +247,8 @@ func CreateHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Hook"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_create_hook")
+	defer span.End()
 
 	utils.AddRepoHook(ctx, web.GetForm[*api.CreateHookOption](ctx))
 }
@@ -263,6 +286,9 @@ func EditHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Hook"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_hook")
+	defer span.End()
+
 	form := web.GetForm[*api.EditHookOption](ctx)
 	hookID := ctx.PathParamInt64("id")
 	utils.EditRepoHook(ctx, form, hookID)
@@ -297,6 +323,9 @@ func DeleteHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_hook")
+	defer span.End()
+
 	hook, err := utils.GetRepoHook(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
 	if err != nil {
 		return

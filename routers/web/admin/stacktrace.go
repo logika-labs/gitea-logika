@@ -9,7 +9,10 @@ import (
 
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/setting"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func monitorTraceCommon(ctx *context.Context) {
@@ -48,6 +51,30 @@ func Stacktrace(ctx *context.Context) {
 // StacktraceCancel cancels a process
 func StacktraceCancel(ctx *context.Context) {
 	pid := ctx.PathParam("pid")
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "process_cancel"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.String("process_id_requested", pid),
+	)
+	defer op.End()
+	processType := ""
+	processes, _ := process.GetManager().Processes(true, false)
+	for _, p := range processes {
+		if string(p.PID) == pid {
+			processType = p.Type
+			break
+		}
+	}
+	op.SetWebAttrs(attribute.String("process_type_before", processType))
 	process.GetManager().Cancel(process.IDType(pid))
+	switch processType {
+	case "":
+		op.Outcome("skipped_not_found")
+	case process.SystemProcessType:
+		op.Outcome("skipped_system_process") // Cancel leaves system processes running
+	default:
+		op.Outcome("done")
+	}
 	ctx.JSONRedirect(setting.AppSubURL + "/-/admin/monitor/stacktrace")
 }

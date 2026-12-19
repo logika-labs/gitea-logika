@@ -6,13 +6,18 @@ package actions
 import (
 	"errors"
 
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared_actions "gitea.dev/routers/web/shared/actions"
 	"gitea.dev/services/context"
 )
 
 // JobQueue renders this repository's Actions job queue.
 func JobQueue(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "actions_job_queue", unit.TypeActions)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("actions.actions")
 	ctx.Data["PageIsActions"] = true
 	ctx.Data["PageIsActionsJobQueue"] = true

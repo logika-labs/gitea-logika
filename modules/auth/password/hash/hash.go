@@ -4,14 +4,24 @@
 package hash
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/auth/password/hash")
 
 // This package takes care of hashing passwords, verifying passwords, defining
 // available password algorithms, defining recommended password algorithms and
@@ -39,7 +49,34 @@ type PasswordHashAlgorithm struct {
 }
 
 // Hash the provided password with the salt and return the hash
-func (algorithm *PasswordHashAlgorithm) Hash(password, salt string) (string, error) {
+func (algorithm *PasswordHashAlgorithm) Hash(password, salt string) (hashed string, err error) {
+	outcome := "hashed"
+	_, span := tracer.Start(context.Background(), "password_hash", trace.WithAttributes(
+		attribute.String("password_hasher_type", algorithm.hasherType()),
+		attribute.Int64("password_length", int64(utf8.RuneCountInString(password))),
+		attribute.Int64("password_salt_length", int64(len(salt))),
+	))
+	defer func() {
+		spanErr := err
+		switch {
+		case err != nil:
+			outcome = "failed"
+		case hashed == "":
+			// an empty hash fails the span
+			outcome = "failed_empty_hash"
+			spanErr = fmt.Errorf("password hasher %s produced an empty hash", algorithm.hasherType())
+		}
+		span.SetAttributes(attribute.Int64("password_hash_length", int64(len(hashed))), attribute.String("outcome", outcome))
+		if spanErr != nil {
+			span.RecordError(spanErr)
+			span.SetStatus(codes.Error, spanErr.Error())
+		}
+		span.End()
+	}()
+	return algorithm.hash(password, salt)
+}
+
+func (algorithm *PasswordHashAlgorithm) hash(password, salt string) (string, error) {
 	var saltBytes []byte
 
 	// There are two formats for the salt value:
@@ -59,16 +96,43 @@ func (algorithm *PasswordHashAlgorithm) Hash(password, salt string) (string, err
 	return algorithm.HashWithSaltBytes(password, saltBytes), nil
 }
 
+// passwordVerifierWithError tells a mismatch apart from a hash it cannot check
+type passwordVerifierWithError interface {
+	verifyPasswordWithError(providedPassword, hashedPassword, salt string) (bool, error)
+}
+
 // Verify the provided password matches the hashPassword when hashed with the salt
-func (algorithm *PasswordHashAlgorithm) VerifyPassword(providedPassword, hashedPassword, salt string) bool {
+func (algorithm *PasswordHashAlgorithm) VerifyPassword(providedPassword, hashedPassword, salt string) (matched bool) {
+	var err error
+	_, span := tracer.Start(context.Background(), "password_verify", trace.WithAttributes(
+		attribute.String("password_hasher_type", algorithm.hasherType()),
+		attribute.Int64("password_length", int64(utf8.RuneCountInString(providedPassword))),
+		attribute.Int64("password_hash_length", int64(len(hashedPassword))),
+		attribute.Int64("password_salt_length", int64(len(salt))),
+	))
+	defer func() {
+		outcome := util.Iif(matched, "matched", "mismatched")
+		if err != nil {
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+
 	// Some PasswordSaltHashers have their own specialised compare function that takes into
 	// account the stored parameters within the hash. e.g. bcrypt
+	if verifier, ok := algorithm.PasswordSaltHasher.(passwordVerifierWithError); ok {
+		matched, err = verifier.verifyPasswordWithError(providedPassword, hashedPassword, salt)
+		return matched
+	}
 	if verifier, ok := algorithm.PasswordSaltHasher.(PasswordVerifier); ok {
 		return verifier.VerifyPassword(providedPassword, hashedPassword, salt)
 	}
 
 	// Compute the hash of the password.
-	providedPasswordHash, err := algorithm.Hash(providedPassword, salt)
+	providedPasswordHash, err := algorithm.hash(providedPassword, salt)
 	if err != nil {
 		log.Error("passwordhash: %v.Hash(): %v", algorithm.Specification, err)
 		return false
@@ -76,6 +140,12 @@ func (algorithm *PasswordHashAlgorithm) VerifyPassword(providedPassword, hashedP
 
 	// Compare it against the hashed password in constant-time.
 	return subtle.ConstantTimeCompare([]byte(hashedPassword), []byte(providedPasswordHash)) == 1
+}
+
+// hasherType is the algorithm's name without its parameters
+func (algorithm *PasswordHashAlgorithm) hasherType() string {
+	name, _, _ := strings.Cut(algorithm.Specification, "$")
+	return name
 }
 
 var (

@@ -29,12 +29,15 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	git_service "gitea.dev/services/git"
 	notify_service "gitea.dev/services/notify"
 	repo_service "gitea.dev/services/repository"
 	wiki_service "gitea.dev/services/wiki"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -417,9 +420,13 @@ func renderEditPage(ctx *context.Context) {
 
 // WikiPost renders post of wiki page
 func WikiPost(ctx *context.Context) {
+	span := repotrace.StartWikiWrite(ctx, "post")
+	defer span.End()
+
 	switch ctx.FormString("action") {
 	case "_new":
 		if !ctx.Repo.Permission.CanWrite(unit.TypeWiki) {
+			span.Refuse("not_writer")
 			ctx.NotFound(nil)
 			return
 		}
@@ -427,6 +434,7 @@ func WikiPost(ctx *context.Context) {
 		return
 	case "_delete":
 		if !ctx.Repo.Permission.CanWrite(unit.TypeWiki) {
+			span.Refuse("not_writer")
 			ctx.NotFound(nil)
 			return
 		}
@@ -435,6 +443,7 @@ func WikiPost(ctx *context.Context) {
 	}
 
 	if !ctx.Repo.Permission.CanWrite(unit.TypeWiki) {
+		span.Refuse("not_writer")
 		ctx.NotFound(nil)
 		return
 	}
@@ -443,6 +452,9 @@ func WikiPost(ctx *context.Context) {
 
 // Wiki renders single wiki page
 func Wiki(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "wiki", unit.TypeWiki)
+	defer span.End()
+
 	ctx.Data["CanWriteWiki"] = ctx.Repo.Permission.CanWrite(unit.TypeWiki) && !ctx.Repo.Repository.IsArchived
 
 	switch ctx.FormString("action") {
@@ -502,6 +514,9 @@ func Wiki(ctx *context.Context) {
 
 // WikiRevision renders file revision list of wiki page
 func WikiRevision(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "wiki_revision", unit.TypeWiki)
+	defer span.End()
+
 	ctx.Data["CanWriteWiki"] = ctx.Repo.Permission.CanWrite(unit.TypeWiki) && !ctx.Repo.Repository.IsArchived
 
 	if !repo_service.HasWiki(ctx, ctx.Repo.Repository) {
@@ -534,6 +549,9 @@ func WikiRevision(ctx *context.Context) {
 
 // WikiPages render wiki pages list page
 func WikiPages(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "wiki_pages", unit.TypeWiki)
+	defer span.End()
+
 	if !repo_service.HasWiki(ctx, ctx.Repo.Repository) {
 		ctx.Redirect(ctx.Repo.RepoLink + "/wiki")
 		return
@@ -596,6 +614,9 @@ func WikiPages(ctx *context.Context) {
 
 // WikiRaw outputs raw blob requested by user (image for example)
 func WikiRaw(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "wiki_raw", unit.TypeWiki)
+	defer span.End()
+
 	wikiGitRepo, commit, err := findWikiRepoCommit(ctx)
 	if err != nil {
 		if git.IsErrNotExist(err) {
@@ -639,9 +660,12 @@ func WikiRaw(ctx *context.Context) {
 }
 
 func wikiHandleEditError(ctx *context.Context, wikiName wiki_service.WebPath, err error) {
+	span := repotrace.CurrentRepoHandler(ctx)
 	if repo_model.IsErrWikiReservedName(err) {
+		span.Refuse("reserved_name")
 		ctx.JSONErrorWithField(ctx.Tr("repo.wiki.reserved_page", wikiName), "title")
 	} else if repo_model.IsErrWikiAlreadyExist(err) {
+		span.Refuse("page_exists")
 		ctx.JSONErrorWithField(ctx.Tr("repo.wiki.page_already_exists"), "title")
 	} else {
 		ctx.ServerError("EditWiki", err)
@@ -650,6 +674,9 @@ func wikiHandleEditError(ctx *context.Context, wikiName wiki_service.WebPath, er
 
 // NewWiki render wiki create page
 func NewWiki(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "wiki_new", unit.TypeWiki)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.wiki.new_page")
 
 	if !repo_service.HasWiki(ctx, ctx.Repo.Repository) {
@@ -664,12 +691,17 @@ func NewWiki(ctx *context.Context) {
 
 // NewWikiPost response for wiki create request
 func NewWikiPost(ctx *context.Context) {
+	span := repotrace.StartWikiWrite(ctx, "create")
+	defer span.End()
+
 	form := context.GetFetchActionForm[*forms.WikiEditForm](ctx)
 	if form == nil {
+		span.Refuse("invalid_form")
 		return
 	}
 
 	wikiName := wiki_service.UserTitleToWebPath("", form.Title)
+	span.Span.SetAttributes(attribute.String("wiki_page_name", string(wikiName)))
 	if form.Message == "" {
 		form.Message = ctx.Locale.TrString("repo.editor.add", form.Title)
 	}
@@ -687,6 +719,9 @@ func NewWikiPost(ctx *context.Context) {
 
 // EditWiki render wiki modify page
 func EditWiki(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "wiki_edit", unit.TypeWiki)
+	defer span.End()
+
 	ctx.Data["PageIsWikiEdit"] = true
 
 	if !repo_service.HasWiki(ctx, ctx.Repo.Repository) {
@@ -704,13 +739,18 @@ func EditWiki(ctx *context.Context) {
 
 // EditWikiPost response for wiki modify request
 func EditWikiPost(ctx *context.Context) {
+	span := repotrace.StartWikiWrite(ctx, "edit")
+	defer span.End()
+
 	form := context.GetFetchActionForm[*forms.WikiEditForm](ctx)
 	if form == nil {
+		span.Refuse("invalid_form")
 		return
 	}
 
 	oldWikiName := wiki_service.WebPathFromRequest(ctx.PathParamRaw("*"))
 	newWikiName := wiki_service.UserTitleToWebPath("", form.Title)
+	span.Span.SetAttributes(attribute.String("wiki_page_name", string(newWikiName)), attribute.String("wiki_page_old_name", string(oldWikiName)))
 	if form.Message == "" {
 		form.Message = ctx.Locale.TrString("repo.editor.update", form.Title)
 	}
@@ -727,8 +767,12 @@ func EditWikiPost(ctx *context.Context) {
 
 // DeleteWikiPagePost delete wiki page
 func DeleteWikiPagePost(ctx *context.Context) {
+	span := repotrace.StartWikiWrite(ctx, "delete")
+	defer span.End()
+
 	wikiName := wiki_service.WebPathFromRequest(ctx.PathParamRaw("*"))
 	wikiName = util.IfZero(wikiName, "Home")
+	span.Span.SetAttributes(attribute.String("wiki_page_name", string(wikiName)))
 	if err := wiki_service.DeleteWikiPage(ctx, ctx.Doer, ctx.Repo.Repository, wikiName); err != nil {
 		ctx.ServerError("DeleteWikiPage", err)
 		return

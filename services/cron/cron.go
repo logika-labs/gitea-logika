@@ -40,7 +40,7 @@ func Init(original context.Context) {
 	lock.Lock()
 	for _, task := range tasks {
 		if task.IsEnabled() && task.DoRunAtStart() {
-			go task.Run()
+			go task.runAtStart()
 		}
 	}
 

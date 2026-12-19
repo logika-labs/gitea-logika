@@ -18,6 +18,8 @@ import (
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -284,7 +286,23 @@ func GetPossibleTeamByID(ctx context.Context, teamID int64) (int64, *Team, error
 }
 
 // IncrTeamRepoNum increases the number of repos for the given team by 1
-func IncrTeamRepoNum(ctx context.Context, teamID int64) error {
-	_, err := db.GetEngine(ctx).Incr("num_repos").ID(teamID).Update(new(Team))
-	return err
+func IncrTeamRepoNum(ctx context.Context, teamID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "team_repo_count_increase", trace.WithAttributes(attribute.Int64("team_id", teamID)))
+	defer func() { endSpan(span, err) }()
+	before, err := GetTeamByID(ctx, teamID)
+	if err != nil {
+		return err
+	}
+	if _, err = db.GetEngine(ctx).Incr("num_repos").ID(teamID).Update(new(Team)); err != nil {
+		return err
+	}
+	after, err := GetTeamByID(ctx, teamID)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("team_repo_count_before", int64(before.NumRepos)),
+		attribute.Int64("team_repo_count_after", int64(after.NumRepos)),
+	)
+	return nil
 }

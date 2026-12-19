@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"gitea.dev/models/db"
 	git_model "gitea.dev/models/git"
 	"gitea.dev/modules/charset"
 	"gitea.dev/modules/container"
@@ -29,7 +30,10 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/typesniffer"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
+
+	otelattr "go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -42,6 +46,9 @@ const (
 
 // LFSFiles shows a repository's LFS files
 func LFSFiles(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_lfs")
+	defer span.End()
+
 	if !setting.LFS.StartServer {
 		ctx.NotFound(nil)
 		return
@@ -69,6 +76,9 @@ func LFSFiles(ctx *context.Context) {
 
 // LFSLocks shows a repository's LFS locks
 func LFSLocks(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_lfs_locks")
+	defer span.End()
+
 	if !setting.LFS.StartServer {
 		ctx.NotFound(nil)
 		return
@@ -173,24 +183,32 @@ func LFSLocks(ctx *context.Context) {
 
 // LFSLockFile locks a file
 func LFSLockFile(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "lfs_lock", otelattr.Bool("lfs_server_enabled", setting.LFS.StartServer))
+	defer span.End()
+
 	if !setting.LFS.StartServer {
+		span.Refuse("lfs_disabled")
 		ctx.NotFound(nil)
 		return
 	}
 	originalPath := ctx.FormString("path")
 	lockPath := originalPath
 	if len(lockPath) == 0 {
+		span.Refuse("invalid_path")
 		ctx.Flash.Error(ctx.Tr("repo.settings.lfs_invalid_locking_path", originalPath))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings/lfs/locks")
 		return
 	}
 	if lockPath[len(lockPath)-1] == '/' {
+		span.Refuse("invalid_path")
 		ctx.Flash.Error(ctx.Tr("repo.settings.lfs_invalid_lock_directory", originalPath))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings/lfs/locks")
 		return
 	}
 	lockPath = util.PathJoinRel(lockPath)
+	span.Span.SetAttributes(otelattr.String("lfs_lock_path", lockPath))
 	if len(lockPath) == 0 {
+		span.Refuse("invalid_path")
 		ctx.Flash.Error(ctx.Tr("repo.settings.lfs_invalid_locking_path", originalPath))
 		ctx.Redirect(ctx.Repo.RepoLink + "/settings/lfs/locks")
 		return
@@ -202,6 +220,7 @@ func LFSLockFile(ctx *context.Context) {
 	})
 	if err != nil {
 		if git_model.IsErrLFSLockAlreadyExist(err) {
+			span.Refuse("lock_exists")
 			ctx.Flash.Error(ctx.Tr("repo.settings.lfs_lock_already_exists", originalPath))
 			ctx.Redirect(ctx.Repo.RepoLink + "/settings/lfs/locks")
 			return
@@ -214,11 +233,17 @@ func LFSLockFile(ctx *context.Context) {
 
 // LFSUnlock forcibly unlocks an LFS lock
 func LFSUnlock(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "lfs_unlock", otelattr.Bool("lfs_server_enabled", setting.LFS.StartServer))
+	defer span.End()
+
 	if !setting.LFS.StartServer {
+		span.Refuse("lfs_disabled")
 		ctx.NotFound(nil)
 		return
 	}
-	_, err := git_model.DeleteLFSLockByID(ctx, ctx.PathParamInt64("lid"), ctx.Repo.Repository, ctx.Doer, true)
+	lockID := ctx.PathParamInt64("lid")
+	span.Span.SetAttributes(otelattr.Int64("lfs_lock_id", lockID))
+	_, err := git_model.DeleteLFSLockByID(ctx, lockID, ctx.Repo.Repository, ctx.Doer, true)
 	if err != nil {
 		ctx.ServerError("LFSUnlock", err)
 		return
@@ -228,6 +253,9 @@ func LFSUnlock(ctx *context.Context) {
 
 // LFSFileGet serves a single LFS file
 func LFSFileGet(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_lfs_file")
+	defer span.End()
+
 	if !setting.LFS.StartServer {
 		ctx.NotFound(nil)
 		return
@@ -316,13 +344,19 @@ func LFSFileGet(ctx *context.Context) {
 
 // LFSDelete disassociates the provided oid from the repository and if the lfs file is no longer associated with any repositories - deletes it
 func LFSDelete(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "lfs_delete", otelattr.Bool("lfs_server_enabled", setting.LFS.StartServer))
+	defer span.End()
+
 	if !setting.LFS.StartServer {
+		span.Refuse("lfs_disabled")
 		ctx.NotFound(nil)
 		return
 	}
 	oid := ctx.PathParam("oid")
+	span.Span.SetAttributes(otelattr.String("lfs_oid", oid))
 	p := lfs.Pointer{Oid: oid}
 	if !p.IsValid() {
+		span.Refuse("invalid_oid")
 		ctx.NotFound(nil)
 		return
 	}
@@ -334,6 +368,9 @@ func LFSDelete(ctx *context.Context) {
 	}
 	// FIXME: Warning: the LFS store is not locked - and can't be locked - there could be a race condition here
 	// Please note a similar condition happens in models/repo.go DeleteRepository
+	refsLeft, err := db.GetEngine(ctx).Where("oid = ?", oid).Count(new(git_model.LFSMetaObject))
+	span.Fail(err)
+	span.Span.SetAttributes(otelattr.Int64("lfs_oid_refs_after", refsLeft), otelattr.Bool("lfs_content_deleted", count == 0))
 	if count == 0 {
 		oidPath := path.Join(oid[0:2], oid[2:4], oid[4:])
 		err = storage.LFS.Delete(oidPath)
@@ -347,6 +384,9 @@ func LFSDelete(ctx *context.Context) {
 
 // LFSFileFind guesses a sha for the provided oid (or uses the provided sha) and then finds the commits that contain this sha
 func LFSFileFind(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_lfs_find")
+	defer span.End()
+
 	if !setting.LFS.StartServer {
 		ctx.NotFound(nil)
 		return
@@ -387,6 +427,9 @@ func LFSFileFind(ctx *context.Context) {
 
 // LFSPointerFiles will search the repository for pointer files and report which are missing LFS files in the content store
 func LFSPointerFiles(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_lfs_pointers")
+	defer span.End()
+
 	if !setting.LFS.StartServer {
 		ctx.NotFound(nil)
 		return
@@ -496,11 +539,16 @@ func LFSPointerFiles(ctx *context.Context) {
 
 // LFSAutoAssociate auto associates accessible lfs files
 func LFSAutoAssociate(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "lfs_associate", otelattr.Bool("lfs_server_enabled", setting.LFS.StartServer))
+	defer span.End()
+
 	if !setting.LFS.StartServer {
+		span.Refuse("lfs_disabled")
 		ctx.NotFound(nil)
 		return
 	}
 	oids := ctx.FormStrings("oid")
+	span.Span.SetAttributes(otelattr.Int("lfs_oids_requested", len(oids)))
 	metas := make([]*git_model.LFSMetaObject, len(oids))
 	for i, oid := range oids {
 		idx := strings.IndexRune(oid, ' ')

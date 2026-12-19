@@ -18,9 +18,13 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -29,6 +33,9 @@ const (
 
 // Tags render the page to protect tags
 func ProtectedTags(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_tags")
+	defer span.End()
+
 	if setTagsContext(ctx) != nil {
 		return
 	}
@@ -38,6 +45,9 @@ func ProtectedTags(ctx *context.Context) {
 
 // NewProtectedTagPost handles creation of a protect tag
 func NewProtectedTagPost(ctx *context.Context) {
+	span := startProtectionWrite(ctx, "tag_rule_add")
+	defer span.End()
+
 	if setTagsContext(ctx) != nil {
 		return
 	}
@@ -54,7 +64,7 @@ func NewProtectedTagPost(ctx *context.Context) {
 		RepoID:      repo.ID,
 		NamePattern: strings.TrimSpace(form.NamePattern),
 	}
-
+	span.Span.SetAttributes(attribute.String("protected_tag_pattern_requested", pt.NamePattern))
 	if strings.TrimSpace(form.AllowlistUsers) != "" {
 		pt.AllowlistUserIDs, _ = base.StringsToInt64s(strings.Split(form.AllowlistUsers, ","))
 	}
@@ -66,7 +76,7 @@ func NewProtectedTagPost(ctx *context.Context) {
 		ctx.ServerError("InsertProtectedTag", err)
 		return
 	}
-
+	logTagRuleStored(ctx, span, pt.ID)
 	audit.Record(ctx, audit_model.RepositoryTagProtectionAdd, ctx.Repo.Repository, "pattern", pt.NamePattern)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
@@ -75,6 +85,9 @@ func NewProtectedTagPost(ctx *context.Context) {
 
 // EditProtectedTag render the page to edit a protect tag
 func EditProtectedTag(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_tag_rule")
+	defer span.End()
+
 	if setTagsContext(ctx) != nil {
 		return
 	}
@@ -95,6 +108,9 @@ func EditProtectedTag(ctx *context.Context) {
 
 // EditProtectedTagPost handles creation of a protect tag
 func EditProtectedTagPost(ctx *context.Context) {
+	span := startProtectionWrite(ctx, "tag_rule_edit")
+	defer span.End()
+
 	if setTagsContext(ctx) != nil {
 		return
 	}
@@ -114,6 +130,7 @@ func EditProtectedTagPost(ctx *context.Context) {
 	form := web.GetForm[*forms.ProtectTagForm](ctx)
 
 	pt.NamePattern = strings.TrimSpace(form.NamePattern)
+	span.Span.SetAttributes(attribute.String("protected_tag_pattern_requested", pt.NamePattern))
 	pt.AllowlistUserIDs, _ = base.StringsToInt64s(strings.Split(form.AllowlistUsers, ","))
 	pt.AllowlistTeamIDs, _ = base.StringsToInt64s(strings.Split(form.AllowlistTeams, ","))
 
@@ -121,7 +138,7 @@ func EditProtectedTagPost(ctx *context.Context) {
 		ctx.ServerError("UpdateProtectedTag", err)
 		return
 	}
-
+	logTagRuleStored(ctx, span, pt.ID)
 	audit.Record(ctx, audit_model.RepositoryTagProtectionUpdate, ctx.Repo.Repository, "pattern", pt.NamePattern)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
@@ -130,6 +147,9 @@ func EditProtectedTagPost(ctx *context.Context) {
 
 // DeleteProtectedTagPost handles deletion of a protected tag
 func DeleteProtectedTagPost(ctx *context.Context) {
+	span := startProtectionWrite(ctx, "tag_rule_delete")
+	defer span.End()
+
 	pt := selectProtectedTagByContext(ctx)
 	if pt == nil {
 		return
@@ -139,7 +159,7 @@ func DeleteProtectedTagPost(ctx *context.Context) {
 		ctx.ServerError("DeleteProtectedTag", err)
 		return
 	}
-
+	logTagRuleStored(ctx, span, pt.ID)
 	audit.Record(ctx, audit_model.RepositoryTagProtectionRemove, ctx.Repo.Repository, "pattern", pt.NamePattern)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
@@ -187,7 +207,11 @@ func selectProtectedTagByContext(ctx *context.Context) *git_model.ProtectedTag {
 		ctx.ServerError("GetProtectedTagByID", err)
 		return nil
 	}
-
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.Int64("protected_tag_id", id))
+	if tag != nil {
+		span.SetAttributes(attribute.Int64("protected_tag_repo_id", tag.RepoID))
+	}
 	if tag != nil && tag.RepoID == ctx.Repo.Repository.ID {
 		return tag
 	}

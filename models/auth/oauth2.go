@@ -22,6 +22,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
 	"xorm.io/builder"
@@ -101,7 +103,11 @@ func BuiltinApplications() map[string]*BuiltinOAuth2Application {
 	return m
 }
 
-func Init(ctx context.Context) error {
+func Init(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_builtin_apps_sync", trace.WithAttributes(
+		attribute.StringSlice("oauth2_builtin_apps_configured", setting.OAuth2.DefaultApplications),
+	))
+	defer func() { endSpan(span, err) }()
 	builtinApps := BuiltinApplications()
 	var builtinAllClientIDs []string
 	for clientID := range builtinApps {
@@ -154,6 +160,16 @@ func Init(ctx context.Context) error {
 		}
 	}
 
+	registeredAfter, err := db.GetEngine(ctx).In("client_id", builtinAllClientIDs).Count(new(OAuth2Application))
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("oauth2_builtin_apps_before", int64(len(registeredApps))),
+		attribute.Int64("oauth2_builtin_apps_added", int64(len(clientIDsToAdd))),
+		attribute.Int64("oauth2_builtin_apps_deleted", int64(len(clientIDsToDelete))),
+		attribute.Int64("oauth2_builtin_apps_after", registeredAfter),
+	)
 	return nil
 }
 
@@ -212,7 +228,12 @@ const lowerBase32Chars = "abcdefghijklmnopqrstuvwxyz234567"
 var base32Lower = base32.NewEncoding(lowerBase32Chars).WithPadding(base32.NoPadding)
 
 // GenerateClientSecret will generate the client secret and returns the plaintext and saves the hash at the database
-func (app *OAuth2Application) GenerateClientSecret(ctx context.Context) (string, error) {
+func (app *OAuth2Application) GenerateClientSecret(ctx context.Context) (_ string, err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_app_secret_generate", trace.WithAttributes(
+		attribute.Int64("oauth2_app_id", app.ID),
+		attribute.Int64("oauth2_app_owner_id", app.UID),
+	))
+	defer func() { endSpan(span, err) }()
 	rBytes := util.CryptoRandomBytes(32)
 	// Add a prefix to the base32, this is in order to make it easier
 	// for code scanners to grab sensitive tokens.
@@ -223,9 +244,19 @@ func (app *OAuth2Application) GenerateClientSecret(ctx context.Context) (string,
 		return "", err
 	}
 	app.ClientSecret = string(hashedSecret)
-	if _, err := db.GetEngine(ctx).ID(app.ID).Cols("client_secret").Update(app); err != nil {
+	rows, err := db.GetEngine(ctx).ID(app.ID).Cols("client_secret").Update(app)
+	if err != nil {
 		return "", err
 	}
+	stored, err := GetOAuth2ApplicationByID(ctx, app.ID)
+	if err != nil {
+		return "", err
+	}
+	span.SetAttributes(
+		attribute.Int64("rows_updated", rows),
+		attribute.Int64("client_secret_length", int64(len(clientSecret))),
+		attribute.Bool("client_secret_stored_matches", bcrypt.CompareHashAndPassword([]byte(stored.ClientSecret), []byte(clientSecret)) == nil),
+	)
 	return clientSecret, nil
 }
 
@@ -246,16 +277,30 @@ func (app *OAuth2Application) GetGrantByUserID(ctx context.Context, userID int64
 }
 
 // CreateGrant generates a grant for a user
-func (app *OAuth2Application) CreateGrant(ctx context.Context, userID int64, scope string) (*OAuth2Grant, error) {
+func (app *OAuth2Application) CreateGrant(ctx context.Context, userID int64, scope string) (_ *OAuth2Grant, err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_grant_create", trace.WithAttributes(
+		attribute.Int64("oauth2_app_id", app.ID),
+		attribute.Int64("user_id", userID),
+		attribute.String("oauth2_scope_requested", scope),
+	))
+	defer func() { endSpan(span, err) }()
 	grant := &OAuth2Grant{
 		ApplicationID: app.ID,
 		UserID:        userID,
 		Scope:         scope,
 	}
-	err := db.Insert(ctx, grant)
+	err = db.Insert(ctx, grant)
 	if err != nil {
 		return nil, err
 	}
+	grants, err := db.GetEngine(ctx).Where(builder.Eq{"application_id": app.ID, "user_id": userID}).Count(new(OAuth2Grant))
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(
+		attribute.Int64("oauth2_grant_id", grant.ID),
+		attribute.Int64("oauth2_grants_of_user_app", grants),
+	)
 	return grant, nil
 }
 
@@ -292,7 +337,13 @@ type CreateOAuth2ApplicationOptions struct {
 }
 
 // CreateOAuth2Application inserts a new oauth2 application
-func CreateOAuth2Application(ctx context.Context, opts CreateOAuth2ApplicationOptions) (*OAuth2Application, error) {
+func CreateOAuth2Application(ctx context.Context, opts CreateOAuth2ApplicationOptions) (_ *OAuth2Application, err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_app_create", trace.WithAttributes(
+		attribute.Int64("user_id", opts.UserID),
+		attribute.Bool("oauth2_confidential_client", opts.ConfidentialClient),
+		attribute.Int64("oauth2_redirect_uri_count", int64(len(opts.RedirectURIs))),
+	))
+	defer func() { endSpan(span, err) }()
 	clientID := uuid.New().String()
 	app := &OAuth2Application{
 		UID:                        opts.UserID,
@@ -305,6 +356,7 @@ func CreateOAuth2Application(ctx context.Context, opts CreateOAuth2ApplicationOp
 	if err := db.Insert(ctx, app); err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int64("oauth2_app_id", app.ID))
 	return app, nil
 }
 
@@ -319,17 +371,34 @@ type UpdateOAuth2ApplicationOptions struct {
 }
 
 // UpdateOAuth2Application updates an oauth2 application
-func UpdateOAuth2Application(ctx context.Context, opts UpdateOAuth2ApplicationOptions) (*OAuth2Application, error) {
+func UpdateOAuth2Application(ctx context.Context, opts UpdateOAuth2ApplicationOptions) (_ *OAuth2Application, err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_app_update", trace.WithAttributes(
+		attribute.Int64("oauth2_app_id", opts.ID),
+		attribute.Int64("user_id", opts.UserID),
+		attribute.Bool("oauth2_confidential_client", opts.ConfidentialClient),
+		attribute.Int64("oauth2_redirect_uri_count", int64(len(opts.RedirectURIs))),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err)) // a refusal of the client's input is no error of ours
+	}()
 	return db.WithTx2(ctx, func(ctx context.Context) (*OAuth2Application, error) {
 		app, err := GetOAuth2ApplicationByID(ctx, opts.ID)
 		if err != nil {
 			return nil, err
 		}
+		_, builtin := BuiltinApplications()[app.ClientID]
+		span.SetAttributes(
+			attribute.Int64("oauth2_app_owner_id", app.UID),
+			attribute.Bool("oauth2_app_builtin", builtin),
+		)
 		if app.UID != opts.UserID {
+			outcome = "refused_not_owner"
 			return nil, errors.New("UID mismatch")
 		}
-		builtinApps := BuiltinApplications()
-		if _, builtin := builtinApps[app.ClientID]; builtin {
+		if builtin {
+			outcome = "refused_builtin"
 			return nil, fmt.Errorf("failed to edit OAuth2 application: application is locked: %s", app.ClientID)
 		}
 
@@ -341,6 +410,14 @@ func UpdateOAuth2Application(ctx context.Context, opts UpdateOAuth2ApplicationOp
 		if err = updateOAuth2Application(ctx, app); err != nil {
 			return nil, err
 		}
+		if stored, err := GetOAuth2ApplicationByID(ctx, opts.ID); err == nil {
+			span.SetAttributes(
+				attribute.Int64("oauth2_redirect_uri_count_after", int64(len(stored.RedirectURIs))),
+				attribute.Bool("oauth2_confidential_client_after", stored.ConfidentialClient),
+				attribute.Bool("client_secret_kept", stored.ClientSecret == app.ClientSecret),
+			)
+		}
+		outcome = "updated"
 		app.ClientSecret = ""
 
 		return app, nil
@@ -384,18 +461,55 @@ func deleteOAuth2Application(ctx context.Context, id, userid int64) error {
 }
 
 // DeleteOAuth2Application deletes the application with the given id and the grants and auth codes related to it. It checks if the userid was the creator of the app.
-func DeleteOAuth2Application(ctx context.Context, id, userid int64) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func DeleteOAuth2Application(ctx context.Context, id, userid int64) (err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_app_delete", trace.WithAttributes(
+		attribute.Int64("oauth2_app_id", id),
+		attribute.Int64("user_id", userid),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_not_found", nil, err))
+	}()
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		app, err := GetOAuth2ApplicationByID(ctx, id)
+		if err != nil {
+			if IsErrOAuthApplicationNotFound(err) {
+				outcome = "refused_not_found"
+			}
+			return err
+		}
+		_, builtin := BuiltinApplications()[app.ClientID]
+		span.SetAttributes(
+			attribute.Int64("oauth2_app_owner_id", app.UID),
+			attribute.Bool("oauth2_app_builtin", builtin),
+		)
+		if builtin {
+			outcome = "refused_builtin"
+			return fmt.Errorf("failed to delete OAuth2 application: application is locked: %s", app.ClientID)
+		}
+		if err := deleteOAuth2Application(ctx, id, userid); err != nil {
+			if IsErrOAuthApplicationNotFound(err) {
+				outcome = "refused_not_found"
+			}
+			return err
+		}
+		appsLeft, err := db.GetEngine(ctx).ID(id).Count(new(OAuth2Application))
 		if err != nil {
 			return err
 		}
-		builtinApps := BuiltinApplications()
-		if _, builtin := builtinApps[app.ClientID]; builtin {
-			return fmt.Errorf("failed to delete OAuth2 application: application is locked: %s", app.ClientID)
+		grantsLeft, err := db.GetEngine(ctx).Where("application_id = ?", id).Count(new(OAuth2Grant))
+		if err != nil {
+			return err
 		}
-		return deleteOAuth2Application(ctx, id, userid)
+		span.SetAttributes(
+			attribute.Int64("oauth2_app_rows_left", appsLeft),
+			attribute.Int64("oauth2_grant_rows_left", grantsLeft),
+		)
+		outcome = "deleted"
+		return nil
 	})
+	return err
 }
 
 //////////////////////////////////////////////////////
@@ -441,14 +555,33 @@ func (code *OAuth2AuthorizationCode) GenerateRedirectURI(state string) (*url.URL
 }
 
 // Invalidate deletes the auth code from the database to invalidate this code
-func (code *OAuth2AuthorizationCode) Invalidate(ctx context.Context) error {
+func (code *OAuth2AuthorizationCode) Invalidate(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_code_redeem", trace.WithAttributes(
+		attribute.Int64("oauth2_code_id", code.ID),
+		attribute.Int64("oauth2_grant_id", code.GrantID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_already_redeemed", nil, err))
+	}()
 	affected, err := db.GetEngine(ctx).ID(code.ID).NoAutoCondition().Delete(code)
 	if err != nil {
 		return err
 	}
+	left, err := db.GetEngine(ctx).ID(code.ID).NoAutoCondition().Count(new(OAuth2AuthorizationCode))
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", affected),
+		attribute.Int64("oauth2_code_rows_left", left),
+	)
 	if affected == 0 {
+		outcome = "refused_already_redeemed"
 		return ErrOAuth2AuthorizationCodeInvalidated
 	}
+	outcome = "redeemed"
 	return nil
 }
 
@@ -526,7 +659,15 @@ func (grant *OAuth2Grant) GenerateNewAuthorizationCode(ctx context.Context, redi
 	// for code scanners to grab sensitive tokens.
 	codeSecret := "gta_" + base32Lower.EncodeToString(rBytes)
 
-	validUntil := time.Now().Add(oauth2AuthorizationCodeValidity)
+	ctx, span := tracer.Start(ctx, "oauth2_code_create", trace.WithAttributes(
+		attribute.Int64("oauth2_grant_id", grant.ID),
+		attribute.Int64("user_id", grant.UserID),
+		attribute.String("code_challenge_method", codeChallengeMethod),
+		attribute.Int64("code_challenge_length", int64(len(codeChallenge))),
+	))
+	defer func() { endSpan(span, err) }()
+	now := time.Now()
+	validUntil := now.Add(oauth2AuthorizationCodeValidity)
 	code = &OAuth2AuthorizationCode{
 		Grant:               grant,
 		GrantID:             grant.ID,
@@ -539,11 +680,26 @@ func (grant *OAuth2Grant) GenerateNewAuthorizationCode(ctx context.Context, redi
 	if err := db.Insert(ctx, code); err != nil {
 		return nil, err
 	}
+	span.SetAttributes(
+		attribute.Int64("oauth2_code_id", code.ID),
+		attribute.Int64("oauth2_code_length", int64(len(code.Code))),
+		attribute.Int64("oauth2_code_valid_seconds", int64(code.ValidUntil)-now.Unix()),
+	)
 	return code, nil
 }
 
 // IncreaseCounter increases the counter and updates the grant
-func (grant *OAuth2Grant) IncreaseCounter(ctx context.Context) error {
+func (grant *OAuth2Grant) IncreaseCounter(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_grant_counter_increase", trace.WithAttributes(
+		attribute.Int64("oauth2_grant_id", grant.ID),
+		attribute.Int64("user_id", grant.UserID),
+		attribute.Int64("oauth2_grant_counter_before", grant.Counter),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_stale", nil, err))
+	}()
 	affected, err := db.GetEngine(ctx).
 		Where("id = ?", grant.ID).
 		And("counter = ?", grant.Counter).
@@ -552,10 +708,20 @@ func (grant *OAuth2Grant) IncreaseCounter(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	stored, err := GetOAuth2GrantByID(ctx, grant.ID)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("rows_updated", affected))
+	if stored != nil {
+		span.SetAttributes(attribute.Int64("oauth2_grant_counter_after", stored.Counter))
+	}
 	if affected == 0 {
+		outcome = "refused_stale"
 		return ErrOAuth2GrantStaleCounter
 	}
 	grant.Counter++
+	outcome = "increased"
 	return nil
 }
 
@@ -574,9 +740,22 @@ func (grant *OAuth2Grant) SetNonce(ctx context.Context, nonce string) error {
 	return nil
 }
 
-func UpdateGrantScope(ctx context.Context, grant *OAuth2Grant, newScope string) error {
+func UpdateGrantScope(ctx context.Context, grant *OAuth2Grant, newScope string) (err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_grant_scope_update", trace.WithAttributes(
+		attribute.Int64("oauth2_grant_id", grant.ID),
+		attribute.Int64("user_id", grant.UserID),
+		attribute.String("oauth2_scope_before", grant.Scope),
+		attribute.String("oauth2_scope_requested", newScope),
+	))
+	defer func() { endSpan(span, err) }()
 	grant.Scope = newScope
-	_, err := db.GetEngine(ctx).ID(grant.ID).Cols("scope").Update(grant)
+	if _, err = db.GetEngine(ctx).ID(grant.ID).Cols("scope").Update(grant); err != nil {
+		return err
+	}
+	stored, err := GetOAuth2GrantByID(ctx, grant.ID)
+	if stored != nil {
+		span.SetAttributes(attribute.String("oauth2_scope_after", stored.Scope))
+	}
 	return err
 }
 
@@ -620,8 +799,28 @@ func GetOAuth2GrantsByUserID(ctx context.Context, uid int64) ([]*OAuth2Grant, er
 }
 
 // RevokeOAuth2Grant deletes the grant with grantID and userID
-func RevokeOAuth2Grant(ctx context.Context, grantID, userID int64) error {
-	_, err := db.GetEngine(ctx).Where(builder.Eq{"id": grantID, "user_id": userID}).Delete(&OAuth2Grant{})
+func RevokeOAuth2Grant(ctx context.Context, grantID, userID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "oauth2_grant_revoke", trace.WithAttributes(
+		attribute.Int64("oauth2_grant_id", grantID),
+		attribute.Int64("user_id", userID),
+	))
+	defer func() { endSpan(span, err) }()
+	before, err := GetOAuth2GrantByID(ctx, grantID)
+	if err != nil {
+		return err
+	}
+	if before != nil {
+		span.SetAttributes(attribute.Int64("oauth2_grant_owner_id", before.UserID))
+	}
+	rows, err := db.GetEngine(ctx).Where(builder.Eq{"id": grantID, "user_id": userID}).Delete(&OAuth2Grant{})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).ID(grantID).Count(new(OAuth2Grant))
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", rows),
+		attribute.Int64("oauth2_grant_rows_left", left),
+	)
 	return err
 }
 

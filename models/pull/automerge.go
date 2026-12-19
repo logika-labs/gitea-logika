@@ -11,6 +11,9 @@ import (
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // AutoMerge represents a pull request scheduled for merging when checks succeed
@@ -87,6 +90,17 @@ func GetScheduledMergePullIDsSince(ctx context.Context, since timeutil.TimeStamp
 	return pullIDs, err
 }
 
-func DeleteScheduledAutoMerge(ctx context.Context, pullID int64) (int64, error) {
-	return db.GetEngine(ctx).Where("pull_id = ?", pullID).Delete(&AutoMerge{})
+func DeleteScheduledAutoMerge(ctx context.Context, pullID int64) (deleted int64, err error) {
+	ctx, span := tracer.Start(ctx, "pull_auto_merge_record_delete", trace.WithAttributes(attribute.Int64("pull_id", pullID)))
+	defer func() { endSpan(span, err) }()
+
+	if deleted, err = db.GetEngine(ctx).Where("pull_id = ?", pullID).Delete(&AutoMerge{}); err != nil {
+		return 0, err
+	}
+	left, err := db.GetEngine(ctx).Table("pull_auto_merge").Where("pull_id = ?", pullID).Count()
+	if err != nil {
+		return 0, err
+	}
+	span.SetAttributes(attribute.Int64("auto_merges_deleted", deleted), attribute.Int64("scheduled_auto_merges_after", left))
+	return deleted, nil
 }

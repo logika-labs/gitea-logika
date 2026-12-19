@@ -17,6 +17,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -219,18 +221,57 @@ type ReactionOptions struct {
 }
 
 // CreateReaction creates reaction for issue or comment.
-func CreateReaction(ctx context.Context, opts *ReactionOptions) (*Reaction, error) {
+func CreateReaction(ctx context.Context, opts *ReactionOptions) (_ *Reaction, err error) {
+	ctx, span := tracer.Start(ctx, "reaction_create", trace.WithAttributes(
+		attribute.Int64("issue_id", opts.IssueID),
+		attribute.Int64("comment_id", opts.CommentID),
+		attribute.Int64("actor_id", opts.DoerID),
+		attribute.String("reaction_type", opts.Type),
+		attribute.StringSlice("reactions_allowed", setting.UI.Reactions),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	if !setting.UI.ReactionsLookup.Contains(opts.Type) {
+		outcome = "refused_forbidden_type"
 		return nil, ErrForbiddenIssueReaction{opts.Type}
 	}
 
 	return db.WithTx2(ctx, func(ctx context.Context) (*Reaction, error) {
-		return createReaction(ctx, opts)
+		sameBefore, err := countRows(ctx, "reaction", "issue_id = ? AND comment_id = ? AND type = ? AND user_id = ? AND original_author_id = 0",
+			opts.IssueID, max(opts.CommentID, 0), opts.Type, opts.DoerID)
+		if err != nil {
+			return nil, err
+		}
+		span.SetAttributes(attribute.Int64("reactions_same_before", sameBefore))
+		reaction, err := createReaction(ctx, opts)
+		if IsErrReactionAlreadyExist(err) {
+			outcome = "refused_already_exists"
+		}
+		if err != nil {
+			return reaction, err
+		}
+		sameAfter, err := countRows(ctx, "reaction", "issue_id = ? AND comment_id = ? AND type = ? AND user_id = ? AND original_author_id = 0",
+			opts.IssueID, max(opts.CommentID, 0), opts.Type, opts.DoerID)
+		if err != nil {
+			return nil, err
+		}
+		span.SetAttributes(attribute.Int64("reactions_same_after", sameAfter))
+		return reaction, nil
 	})
 }
 
 // DeleteReaction deletes reaction for issue or comment.
-func DeleteReaction(ctx context.Context, opts *ReactionOptions) error {
+func DeleteReaction(ctx context.Context, opts *ReactionOptions) (err error) {
+	ctx, span := tracer.Start(ctx, "reaction_delete", trace.WithAttributes(
+		attribute.Int64("issue_id", opts.IssueID),
+		attribute.Int64("comment_id", opts.CommentID),
+		attribute.Int64("actor_id", opts.DoerID),
+		attribute.String("reaction_type", opts.Type),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	reaction := &Reaction{
 		Type:      opts.Type,
 		UserID:    opts.DoerID,
@@ -244,7 +285,8 @@ func DeleteReaction(ctx context.Context, opts *ReactionOptions) error {
 		sess.MustCols("comment_id")
 	}
 
-	_, err := sess.Delete(reaction)
+	deleted, err := sess.Delete(reaction)
+	span.SetAttributes(attribute.Int64("reactions_deleted", deleted))
 	return err
 }
 

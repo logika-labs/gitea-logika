@@ -18,6 +18,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetSingleCommit get a commit via sha
@@ -62,6 +64,8 @@ func GetSingleCommit(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetSingleCommit"))
+	defer span.End()
 
 	sha := ctx.PathParam("sha")
 	if !git.IsValidRefPattern(sha) {
@@ -158,6 +162,8 @@ func GetAllCommits(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "409":
 	//     "$ref": "#/responses/EmptyRepository"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.GetAllCommits"))
+	defer span.End()
 
 	since := ctx.FormString("since")
 	until := ctx.FormString("until")
@@ -192,6 +198,8 @@ func GetAllCommits(ctx *context.APIContext) {
 	if listOptions.PageSize > setting.Git.CommitsRangeSize {
 		listOptions.PageSize = setting.Git.CommitsRangeSize
 	}
+	logListPage(ctx, span, listOptions)
+	span.LogAPIAttrs(attribute.Int64("list_max_page_size", int64(min(setting.API.MaxResponseItems, setting.Git.CommitsRangeSize))))
 
 	sha := ctx.FormString("sha")
 	path := ctx.FormString("path")
@@ -295,6 +303,16 @@ func GetAllCommits(ctx *context.APIContext) {
 		}
 	}
 
+	outsideWindow := 0
+	sinceTime, _ := time.Parse(time.RFC3339, since)
+	untilTime, _ := time.Parse(time.RFC3339, until)
+	for _, c := range commits {
+		if (since != "" && c.Committer.When.Before(sinceTime)) || (until != "" && c.Committer.When.After(untilTime)) {
+			outsideWindow++
+		}
+	}
+	logListResult(span, len(commits), commitsCountTotal, outsideWindow)
+
 	pageCount := int(math.Ceil(float64(commitsCountTotal) / float64(listOptions.PageSize)))
 	userCache := make(map[string]*user_model.User)
 	apiCommits := make([]*api.Commit, len(commits))
@@ -356,6 +374,9 @@ func DownloadCommitDiffOrPatch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/string"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.DownloadCommitDiffOrPatch"))
+	defer span.End()
+
 	sha := ctx.PathParam("sha")
 	diffType := git.RawDiffType(ctx.PathParam("diffType"))
 
@@ -397,6 +418,8 @@ func GetCommitPullRequest(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PullRequest"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetCommitPullRequest"))
+	defer span.End()
 
 	pr, err := issues_model.GetPullRequestByMergedCommit(ctx, ctx.Repo.Repository.ID, ctx.PathParam("sha"))
 	if err != nil {

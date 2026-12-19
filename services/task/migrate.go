@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	admin_model "gitea.dev/models/admin"
@@ -24,7 +25,43 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/services/migrations"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+// logMigrateTaskEnd logs on task_run how the task ended and, read back from the database, what it left
+func logMigrateTaskEnd(ctx context.Context, t *admin_model.Task, outcome string, err error) {
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.String("outcome", outcome), attribute.Int64("migrate_task_status_after", int64(t.Status)))
+	if outcome == "failed" && err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	if stored, getErr := admin_model.GetMigratingTask(ctx, t.RepoID); getErr == nil {
+		span.SetAttributes(attribute.Int64("migrate_task_status_stored", int64(stored.Status)))
+		if conf, confErr := stored.MigrateConfig(); confErr == nil {
+			span.SetAttributes(attribute.Int64("migrate_secrets_stored", countStoredSecrets(conf)))
+		}
+	}
+	if repo, getErr := repo_model.GetRepositoryByID(ctx, t.RepoID); getErr == nil {
+		span.SetAttributes(attribute.Int64("repo_status", int64(repo.Status)))
+	}
+}
+
+// countStoredSecrets counts the credentials, clear or encrypted, a stored migration config still holds
+func countStoredSecrets(conf *migration.MigrateOptions) (n int64) {
+	for _, v := range []string{conf.AuthPassword, conf.AuthToken, conf.AWSSecretAccessKey, conf.AuthPasswordEncrypted, conf.AuthTokenEncrypted, conf.CloneAddrEncrypted, conf.AWSSecretAccessKeyEncrypted} {
+		if v != "" {
+			n++
+		}
+	}
+	if util.SanitizeCredentialURLs(conf.CloneAddr) != conf.CloneAddr {
+		n++
+	}
+	return n
+}
 
 func handleCreateError(owner *user_model.User, err error) error {
 	var (
@@ -46,6 +83,8 @@ func handleCreateError(owner *user_model.User, err error) error {
 }
 
 func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
+	outcome := "done"
+	var statusCancelled atomic.Bool
 	defer func(ctx context.Context) {
 		if e := recover(); e != nil {
 			err = fmt.Errorf("PANIC whilst trying to do migrate task: %v", e)
@@ -55,6 +94,7 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 			err = admin_model.FinishMigrateTask(ctx, t)
 			if err == nil {
 				notify_service.MigrateRepository(ctx, t.Doer, t.Owner, t.Repo)
+				logMigrateTaskEnd(ctx, t, outcome, nil)
 				return
 			}
 
@@ -69,9 +109,16 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 		if err := t.UpdateCols(ctx, "status", "message", "end_time"); err != nil {
 			log.Error("Task UpdateCols failed: %v", err)
 		}
+		if outcome == "done" {
+			outcome = "failed"
+			if statusCancelled.Load() {
+				outcome = "cancelled"
+			}
+		}
+		logMigrateTaskEnd(ctx, t, outcome, err)
 
 		// then, do not delete the repository, otherwise the users won't be able to see the last error
-	}(graceful.GetManager().ShutdownContext()) // even if the parent ctx is canceled, this defer-function still needs to update the task record in database
+	}(trace.ContextWithSpan(graceful.GetManager().ShutdownContext(), trace.SpanFromContext(ctx))) // even if the parent ctx is canceled, this defer-function still needs to update the task record in database
 
 	if err = t.LoadRepo(ctx); err != nil {
 		return err
@@ -79,6 +126,7 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 
 	// if repository is ready, then just finish the task
 	if t.Repo.Status == repo_model.RepositoryReady {
+		outcome = "skipped_ready"
 		return nil
 	}
 
@@ -98,7 +146,7 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 	opts.MigrateToRepoID = t.RepoID
 
 	pm := process.GetManager()
-	ctx, cancel, finished := pm.AddContext(graceful.GetManager().ShutdownContext(), fmt.Sprintf("MigrateTask: %s/%s", t.Owner.Name, opts.RepoName))
+	ctx, cancel, finished := pm.AddContext(trace.ContextWithSpan(graceful.GetManager().ShutdownContext(), trace.SpanFromContext(ctx)), fmt.Sprintf("MigrateTask: %s/%s", t.Owner.Name, opts.RepoName))
 	defer finished()
 
 	t.StartTime = timeutil.TimeStampNow()
@@ -117,6 +165,7 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 			}
 			task, _ := admin_model.GetMigratingTask(ctx, t.RepoID)
 			if task != nil && task.Status != structs.TaskStatusRunning {
+				statusCancelled.Store(true)
 				log.Debug("MigrateTask[%d] by DoerID[%d] to RepoID[%d] for OwnerID[%d] is canceled due to status is not 'running'", t.ID, t.DoerID, t.RepoID, t.OwnerID)
 				cancel()
 				return
@@ -146,6 +195,7 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 	// remoteAddr may contain credentials, so we sanitize it
 	err = util.SanitizeErrorCredentialURLs(err)
 	if migrations.IsAuthenticationError(err) {
+		outcome = "refused_remote_auth"
 		return fmt.Errorf("authentication failed: %w", err)
 	}
 	if _, fromGit := gitcmd.ErrorAsStderr(err); fromGit {

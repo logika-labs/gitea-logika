@@ -14,6 +14,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"xorm.io/builder"
 )
 
 // RewriteAllPublicKeys removes any authorized key and rewrite all keys from database again.
@@ -21,12 +23,11 @@ import (
 // outside any session scope independently.
 func RewriteAllPublicKeys(ctx context.Context) error {
 	// Don't rewrite key if internal server
-	if setting.SSH.StartBuiltinServer || !setting.SSH.CreateAuthorizedKeysFile {
-		return nil
-	}
-
-	return asymkey_model.WithSSHOpLocker(func() error {
-		return rewriteAllPublicKeys(ctx)
+	enabled := !setting.SSH.StartBuiltinServer && setting.SSH.CreateAuthorizedKeysFile
+	return rewriteAuthorizedFile(ctx, "authorized_keys", "authorized_keys", enabled, builder.Neq{"type": asymkey_model.KeyTypePrincipal}, func() error {
+		return asymkey_model.WithSSHOpLocker(func() error {
+			return rewriteAllPublicKeys(ctx)
+		})
 	})
 }
 

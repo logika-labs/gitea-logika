@@ -18,8 +18,11 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	shared_user "gitea.dev/routers/web/shared/user"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -229,24 +232,36 @@ func RunnersEdit(ctx *context.Context) {
 }
 
 func RunnersEditPost(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_shared_write",
+		attribute.String("shared_action", "runner_edit"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	rCtx, err := getRunnersCtx(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("getRunnersCtx", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", rCtx.OwnerID), attribute.Int64("scope_repo_id", rCtx.RepoID))
 
 	runnerID := ctx.PathParamInt64("runnerid")
 	ownerID := rCtx.OwnerID
 	repoID := rCtx.RepoID
 	redirectTo := rCtx.RedirectLink
 
+	op.SetWebAttrs(attribute.Int64("item_id", runnerID))
 	runner, err := actions_model.GetRunnerByID(ctx, runnerID)
 	if err != nil {
+		op.Fail(err)
 		log.Warn("RunnerDetailsEditPost.GetRunnerByID failed: %v, url: %s", err, ctx.Req.URL)
 		ctx.ServerError("RunnerDetailsEditPost.GetRunnerByID", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("item_id", runner.ID), attribute.Int64("item_owner_id", runner.OwnerID), attribute.Int64("item_repo_id", runner.RepoID))
 	if !runner.EditableInContext(ownerID, repoID) {
+		op.Outcome("refused_not_in_scope")
 		ctx.NotFound(util.NewPermissionDeniedErrorf("no permission to edit this runner"))
 		return
 	}
@@ -256,12 +271,14 @@ func RunnersEditPost(ctx *context.Context) {
 
 	err = actions_model.UpdateRunner(ctx, runner, "description")
 	if err != nil {
+		op.Fail(err)
 		log.Warn("RunnerDetailsEditPost.UpdateRunner failed: %v, url: %s", err, ctx.Req.URL)
 		ctx.Flash.Warning(ctx.Tr("actions.runners.update_runner_failed"))
 		ctx.Redirect(redirectTo)
 		return
 	}
 
+	op.Outcome("done")
 	log.Debug("RunnerDetailsEditPost success: %s", ctx.Req.URL)
 
 	ctx.Flash.Success(ctx.Tr("actions.runners.update_runner_success"))
@@ -269,38 +286,61 @@ func RunnersEditPost(ctx *context.Context) {
 }
 
 func ResetRunnerRegistrationToken(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_shared_write",
+		attribute.String("shared_action", "runner_token_reset"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	rCtx, err := getRunnersCtx(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("getRunnersCtx", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", rCtx.OwnerID), attribute.Int64("scope_repo_id", rCtx.RepoID))
 
 	ownerID := rCtx.OwnerID
 	repoID := rCtx.RepoID
 	redirectTo := rCtx.RedirectLink
 
-	if _, err := actions_model.NewRunnerToken(ctx, ownerID, repoID); err != nil {
+	token, err := actions_model.NewRunnerToken(ctx, ownerID, repoID)
+	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("ResetRunnerRegistrationToken", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("item_id", token.ID), attribute.Int64("item_owner_id", token.OwnerID), attribute.Int64("item_repo_id", token.RepoID))
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("actions.runners.reset_registration_token_success"))
 	ctx.JSONRedirect(redirectTo)
 }
 
 // RunnerDeletePost response for deleting runner
 func RunnerDeletePost(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_shared_write",
+		attribute.String("shared_action", "runner_delete"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	rCtx, err := getRunnersCtx(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("getRunnersCtx", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", rCtx.OwnerID), attribute.Int64("scope_repo_id", rCtx.RepoID))
 
 	runner := findActionsRunner(ctx, rCtx)
 	if ctx.Written() {
+		op.Outcome("refused_not_found")
 		return
 	}
 
+	op.SetWebAttrs(attribute.Int64("item_id", runner.ID), attribute.Int64("item_owner_id", runner.OwnerID), attribute.Int64("item_repo_id", runner.RepoID))
 	if !runner.EditableInContext(rCtx.OwnerID, rCtx.RepoID) {
+		op.Outcome("refused_not_in_scope")
 		ctx.NotFound(util.NewPermissionDeniedErrorf("no permission to delete this runner"))
 		return
 	}
@@ -309,6 +349,7 @@ func RunnerDeletePost(ctx *context.Context) {
 	failedRedirectTo := rCtx.RedirectLink + url.PathEscape(ctx.PathParam("runnerid"))
 
 	if err := actions_model.DeleteRunner(ctx, runner.ID); err != nil {
+		op.Fail(err)
 		log.Warn("DeleteRunnerPost.UpdateRunner failed: %v, url: %s", err, ctx.Req.URL)
 		ctx.Flash.Warning(ctx.Tr("actions.runners.delete_runner_failed"))
 
@@ -316,6 +357,14 @@ func RunnerDeletePost(ctx *context.Context) {
 		return
 	}
 
+	if _, err := actions_model.GetRunnerByID(ctx, runner.ID); err == nil {
+		op.SetWebAttrs(attribute.Bool("item_exists_after", true))
+	} else if errors.Is(err, util.ErrNotExist) {
+		op.SetWebAttrs(attribute.Bool("item_exists_after", false))
+	} else {
+		op.Error(err)
+	}
+	op.Outcome("done")
 	log.Info("DeleteRunnerPost success: %s", ctx.Req.URL)
 
 	ctx.Flash.Success(ctx.Tr("actions.runners.delete_runner_success"))
@@ -324,24 +373,36 @@ func RunnerDeletePost(ctx *context.Context) {
 }
 
 func RunnerUpdatePost(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_shared_write",
+		attribute.String("shared_action", "runner_update"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	rCtx, err := getRunnersCtx(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("getRunnersCtx", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", rCtx.OwnerID), attribute.Int64("scope_repo_id", rCtx.RepoID))
 
 	runner := findActionsRunner(ctx, rCtx)
 	if ctx.Written() {
+		op.Outcome("refused_not_found")
 		return
 	}
 
+	op.SetWebAttrs(attribute.Int64("item_id", runner.ID), attribute.Int64("item_owner_id", runner.OwnerID), attribute.Int64("item_repo_id", runner.RepoID))
 	if !runner.EditableInContext(rCtx.OwnerID, rCtx.RepoID) {
+		op.Outcome("refused_not_in_scope")
 		ctx.NotFound(util.NewPermissionDeniedErrorf("no permission to edit this runner"))
 		return
 	}
 
 	isDisabled := ctx.FormOptionalBool("disabled")
 	if !isDisabled.Has() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTTPError(http.StatusBadRequest, "missing 'disabled' parameter")
 		return
 	}
@@ -354,12 +415,20 @@ func RunnerUpdatePost(ctx *context.Context) {
 	}
 
 	if err := actions_model.SetRunnerDisabled(ctx, runner, isDisabled.Value()); err != nil {
+		op.Fail(err)
 		log.Warn("RunnerUpdatePost.SetRunnerDisabled failed: %v, url: %s", err, ctx.Req.URL)
 		ctx.Flash.Error(ctx.Tr(failedKey))
 		ctx.JSONRedirect("")
 		return
 	}
 
+	op.SetWebAttrs(attribute.Bool("runner_disabled_requested", isDisabled.Value()))
+	if stored, err := actions_model.GetRunnerByID(ctx, runner.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("runner_disabled_after", stored.IsDisabled))
+	}
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr(successKey))
 	ctx.JSONRedirect("")
 }
@@ -367,13 +436,22 @@ func RunnerUpdatePost(ctx *context.Context) {
 // RunnerBulkActionPost performs a bulk action (delete/disable/enable) on multiple runners.
 // Admin-only: route must be mounted inside the admin runners group; defense-in-depth check below.
 func RunnerBulkActionPost(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_shared_write",
+		attribute.String("shared_action", "runner_bulk"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	rCtx, err := getRunnersCtx(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("getRunnersCtx", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", rCtx.OwnerID), attribute.Int64("scope_repo_id", rCtx.RepoID))
 
 	if !rCtx.IsAdmin {
+		op.Outcome("refused_not_admin_page")
 		ctx.HTTPError(http.StatusForbidden, "bulk actions are admin-only")
 		return
 	}
@@ -381,7 +459,9 @@ func RunnerBulkActionPost(ctx *context.Context) {
 	// So it doesn't do extra permission check to the runner IDs
 	// In the future, if you need to support such operation on non-admin pages, be careful!
 	runnerIDs := ctx.FormStringInt64s("ids")
+	op.SetWebAttrs(attribute.Int64("runners_requested", int64(len(runnerIDs))), attribute.String("runner_bulk_action", ctx.FormString("action")))
 	if len(runnerIDs) == 0 {
+		op.Outcome("refused_form_invalid")
 		ctx.HTTPError(http.StatusBadRequest, "missing runner IDs")
 		return
 	}
@@ -396,12 +476,14 @@ func RunnerBulkActionPost(ctx *context.Context) {
 	case "enable":
 		successKey, failedKey = "actions.runners.enable_runner_success", "actions.runners.enable_runner_failed"
 	default:
+		op.Outcome("refused_form_invalid")
 		ctx.HTTPError(http.StatusBadRequest, "invalid action")
 		return
 	}
 
 	runners, err := db.Find[actions_model.ActionRunner](ctx, &actions_model.FindRunnerOptions{IDs: runnerIDs})
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("FindRunners", err)
 		return
 	}
@@ -426,12 +508,26 @@ func RunnerBulkActionPost(ctx *context.Context) {
 		return nil
 	})
 	if err != nil {
+		op.Fail(err)
 		log.Warn("RunnerBulkActionPost.%s failed: %v, url: %s", action, err, ctx.Req.URL)
 		ctx.Flash.Error(ctx.Tr(failedKey))
 		ctx.JSONRedirect(rCtx.RedirectLink)
 		return
 	}
 
+	op.SetWebAttrs(attribute.Int64("runners_found", int64(len(runners))))
+	if after, err := db.Find[actions_model.ActionRunner](ctx, &actions_model.FindRunnerOptions{IDs: runnerIDs}); err != nil {
+		op.Error(err)
+	} else {
+		var off int64
+		for _, r := range after {
+			if action == "delete" || r.IsDisabled != (action == "disable") {
+				off++
+			}
+		}
+		op.SetWebAttrs(attribute.Int64("runners_not_in_target_state_after", off))
+	}
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr(successKey))
 	ctx.JSONRedirect(rCtx.RedirectLink)
 }

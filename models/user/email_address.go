@@ -18,6 +18,9 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -100,11 +103,29 @@ func (email *EmailAddress) BeforeInsert() {
 	}
 }
 
-func InsertEmailAddress(ctx context.Context, email *EmailAddress) (*EmailAddress, error) {
+func InsertEmailAddress(ctx context.Context, email *EmailAddress) (_ *EmailAddress, err error) {
+	ctx, span := tracer.Start(ctx, "email_add", trace.WithAttributes(
+		attribute.Int64("user_id", email.UID),
+		attribute.Bool("email_is_primary", email.IsPrimary),
+		attribute.Bool("email_activated_requested", email.IsActivated),
+	))
+	defer func() { endSpan(span, err) }()
 	if err := db.Insert(ctx, email); err != nil {
 		return nil, err
 	}
+	primaries, err := countPrimaryEmails(ctx, email.UID)
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(
+		attribute.Int64("email_id", email.ID),
+		attribute.Int64("email_primary_count", primaries),
+	)
 	return email, nil
+}
+
+func countPrimaryEmails(ctx context.Context, uid int64) (int64, error) {
+	return db.GetEngine(ctx).Where(builder.Eq{"uid": uid, "is_primary": true}).Count(new(EmailAddress))
 }
 
 type ErrEmailInvalid string
@@ -232,11 +253,19 @@ func ActivateEmail(ctx context.Context, email *EmailAddress) error {
 	})
 }
 
-func updateActivation(ctx context.Context, email *EmailAddress, activate bool) error {
+func updateActivation(ctx context.Context, email *EmailAddress, activate bool) (err error) {
+	ctx, span := tracer.Start(ctx, "email_activation_update", trace.WithAttributes(
+		attribute.Int64("email_id", email.ID),
+		attribute.Int64("user_id", email.UID),
+		attribute.Bool("email_is_primary", email.IsPrimary),
+		attribute.Bool("email_activated_requested", activate),
+	))
+	defer func() { endSpan(span, err) }()
 	user, err := GetUserByID(ctx, email.UID)
 	if err != nil {
 		return err
 	}
+	randsBefore := user.Rands
 	if user.Rands, err = GetUserSalt(); err != nil {
 		return err
 	}
@@ -244,7 +273,24 @@ func updateActivation(ctx context.Context, email *EmailAddress, activate bool) e
 	if _, err := db.GetEngine(ctx).ID(email.ID).Cols("is_activated").Update(email); err != nil {
 		return err
 	}
-	return UpdateUserCols(ctx, user, "rands")
+	if err = UpdateUserCols(ctx, user, "rands"); err != nil {
+		return err
+	}
+	stored, _, err := db.Get[EmailAddress](ctx, builder.Eq{"id": email.ID})
+	if err != nil {
+		return err
+	}
+	storedUser, _, err := db.Get[User](ctx, builder.Eq{"id": email.UID})
+	if err != nil {
+		return err
+	}
+	if stored != nil {
+		span.SetAttributes(attribute.Bool("email_activated_after", stored.IsActivated))
+	}
+	if storedUser != nil {
+		span.SetAttributes(attribute.Bool("user_codes_reset", storedUser.Rands != randsBefore))
+	}
+	return nil
 }
 
 func MakeActiveEmailPrimary(ctx context.Context, ownerID, emailID int64) error {
@@ -255,7 +301,17 @@ func MakeInactiveEmailPrimary(ctx context.Context, ownerID, emailID int64) error
 	return makeEmailPrimaryInternal(ctx, ownerID, emailID, false)
 }
 
-func makeEmailPrimaryInternal(ctx context.Context, ownerID, emailID int64, isActive bool) error {
+func makeEmailPrimaryInternal(ctx context.Context, ownerID, emailID int64, isActive bool) (err error) {
+	ctx, span := tracer.Start(ctx, "email_primary_change", trace.WithAttributes(
+		attribute.Int64("email_id", emailID),
+		attribute.Int64("user_id", ownerID),
+		attribute.Bool("email_activated_requested", isActive),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err))
+	}()
 	email := &EmailAddress{}
 	if has, err := db.GetEngine(ctx).ID(emailID).
 		Where(builder.Eq{
@@ -265,6 +321,7 @@ func makeEmailPrimaryInternal(ctx context.Context, ownerID, emailID int64, isAct
 		Get(email); err != nil {
 		return err
 	} else if !has {
+		outcome = "refused_not_found"
 		return ErrEmailAddressNotExist{}
 	}
 
@@ -297,6 +354,26 @@ func makeEmailPrimaryInternal(ctx context.Context, ownerID, emailID int64, isAct
 			return err
 		}
 
+		primary, err := GetPrimaryEmailAddressOfUser(ctx, email.UID)
+		if err != nil && !IsErrEmailAddressNotExist(err) {
+			return err
+		}
+		primaries, err := countPrimaryEmails(ctx, email.UID)
+		if err != nil {
+			return err
+		}
+		storedUser, _, err := db.Get[User](ctx, builder.Eq{"id": email.UID})
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int64("email_owner_id", email.UID),
+			attribute.Bool("email_activated_after", email.IsActivated),
+			attribute.Int64("email_primary_count", primaries),
+			attribute.Int64("email_primary_id_after", util.Iif(primary != nil, primary.ID, 0)),
+			attribute.Bool("user_email_is_primary", storedUser != nil && primary != nil && strings.EqualFold(storedUser.Email, primary.Email)),
+		)
+		outcome = "changed"
 		return nil
 	})
 }
@@ -317,17 +394,39 @@ func ChangeInactivePrimaryEmail(ctx context.Context, uid int64, oldEmailAddr, ne
 }
 
 // VerifyActiveEmailCode verifies active email code when active account
-func VerifyActiveEmailCode(ctx context.Context, code, email string) *EmailAddress {
+func VerifyActiveEmailCode(ctx context.Context, code, email string) (found *EmailAddress) {
+	ctx, span := tracer.Start(ctx, "user_code_verify", trace.WithAttributes(
+		attribute.String("code_purpose", string(TimeLimitCodeActivateEmail)),
+		attribute.Int64("code_length", int64(len(code))),
+	))
+	outcome := "refused_no_user"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if found != nil {
+			span.SetAttributes(attribute.Int64("email_owner_id", found.UID))
+		}
+		span.End()
+	}()
 	if user := GetVerifyUser(ctx, code); user != nil {
+		span.SetAttributes(attribute.Int64("user_id", user.ID), attribute.Int64("user_type", int64(user.Type)))
+		outcome = "refused_invalid"
 		// time limit code
 		prefix := code[:base.TimeLimitCodeLength]
 		opts := &TimeLimitCodeOptions{Purpose: TimeLimitCodeActivateEmail, NewEmail: email}
 		data := makeTimeLimitCodeHashData(opts, user)
 		if base.VerifyTimeLimitCode(time.Now(), data, setting.Service.ActiveCodeLives, prefix) {
-			emailAddress, has, _ := db.Get[EmailAddress](ctx, builder.Eq{"uid": user.ID, "email": email})
+			emailAddress, has, err := db.Get[EmailAddress](ctx, builder.Eq{"uid": user.ID, "email": email})
+			if err != nil {
+				outcome = "failed"
+				span.RecordError(err) // answered as an invalid code
+				span.SetStatus(codes.Error, err.Error())
+				return nil
+			}
 			if has {
+				outcome = "verified"
 				return emailAddress
 			}
+			outcome = "refused_email_not_found"
 		}
 	}
 	return nil
@@ -418,6 +517,15 @@ func SearchEmails(ctx context.Context, opts *SearchEmailOptions) ([]*SearchEmail
 // ActivateUserEmail will change the activated state of an email address,
 // either primary or secondary (all in the email_address table)
 func ActivateUserEmail(ctx context.Context, userID int64, email string, activate bool) (err error) {
+	ctx, span := tracer.Start(ctx, "email_activation_set", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.Bool("email_activated_requested", activate),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err))
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		// Activate/deactivate a user's secondary email address
 		// First check if there's another user active with the same address
@@ -425,17 +533,49 @@ func ActivateUserEmail(ctx context.Context, userID int64, email string, activate
 		if err != nil {
 			return err
 		} else if !exist {
+			outcome = "refused_not_found"
 			return fmt.Errorf("no such email: %d (%s)", userID, email)
 		}
+		span.SetAttributes(
+			attribute.Int64("email_id", addr.ID),
+			attribute.Bool("email_is_primary", addr.IsPrimary),
+			attribute.Bool("email_activated_before", addr.IsActivated),
+		)
+		if u, _, _ := db.Get[User](ctx, builder.Eq{"id": userID}); u != nil {
+			span.SetAttributes(attribute.Bool("user_is_active_before", u.IsActive))
+		}
+		if activate {
+			// counted apart from IsEmailActive: other accounts holding the address, and of those activated
+			var others []EmailAddress
+			if err := db.GetEngine(ctx).Where(builder.Eq{"lower_email": strings.ToLower(email)}.And(builder.Neq{"uid": userID})).Find(&others); err == nil {
+				active := 0
+				for _, o := range others {
+					if o.IsActivated {
+						active++
+					}
+				}
+				span.SetAttributes(attribute.Int("email_held_elsewhere", len(others)), attribute.Int("email_active_elsewhere", active))
+			}
+		}
+		defer func() {
+			if stored, _, _ := db.Get[EmailAddress](ctx, builder.Eq{"id": addr.ID}); stored != nil {
+				span.SetAttributes(attribute.Bool("email_activated_after", stored.IsActivated))
+			}
+			if u, _, _ := db.Get[User](ctx, builder.Eq{"id": userID}); u != nil {
+				span.SetAttributes(attribute.Bool("user_is_active_after", u.IsActive))
+			}
+		}()
 
 		if addr.IsActivated == activate {
 			// Already in the desired state; no action
+			outcome = "skipped_unchanged"
 			return nil
 		}
 		if activate {
 			if used, err := IsEmailActive(ctx, email, addr.ID); err != nil {
 				return fmt.Errorf("unable to check isEmailActive() for %s: %w", email, err)
 			} else if used {
+				outcome = "refused_email_used"
 				return ErrEmailAlreadyUsed{Email: email}
 			}
 		}
@@ -463,6 +603,7 @@ func ActivateUserEmail(ctx context.Context, userID int64, email string, activate
 				}
 			}
 		}
+		outcome = "changed"
 		return nil
 	})
 }

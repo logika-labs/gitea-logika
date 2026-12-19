@@ -35,10 +35,15 @@ func TestEmailAvatarLink(t *testing.T) {
 	setAvatarConfig(true, false)
 	assert.Equal(t, "/testsuburl/assets/img/avatar_default.png",
 		avatars_model.GenerateEmailAvatarFastLink(t.Context(), email, 100))
+	assert.Equal(t, "/testsuburl/assets/img/avatar_default.png",
+		avatars_model.GenerateEmailAvatarFinalLink(t.Context(), email, 100))
 
 	setAvatarConfig(false, false)
 	assert.Equal(t, "https://secure.gravatar.com/avatar/"+emailHash+"?d=identicon&s=100",
 		avatars_model.GenerateEmailAvatarFastLink(t.Context(), email, 100))
+	assert.Equal(t, "https://secure.gravatar.com/avatar/"+emailHash+"?d=identicon&s=100",
+		avatars_model.GenerateEmailAvatarFinalLink(t.Context(), email, 100))
+	assert.Equal(t, "/testsuburl/assets/img/avatar_default.png", avatars_model.GenerateEmailAvatarFinalLink(t.Context(), "", 100))
 
 	// the DNS query waits until the browser follows the link
 	setAvatarConfig(false, true)

@@ -13,6 +13,7 @@ import (
 
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/tempdir"
+	"gitea.dev/modules/test"
 	"gitea.dev/modules/testlogger"
 
 	"github.com/stretchr/testify/assert"
@@ -20,6 +21,11 @@ import (
 )
 
 func testMain(m *testing.M) int {
+	shutdownLogika, err := test.StartLogika()
+	if err != nil {
+		return testlogger.MainErrorf("unable to start logika: %v", err)
+	}
+	defer shutdownLogika()
 	// FIXME: GIT-PACKAGE-DEPENDENCY: the dependency is not right.
 	// "setting.Git.HomePath" is initialized in "git" package but really used in "gitcmd" package
 	gitHomePath, cleanup, err := tempdir.OsTempDir("gitea-test").MkdirTempRandom("git-home")

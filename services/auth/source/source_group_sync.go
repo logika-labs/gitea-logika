@@ -14,7 +14,14 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/services/audit"
 	org_service "gitea.dev/services/org"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/auth/source")
 
 type syncType int
 
@@ -31,23 +38,61 @@ func SyncGroupsToTeams(ctx context.Context, user *user_model.User, sourceUserGro
 }
 
 // SyncGroupsToTeamsCached maps authentication source groups to organization and team memberships
-func SyncGroupsToTeamsCached(ctx context.Context, user *user_model.User, sourceUserGroups container.Set[string], sourceGroupTeamMapping map[string]map[string][]string, performRemoval bool, orgCache map[string]*organization.Organization, teamCache map[string]*organization.Team) error {
+func SyncGroupsToTeamsCached(ctx context.Context, user *user_model.User, sourceUserGroups container.Set[string], sourceGroupTeamMapping map[string]map[string][]string, performRemoval bool, orgCache map[string]*organization.Organization, teamCache map[string]*organization.Team) (err error) {
 	// team membership changes here come from the authentication source mapping
 	ctx = audit.WithDoer(ctx, user_model.NewAuthSourceUser())
 
 	membershipsToAdd, membershipsToRemove := resolveMappedMemberships(sourceUserGroups, sourceGroupTeamMapping)
+	ctx, span := tracer.Start(ctx, "auth_group_team_sync", trace.WithAttributes(
+		attribute.Int64("user_id", user.ID),
+		attribute.Int64("source_groups_count", int64(len(sourceUserGroups))),
+		attribute.Int64("mapped_groups_count", int64(len(sourceGroupTeamMapping))),
+		attribute.Bool("perform_removal", performRemoval),
+		attribute.Int64("teams_to_add", int64(countTeams(membershipsToAdd))),
+		attribute.Int64("teams_to_remove", int64(countTeams(membershipsToRemove))),
+	))
+	var added, removed groupSyncCounts
+	defer func() {
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("teams_added", int64(added.changed)),
+			attribute.Int64("teams_already_member", int64(added.unchanged)),
+			attribute.Int64("teams_removed", int64(removed.changed)),
+			attribute.Int64("teams_already_absent", int64(removed.unchanged)),
+			attribute.Int64("teams_missing", int64(added.missing+removed.missing)),
+			attribute.Int64("teams_removal_skipped_last_owner", int64(removed.skipped)),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	if performRemoval {
-		if err := syncGroupsToTeamsCached(ctx, user, membershipsToRemove, syncRemove, orgCache, teamCache); err != nil {
+		if err := syncGroupsToTeamsCached(ctx, user, membershipsToRemove, syncRemove, orgCache, teamCache, &removed); err != nil {
 			return fmt.Errorf("could not sync[remove] user groups: %w", err)
 		}
 	}
 
-	if err := syncGroupsToTeamsCached(ctx, user, membershipsToAdd, syncAdd, orgCache, teamCache); err != nil {
+	if err := syncGroupsToTeamsCached(ctx, user, membershipsToAdd, syncAdd, orgCache, teamCache, &added); err != nil {
 		return fmt.Errorf("could not sync[add] user groups: %w", err)
 	}
 
 	return nil
+}
+
+type groupSyncCounts struct{ changed, unchanged, missing, skipped int }
+
+func countTeams(m map[string][]string) (n int) {
+	for _, teams := range m {
+		n += len(teams)
+	}
+	return n
 }
 
 func resolveMappedMemberships(sourceUserGroups container.Set[string], groupOrgTeamsMapping map[string]map[string][]string) (membershipsToAdd, membershipsToRemove map[string][]string) {
@@ -85,7 +130,7 @@ func resolveMappedMemberships(sourceUserGroups container.Set[string], groupOrgTe
 	return membershipsToAdd, membershipsToRemove
 }
 
-func syncGroupsToTeamsCached(ctx context.Context, user *user_model.User, orgTeamMap map[string][]string, action syncType, orgCache map[string]*organization.Organization, teamCache map[string]*organization.Team) error {
+func syncGroupsToTeamsCached(ctx context.Context, user *user_model.User, orgTeamMap map[string][]string, action syncType, orgCache map[string]*organization.Organization, teamCache map[string]*organization.Team, counts *groupSyncCounts) error {
 	for orgName, teamNames := range orgTeamMap {
 		var err error
 		org, ok := orgCache[orgName]
@@ -95,6 +140,7 @@ func syncGroupsToTeamsCached(ctx context.Context, user *user_model.User, orgTeam
 				if organization.IsErrOrgNotExist(err) {
 					// organization must be created before group sync
 					log.Warn("group sync: Could not find organisation %s: %v", orgName, err)
+					counts.missing += len(teamNames)
 					continue
 				}
 				return err
@@ -109,6 +155,7 @@ func syncGroupsToTeamsCached(ctx context.Context, user *user_model.User, orgTeam
 					if organization.IsErrTeamNotExist(err) {
 						// team must be created before group sync
 						log.Warn("group sync: Could not find team %s: %v", teamName, err)
+						counts.missing++
 						continue
 					}
 					return err
@@ -126,15 +173,20 @@ func syncGroupsToTeamsCached(ctx context.Context, user *user_model.User, orgTeam
 					log.Error("group sync: Could not add user to team: %v", err)
 					return err
 				}
+				counts.changed++
 			} else if action == syncRemove && isMember {
 				if err := org_service.RemoveTeamMember(ctx, team, user); err != nil {
 					if organization.IsErrLastOrgOwner(err) {
 						log.Warn("group sync: Skipping removal of last owner in org %s for user %s: %v", org.Name, user.Name, err)
+						counts.skipped++
 						continue
 					}
 					log.Error("group sync: Could not remove user from team: %v", err)
 					return err
 				}
+				counts.changed++
+			} else {
+				counts.unchanged++
 			}
 		}
 	}

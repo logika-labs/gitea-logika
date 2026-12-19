@@ -209,6 +209,10 @@ func TestAPIEditWikiPage(t *testing.T) {
 		Message:       "",
 	}).AddTokenAuth(token)
 	MakeRequest(t, req, http.StatusOK)
+
+	urlStr = fmt.Sprintf("/api/v1/repos/%s/%s/wiki/page/edited-title", username, "repo1")
+	MakeRequest(t, NewRequest(t, "DELETE", urlStr).AddTokenAuth(token), http.StatusNoContent)
+	MakeRequest(t, NewRequest(t, "GET", urlStr), http.StatusNotFound)
 }
 
 func TestAPIListPageRevisions(t *testing.T) {

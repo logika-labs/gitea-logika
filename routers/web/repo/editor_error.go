@@ -12,6 +12,7 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 	"gitea.dev/routers/utils"
+	"gitea.dev/routers/web/repo/repotrace"
 	context_service "gitea.dev/services/context"
 	files_service "gitea.dev/services/repository/files"
 )
@@ -38,6 +39,7 @@ func editorHandleFileOperationErrorRender(ctx *context_service.Context, message,
 }
 
 func editorHandleFileOperationError(ctx *context_service.Context, targetBranchName string, err error) {
+	repotrace.CurrentRepoHandler(ctx).Refuse("file_operation_refused")
 	if errAs := util.ErrorAsTranslatable(err); errAs != nil {
 		ctx.JSONError(errAs.Translate(ctx.Locale))
 	} else if errAs, ok := errorAs[git.ErrNotExist](err); ok {
@@ -76,6 +78,7 @@ func editorHandleFileOperationError(ctx *context_service.Context, targetBranchNa
 	} else if errors.Is(err, util.ErrNotExist) {
 		ctx.JSONError(ctx.Tr("error.not_found"))
 	} else {
+		repotrace.CurrentRepoHandler(ctx).Fail(err)
 		setting.PanicInDevOrTesting("unclear err %T: %v", err, err)
 		editorHandleFileOperationErrorRender(ctx, ctx.Locale.TrString("repo.editor.failed_to_commit"), ctx.Locale.TrString("repo.editor.failed_to_commit_summary"), err.Error())
 	}

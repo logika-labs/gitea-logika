@@ -8,6 +8,7 @@ import (
 
 	"gitea.dev/models/db"
 	"gitea.dev/modules/container"
+	"gitea.dev/modules/log"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
@@ -61,7 +62,10 @@ func HasBlocking(ctx context.Context, blockeeID int64, blockerIDs ...int64) bool
 	cond := builder.Eq{"user_blocking.blockee_id": blockeeID}.
 		And(builder.In("user_blocking.blocker_id", blockerIDs))
 
-	has, _ := db.GetEngine(ctx).Where(cond).Exist(&Blocking{})
+	has, err := db.GetEngine(ctx).Where(cond).Exist(&Blocking{})
+	if err != nil {
+		log.Error("HasBlocking: %v", err) // answered as not blocked
+	}
 	return has
 }
 

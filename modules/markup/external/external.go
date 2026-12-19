@@ -12,12 +12,19 @@ import (
 	"os"
 	"strings"
 
+	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/markup"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/setting"
 
 	"github.com/kballard/go-shellquote"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/markup/external")
 
 // RegisterRenderers registers all supported third part renderers according settings
 func RegisterRenderers() {
@@ -180,13 +187,36 @@ func (p *Renderer) prepare(baseLinkSrc, baseLinkRaw string) (ret struct {
 }
 
 // Render renders the data of the document to HTML via the external tool.
-func (p *Renderer) Render(ctx *markup.RenderContext, input io.Reader, output io.Writer) error {
+func (p *Renderer) Render(ctx *markup.RenderContext, input io.Reader, output io.Writer) (err error) {
+	_, span := tracer.Start(ctx, "markup_external_render", trace.WithAttributes(
+		attribute.String("markup_renderer", p.Name()),
+		attribute.Bool("markup_input_file", p.IsInputFile),
+	))
+	defer func() {
+		switch {
+		case err == nil:
+			span.SetAttributes(attribute.String("outcome", "rendered"))
+		case httplib.IsClientOrNetworkError(ctx, err):
+			span.SetAttributes(attribute.String("outcome", "client_gone"))
+		default:
+			span.SetAttributes(attribute.String("outcome", "failed"))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	baseLinkSrc := ctx.RenderHelper.ResolveLink("", markup.LinkTypeDefault)
 	baseLinkRaw := ctx.RenderHelper.ResolveLink("", markup.LinkTypeRaw)
 	prepared, err := p.prepare(baseLinkSrc, baseLinkRaw)
 	if err != nil {
 		return fmt.Errorf("invalid external render (%s) command %q: %w", p.Name(), p.Command, err)
 	}
+	span.SetAttributes(
+		attribute.String("markup_cli_prefix_src", sanitizeCliArgUrl(baseLinkSrc)),
+		attribute.String("markup_cli_prefix_raw", sanitizeCliArgUrl(baseLinkRaw)),
+		attribute.Int64("markup_command_arg_count", int64(len(prepared.args))),
+	)
 	if p.IsInputFile {
 		// write to temp file
 		tmpFile, cleanup, err := setting.AppDataTempDir("git-repo-content").CreateTempFileRandom("gitea_input")
@@ -220,7 +250,12 @@ func (p *Renderer) Render(ctx *markup.RenderContext, input io.Reader, output io.
 	cmd.Stdout = output
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	err = cmd.Run()
+	span.SetAttributes(
+		attribute.Int64("markup_command_exit_code", int64(cmd.ProcessState.ExitCode())),
+		attribute.Int64("markup_command_stderr_length", int64(stderr.Len())),
+	)
+	if err != nil {
 		return fmt.Errorf("%s render run command %s %v failed: %w\nStderr: %s", p.Name(), prepared.prog, shellquote.Join(prepared.args...), err, stderr.String())
 	}
 	return nil

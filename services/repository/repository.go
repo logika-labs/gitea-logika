@@ -31,6 +31,9 @@ import (
 	"gitea.dev/services/audit"
 	notify_service "gitea.dev/services/notify"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // WebSearchCommitStatus is the latest commit status of a repository returned by web search
@@ -66,10 +69,24 @@ func CreateRepository(ctx context.Context, doer, owner *user_model.User, opts Cr
 }
 
 // DeleteRepository deletes a repository for a user or organization.
-func DeleteRepository(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, notify bool) error {
+func DeleteRepository(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, notify bool) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_delete", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
+	span.SetAttributes(attribute.Int64("open_pulls_from_repo_before", countOpenPullsFromHead(ctx, repo.ID)))
 	if err := pull_service.CloseRepoBranchesPulls(ctx, doer, repo); err != nil {
 		log.Error("CloseRepoBranchesPulls failed: %v", err)
+		failSpan(span, err)
 	}
+	span.SetAttributes(attribute.Int64("open_pulls_from_repo_after", countOpenPullsFromHead(ctx, repo.ID)))
 
 	if notify {
 		// If the repo itself has webhooks, we need to trigger them before deleting it...
@@ -83,6 +100,18 @@ func DeleteRepository(ctx context.Context, doer *user_model.User, repo *repo_mod
 	audit.Record(ctx, audit_model.RepositoryDelete, repo)
 
 	return nil
+}
+
+// countOpenPullsFromHead counts open pull requests into other repositories whose head is in this one
+func countOpenPullsFromHead(ctx context.Context, repoID int64) int64 {
+	n, err := db.GetEngine(ctx).Table("pull_request").Join("INNER", "issue", "issue.id = pull_request.issue_id").
+		Where("pull_request.head_repo_id = ? AND pull_request.base_repo_id <> ? AND issue.is_closed = ? AND pull_request.has_merged = ?", repoID, repoID, false, false).
+		Count()
+	if err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+		return -1
+	}
+	return n
 }
 
 // PushCreateRepo creates a repository when a new repository is pushed to an appropriate namespace
@@ -132,6 +161,19 @@ func Init(ctx context.Context) error {
 
 // UpdateRepository updates a repository
 func UpdateRepository(ctx context.Context, repo *repo_model.Repository, visibilityChanged bool) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_settings_update", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Bool("visibility_changed", visibilityChanged),
+		attribute.Bool("repo_is_private", repo.IsPrivate),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		} else {
+			logVisibilityAfter(ctx, span, repo.ID)
+		}
+		span.End()
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		if err = updateRepository(ctx, repo, visibilityChanged); err != nil {
 			return fmt.Errorf("updateRepository: %w", err)
@@ -141,6 +183,19 @@ func UpdateRepository(ctx context.Context, repo *repo_model.Repository, visibili
 }
 
 func MakeRepoPrivate(ctx context.Context, repo *repo_model.Repository, private bool) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_visibility_set", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Bool("private_requested", private),
+		attribute.Bool("repo_is_private_before", repo.IsPrivate),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		} else {
+			logVisibilityAfter(ctx, span, repo.ID)
+		}
+		span.End()
+	}()
 	if err := setRepoVisibility(ctx, repo, private); err != nil {
 		return err
 	}
@@ -148,6 +203,14 @@ func MakeRepoPrivate(ctx context.Context, repo *repo_model.Repository, private b
 	audit.Record(ctx, audit_model.RepositoryVisibility, repo, "visibility", private)
 
 	return nil
+}
+
+func logVisibilityAfter(ctx context.Context, span trace.Span, repoID int64) {
+	span.SetAttributes(
+		attribute.Bool("repo_is_private_after", readBoolCol(ctx, "repository", "is_private", repoID)),
+		attribute.Int64("forks_public_after", countRows(ctx, "repository", "fork_id = ? AND is_private = ?", repoID, false)),
+		attribute.Int64("actions_public_after", countRows(ctx, "action", "repo_id = ? AND is_private = ?", repoID, false)),
+	)
 }
 
 func setRepoVisibility(ctx context.Context, repo *repo_model.Repository, private bool) (err error) {

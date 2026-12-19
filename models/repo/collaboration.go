@@ -12,7 +12,10 @@ import (
 	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -115,8 +118,26 @@ func IsCollaborator(ctx context.Context, repoID, userID int64) (bool, error) {
 	return db.Exist[Collaboration](ctx, builder.Eq{"repo_id": repoID, "user_id": userID})
 }
 
-func HasAccessToRepoCodeUnit(ctx context.Context, repo *Repository, userID int64) (bool, error) {
+func HasAccessToRepoCodeUnit(ctx context.Context, repo *Repository, userID int64) (has bool, err error) {
+	ctx, span := tracer.Start(ctx, "repo_code_access_check", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+		attribute.Int64("user_id", userID),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("user_team_authorize_max", countSQL(ctx, "SELECT COALESCE(MAX(team.authorize), 0) FROM team_user INNER JOIN team_repo ON team_repo.team_id = team_user.team_id INNER JOIN team ON team.id = team_user.team_id WHERE team_repo.repo_id = ? AND team_user.uid = ?", repo.ID, userID)),
+				attribute.Int64("user_team_code_access_max", countSQL(ctx, "SELECT COALESCE(MAX(team_unit.access_mode), 0) FROM team_user INNER JOIN team_repo ON team_repo.team_id = team_user.team_id INNER JOIN team_unit ON team_unit.team_id = team_user.team_id WHERE team_repo.repo_id = ? AND team_user.uid = ? AND team_unit.`type` = ?", repo.ID, userID, unit.TypeCode)),
+				attribute.Int64("collaboration_rows", countSQL(ctx, "SELECT COUNT(*) FROM collaboration WHERE repo_id = ? AND user_id = ?", repo.ID, userID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	if repo.OwnerID == userID {
+		outcome = "allowed"
 		return true, nil
 	}
 	teamMember, err := db.GetEngine(ctx).Table("team_user").
@@ -133,9 +154,17 @@ func HasAccessToRepoCodeUnit(ctx context.Context, repo *Repository, userID int64
 	if err != nil {
 		return false, err
 	}
+	span.SetAttributes(attribute.Bool("user_in_repo_team", teamMember))
 	if teamMember {
+		outcome = "allowed"
 		return true, nil
 	}
 
-	return db.Exist[Collaboration](ctx, builder.Eq{"repo_id": repo.ID, "user_id": userID})
+	isCollaborator, err := db.Exist[Collaboration](ctx, builder.Eq{"repo_id": repo.ID, "user_id": userID})
+	if err != nil {
+		return false, err
+	}
+	span.SetAttributes(attribute.Bool("user_is_collaborator", isCollaborator))
+	outcome = util.Iif(isCollaborator, "allowed", "refused_no_access")
+	return isCollaborator, nil
 }

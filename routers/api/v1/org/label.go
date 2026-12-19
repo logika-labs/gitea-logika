@@ -15,6 +15,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListLabels list all the labels of an organization
@@ -43,6 +45,8 @@ func ListLabels(ctx *context.APIContext) {
 	//     "$ref": "#/responses/LabelList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListLabels"))
+	defer span.End()
 
 	labels, err := issues_model.GetLabelsByOrgID(ctx, ctx.Org.Organization.ID, ctx.FormString("sort"), utils.GetListOptions(ctx))
 	if err != nil {
@@ -86,6 +90,9 @@ func CreateLabel(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_create_label")
+	defer span.End()
+
 	form := web.GetForm[*api.CreateLabelOption](ctx)
 	form.Color = strings.Trim(form.Color, " ")
 	color, err := label.NormalizeColor(form.Color)
@@ -95,6 +102,7 @@ func CreateLabel(ctx *context.APIContext) {
 	}
 	form.Color = color
 
+	span.LogAPIAttrs(attribute.Bool("label_is_archived_requested", form.IsArchived))
 	label := &issues_model.Label{
 		Name:        form.Name,
 		Exclusive:   form.Exclusive,
@@ -106,6 +114,7 @@ func CreateLabel(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogLabel(ctx, label, "_after")
 
 	ctx.JSON(http.StatusCreated, convert.ToLabel(label, nil, ctx.Org.Organization.AsUser()))
 }
@@ -134,6 +143,8 @@ func GetLabel(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Label"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.GetLabel"))
+	defer span.End()
 
 	var (
 		label *issues_model.Label
@@ -189,6 +200,9 @@ func EditLabel(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_edit_label")
+	defer span.End()
+
 	form := web.GetForm[*api.EditLabelOption](ctx)
 	l, err := issues_model.GetLabelInOrgByID(ctx, ctx.Org.Organization.ID, ctx.PathParamInt64("id"))
 	if err != nil {
@@ -200,6 +214,10 @@ func EditLabel(ctx *context.APIContext) {
 		return
 	}
 
+	utils.LogLabel(ctx, l, "")
+	if form.IsArchived != nil {
+		span.LogAPIAttrs(attribute.Bool("label_is_archived_requested", *form.IsArchived))
+	}
 	if form.Name != nil {
 		l.Name = *form.Name
 	}
@@ -222,6 +240,7 @@ func EditLabel(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogLabel(ctx, l, "_after")
 
 	ctx.JSON(http.StatusOK, convert.ToLabel(l, nil, ctx.Org.Organization.AsUser()))
 }
@@ -248,11 +267,19 @@ func DeleteLabel(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete_label")
+	defer span.End()
 
+	if l, err := issues_model.GetLabelByID(ctx, ctx.PathParamInt64("id")); err == nil {
+		utils.LogLabel(ctx, l, "")
+	} else if !issues_model.IsErrLabelNotExist(err) {
+		span.Fail(err)
+	}
 	if err := issues_model.DeleteOrgLabel(ctx, ctx.Org.Organization.ID, ctx.PathParamInt64("id")); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogLabelDeleted(ctx, ctx.PathParamInt64("id"))
 
 	ctx.Status(http.StatusNoContent)
 }

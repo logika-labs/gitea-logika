@@ -12,7 +12,13 @@ import (
 
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/hcaptcha")
 
 const verifyURL = "https://hcaptcha.com/siteverify"
 
@@ -77,7 +83,12 @@ type Response struct {
 
 // Verify checks the response against the hCaptcha API
 func (c *Client) Verify(token string, opts PostOptions) (*Response, error) {
+	return c.verify(token, opts, &captchaAnswer{})
+}
+
+func (c *Client) verify(token string, opts PostOptions, answer *captchaAnswer) (*Response, error) {
 	if strings.TrimSpace(token) == "" {
+		answer.emptyToken = true
 		return nil, ErrMissingInputResponse
 	}
 
@@ -104,6 +115,7 @@ func (c *Client) Verify(token string, opts PostOptions) (*Response, error) {
 		return nil, err
 	}
 
+	answer.httpStatus = resp.StatusCode
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -114,20 +126,33 @@ func (c *Client) Verify(token string, opts PostOptions) (*Response, error) {
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, err
 	}
+	if response != nil {
+		answer.parsed, answer.success = true, response.Success
+		for _, code := range response.ErrorCodes {
+			answer.codes = append(answer.codes, string(code))
+		}
+	}
 
 	return response, nil
 }
 
 // Verify calls hCaptcha API to verify token
-func Verify(ctx context.Context, response string) (bool, error) {
+func Verify(ctx context.Context, response string) (success bool, err error) {
+	var answer captchaAnswer
+	ctx, span := tracer.Start(ctx, "captcha_verify", trace.WithAttributes(
+		attribute.String("captcha_provider", "hcaptcha"),
+		attribute.Int64("captcha_token_length", int64(len(strings.TrimSpace(response)))),
+	))
+	defer func() { answer.end(span, err) }()
+
 	client, err := New(setting.Service.HcaptchaSecret, WithContext(ctx))
 	if err != nil {
 		return false, err
 	}
 
-	resp, err := client.Verify(response, PostOptions{
+	resp, err := client.verify(response, PostOptions{
 		Sitekey: setting.Service.HcaptchaSitekey,
-	})
+	}, &answer)
 	if err != nil {
 		return false, err
 	}

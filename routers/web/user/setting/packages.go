@@ -14,6 +14,8 @@ import (
 	"gitea.dev/modules/util"
 	shared "gitea.dev/routers/web/shared/packages"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -101,16 +103,32 @@ func RebuildCargoIndex(ctx *context.Context) {
 }
 
 func RegenerateChefKeyPair(ctx *context.Context) {
+	op := startUserSettingsOp(ctx, "chef_keypair")
+	defer op.End()
+	if before, err := user_model.GetUserSetting(ctx, ctx.Doer.ID, chef_module.SettingPublicPem); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.String("chef_public_key_fp_before", shortFingerprint(before)))
+	}
 	priv, pub, err := util.GenerateKeyPair(chef_module.KeyBits)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GenerateKeyPair", err)
 		return
 	}
+	op.SetWebAttrs(attribute.String("chef_public_key_fp_generated", shortFingerprint(pub)))
 
 	if err := user_model.SetUserSetting(ctx, ctx.Doer.ID, chef_module.SettingPublicPem, pub); err != nil {
+		op.Fail(err)
 		ctx.ServerError("SetUserSetting", err)
 		return
 	}
+	if after, err := user_model.GetUserSetting(ctx, ctx.Doer.ID, chef_module.SettingPublicPem); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.String("chef_public_key_fp_after", shortFingerprint(after)))
+	}
+	op.Outcome("done")
 
 	ctx.ServeContent(strings.NewReader(priv), context.ServeHeaderOptions{
 		ContentType: "application/x-pem-file",

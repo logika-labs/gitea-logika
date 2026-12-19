@@ -9,12 +9,20 @@ import (
 
 	activities_model "gitea.dev/models/activities"
 	access_model "gitea.dev/models/perm/access"
+	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
 	api "gitea.dev/modules/structs"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ToNotificationThread convert a Notification to api.NotificationThread
 func ToNotificationThread(ctx context.Context, n *activities_model.Notification) *api.NotificationThread {
+	return toNotificationThread(ctx, n, &rowFilterCounts{}, nil)
+}
+
+func toNotificationThread(ctx context.Context, n *activities_model.Notification, rows *rowFilterCounts, span trace.Span) *api.NotificationThread {
 	result := &api.NotificationThread{
 		ID:        n.ID,
 		Unread:    !(n.Status == activities_model.NotificationStatusRead || n.Status == activities_model.NotificationStatusPinned),
@@ -25,17 +33,26 @@ func ToNotificationThread(ctx context.Context, n *activities_model.Notification)
 
 	// since user only get notifications when he has access to use minimal access mode
 	if n.Repository == nil {
+		rows.unloaded++
 		return result
 	}
 	perm, err := access_model.GetIndividualUserRepoPermission(ctx, n.Repository, n.User)
 	if err != nil {
 		log.Error("GetIndividualUserRepoPermission failed: %v", err)
+		if span != nil {
+			rows.dropped(span, err)
+		}
 		return result
+	}
+	if n.UserID == n.Repository.OwnerID {
+		rows.owned++
 	}
 	// if the user has been revoked access to the repo, do not leak repo or subject info
 	if !perm.HasAnyUnitAccessOrPublicAccess() {
+		rows.hidden++
 		return result
 	}
+	rows.listed++
 	result.Repository = ToRepo(ctx, n.Repository, perm)
 	// This permission is not correct and we should not be reporting it
 	for repository := result.Repository; repository != nil; repository = repository.Parent {
@@ -99,9 +116,18 @@ func ToNotificationThread(ctx context.Context, n *activities_model.Notification)
 
 // ToNotifications convert list of Notification to api.NotificationThread list
 func ToNotifications(ctx context.Context, nl activities_model.NotificationList) []*api.NotificationThread {
+	var user *user_model.User
+	if len(nl) > 0 {
+		user = nl[0].User
+	}
+	ctx, span := tracer.Start(ctx, "convert_notifications", trace.WithAttributes(append(actorAttrs(user),
+		attribute.Int("rows_in", len(nl)))...))
+	var rows rowFilterCounts
+	defer func() { rows.end(span, nil) }()
+
 	result := make([]*api.NotificationThread, 0, len(nl))
 	for _, n := range nl {
-		result = append(result, ToNotificationThread(ctx, n))
+		result = append(result, toNotificationThread(ctx, n, &rows, span))
 	}
 	return result
 }

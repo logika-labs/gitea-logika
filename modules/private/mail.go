@@ -29,5 +29,5 @@ func SendEmail(ctx context.Context, subject, message string, to []string) (*Resp
 		To:      to,
 	})
 
-	return requestJSONResp(req, &ResponseText{})
+	return requestJSONResp(ctx, "mail/send", req, &ResponseText{})
 }

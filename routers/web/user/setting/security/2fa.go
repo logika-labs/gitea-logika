@@ -19,17 +19,22 @@ import (
 	"gitea.dev/modules/session"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // RegenerateScratchTwoFactor regenerates the user's 2FA scratch code.
 func RegenerateScratchTwoFactor(ctx *context.Context) {
+	op := startTwoFactorOp(ctx, "regenerate_scratch")
+	defer endTwoFactorOp(ctx, op)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageMFA) {
+		op.Outcome("refused_feature_disabled")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
@@ -40,24 +45,31 @@ func RegenerateScratchTwoFactor(ctx *context.Context) {
 	t, err := auth.GetTwoFactorByUID(ctx, ctx.Doer.ID)
 	if err != nil {
 		if auth.IsErrTwoFactorNotEnrolled(err) {
+			op.Outcome("refused_not_enrolled")
 			ctx.Flash.Error(ctx.Tr("settings.twofa_not_enrolled"))
 			ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 		} else {
+			op.Fail(err)
 			ctx.ServerError("SettingsTwoFactor: Failed to GetTwoFactorByUID", err)
 		}
 		return
 	}
 
+	scratchHashBefore := t.ScratchHash
 	token, err := t.GenerateScratchToken()
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("SettingsTwoFactor: Failed to GenerateScratchToken", err)
 		return
 	}
 
 	if err = auth.UpdateTwoFactor(ctx, t); err != nil {
+		op.Fail(err)
 		ctx.ServerError("SettingsTwoFactor: Failed to UpdateTwoFactor", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Bool("scratch_token_replaced", t.ScratchHash != scratchHashBefore))
+	op.Outcome("done")
 
 	audit.Record(ctx, audit_model.UserTwoFactorRegenerate, ctx.Doer, "two_factor_id", t.ID)
 
@@ -67,7 +79,10 @@ func RegenerateScratchTwoFactor(ctx *context.Context) {
 
 // DisableTwoFactor deletes the user's 2FA settings.
 func DisableTwoFactor(ctx *context.Context) {
+	op := startTwoFactorOp(ctx, "disable")
+	defer endTwoFactorOp(ctx, op)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageMFA) {
+		op.Outcome("refused_feature_disabled")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
@@ -78,9 +93,11 @@ func DisableTwoFactor(ctx *context.Context) {
 	t, err := auth.GetTwoFactorByUID(ctx, ctx.Doer.ID)
 	if err != nil {
 		if auth.IsErrTwoFactorNotEnrolled(err) {
+			op.Outcome("refused_not_enrolled")
 			ctx.Flash.Error(ctx.Tr("settings.twofa_not_enrolled"))
 			ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 		} else {
+			op.Fail(err)
 			ctx.ServerError("SettingsTwoFactor: Failed to GetTwoFactorByUID", err)
 		}
 		return
@@ -89,13 +106,16 @@ func DisableTwoFactor(ctx *context.Context) {
 	if err = auth.DeleteTwoFactorByID(ctx, t.ID, ctx.Doer.ID); err != nil {
 		if auth.IsErrTwoFactorNotEnrolled(err) {
 			// There is a potential DB race here - we must have been disabled by another request in the intervening period
+			op.Outcome("done")
 			ctx.Flash.Success(ctx.Tr("settings.twofa_disabled"))
 			ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 		} else {
+			op.Fail(err)
 			ctx.ServerError("SettingsTwoFactor: Failed to DeleteTwoFactorByID", err)
 		}
 		return
 	}
+	op.Outcome("done")
 
 	audit.Record(ctx, audit_model.UserTwoFactorDisable, ctx.Doer, "two_factor_id", t.ID)
 
@@ -103,10 +123,18 @@ func DisableTwoFactor(ctx *context.Context) {
 	ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 }
 
-func twofaGenerateSecretAndQr(ctx *context.Context) bool {
+// twofaGenerateSecretAndQr keeps the pending secret in the session, logging on op whether it reused one.
+func twofaGenerateSecretAndQr(ctx *context.Context, op *webop.Op) (ok bool) {
 	var otpKey *otp.Key
 	var err error
-	if uri, ok := ctx.Session.Get("twofaUri").(string); ok {
+	defer func() {
+		if err != nil {
+			op.Fail(err)
+		}
+	}()
+	uri, hasPending := ctx.Session.Get("twofaUri").(string)
+	op.SetWebAttrs(attribute.Bool("pending_secret_reused", hasPending))
+	if hasPending {
 		otpKey, err = otp.NewKeyFromURL(uri)
 		if err != nil {
 			ctx.ServerError("SettingsTwoFactor: Failed NewKeyFromURL: ", err)
@@ -142,27 +170,31 @@ func twofaGenerateSecretAndQr(ctx *context.Context) bool {
 
 	ctx.Data["QrUri"] = template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(imgBytes.Bytes()))
 
-	if err := ctx.Session.Set("twofaSecret", otpKey.Secret()); err != nil {
+	if err = ctx.Session.Set("twofaSecret", otpKey.Secret()); err != nil {
 		ctx.ServerError("SettingsTwoFactor: Failed to set session for twofaSecret", err)
 		return false
 	}
 
-	if err := ctx.Session.Set("twofaUri", otpKey.String()); err != nil {
+	if err = ctx.Session.Set("twofaUri", otpKey.String()); err != nil {
 		ctx.ServerError("SettingsTwoFactor: Failed to set session for twofaUri", err)
 		return false
 	}
 
 	// Here we're just going to try to release the session early
-	if err := ctx.Session.Release(); err != nil {
+	if releaseErr := ctx.Session.Release(); releaseErr != nil {
 		// we'll tolerate errors here as they *should* get saved elsewhere
-		log.Error("Unable to save changes to the session: %v", err)
+		op.Error(releaseErr)
+		log.Error("Unable to save changes to the session: %v", releaseErr)
 	}
 	return true
 }
 
 // EnrollTwoFactor shows the page where the user can enroll into 2FA.
 func EnrollTwoFactor(ctx *context.Context) {
+	op := startTwoFactorOp(ctx, "enroll_start")
+	defer endTwoFactorOp(ctx, op)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageMFA) {
+		op.Outcome("refused_feature_disabled")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
@@ -175,30 +207,37 @@ func EnrollTwoFactor(ctx *context.Context) {
 	if t != nil {
 		// already enrolled - we should redirect back!
 		log.Warn("Trying to re-enroll %-v in twofa when already enrolled", ctx.Doer)
+		op.Outcome("refused_already_enrolled")
 		ctx.Flash.Error(ctx.Tr("settings.twofa_is_enrolled"))
 		ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 		return
 	}
 	if err != nil && !auth.IsErrTwoFactorNotEnrolled(err) {
+		op.Fail(err)
 		ctx.ServerError("SettingsTwoFactor: GetTwoFactorByUID", err)
 		return
 	}
 
-	if !twofaGenerateSecretAndQr(ctx) {
+	if !twofaGenerateSecretAndQr(ctx, op) {
 		return
 	}
+	op.Outcome("done")
 
 	ctx.HTML(http.StatusOK, tplSettingsTwofaEnroll)
 }
 
 // EnrollTwoFactorPost handles enrolling the user into 2FA.
 func EnrollTwoFactorPost(ctx *context.Context) {
+	op := startTwoFactorOp(ctx, "enroll")
+	defer endTwoFactorOp(ctx, op)
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageMFA) {
+		op.Outcome("refused_feature_disabled")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
 
 	form := web.GetForm[*forms.TwoFactorAuthForm](ctx)
+	op.SetWebAttrs(attribute.Int64("passcode_length", int64(len(form.Passcode))))
 	ctx.Data["Title"] = ctx.Tr("settings_title")
 	ctx.Data["PageIsSettingsSecurity"] = true
 	ctx.Data["ShowTwoFactorRequiredMessage"] = false
@@ -206,17 +245,20 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 	t, err := auth.GetTwoFactorByUID(ctx, ctx.Doer.ID)
 	if t != nil {
 		// already enrolled
+		op.Outcome("refused_already_enrolled")
 		ctx.Flash.Error(ctx.Tr("settings.twofa_is_enrolled"))
 		ctx.Redirect(setting.AppSubURL + "/user/settings/security")
 		return
 	}
 	if err != nil && !auth.IsErrTwoFactorNotEnrolled(err) {
+		op.Fail(err)
 		ctx.ServerError("SettingsTwoFactor: Failed to check if already enrolled with GetTwoFactorByUID", err)
 		return
 	}
 
 	if ctx.HasError() {
-		if !twofaGenerateSecretAndQr(ctx) {
+		op.Outcome("refused_form_invalid")
+		if !twofaGenerateSecretAndQr(ctx, op) {
 			return
 		}
 		ctx.HTML(http.StatusOK, tplSettingsTwofaEnroll)
@@ -225,13 +267,15 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 
 	secret, ok := ctx.Session.Get("twofaSecret").(string)
 	if !ok {
+		op.Outcome("refused_no_pending_secret")
 		ctx.Flash.Error(ctx.Tr("settings.twofa_failed_get_secret"))
 		ctx.Redirect(setting.AppSubURL + "/user/settings/security/two_factor/enroll")
 		return
 	}
 
 	if !totp.Validate(form.Passcode, secret) {
-		if !twofaGenerateSecretAndQr(ctx) {
+		op.Outcome("refused_invalid_passcode")
+		if !twofaGenerateSecretAndQr(ctx, op) {
 			return
 		}
 		ctx.Flash.Error(ctx.Tr("settings.passcode_invalid"))
@@ -244,11 +288,13 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 	}
 	err = t.SetSecret(secret)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("SettingsTwoFactor: Failed to set secret", err)
 		return
 	}
 	token, err := t.GenerateScratchToken()
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("SettingsTwoFactor: Failed to generate scratch token", err)
 		return
 	}
@@ -261,23 +307,28 @@ func EnrollTwoFactorPost(ctx *context.Context) {
 	// If we can detect the unique constraint failure below we can move this to after the NewTwoFactor
 	if err := ctx.Session.Delete("twofaSecret"); err != nil {
 		// tolerate this failure - it's more important to continue
+		op.Error(err)
 		log.Error("Unable to delete twofaSecret from the session: Error: %v", err)
 	}
 	if err := ctx.Session.Delete("twofaUri"); err != nil {
 		// tolerate this failure - it's more important to continue
+		op.Error(err)
 		log.Error("Unable to delete twofaUri from the session: Error: %v", err)
 	}
 	if err := ctx.Session.Release(); err != nil {
 		// tolerate this failure - it's more important to continue
+		op.Error(err)
 		log.Error("Unable to save changes to the session: %v", err)
 	}
 
 	if newTwoFactorErr != nil {
 		// FIXME: We need to handle a unique constraint fail here it's entirely possible that another request has beaten us.
 		// If there is a unique constraint fail we should just tolerate the error
+		op.Fail(newTwoFactorErr)
 		ctx.ServerError("SettingsTwoFactor: Failed to save two factor", newTwoFactorErr)
 		return
 	}
+	op.Outcome("done")
 
 	audit.Record(ctx, audit_model.UserTwoFactorEnable, ctx.Doer)
 

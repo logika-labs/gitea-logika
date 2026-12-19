@@ -14,6 +14,9 @@ import (
 	"gitea.dev/modules/templates"
 	sender_service "gitea.dev/services/mailer/sender"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 var mailQueue *queue.WorkerPoolQueue[*sender_service.Message]
@@ -73,8 +76,27 @@ func sendAsync(msgs ...*sender_service.Message) {
 	}
 
 	go func() {
+		_, span := tracer.Start(context.Background(), "mail_enqueue")
+		var pushed, failed int64
+		var lastErr error
 		for _, msg := range msgs {
-			_ = mailQueue.Push(msg)
+			if err := mailQueue.Push(msg); err != nil {
+				failed++
+				lastErr = err
+				log.Error("Failed to queue mail %s: %v", msg.Info, err)
+				continue
+			}
+			pushed++
 		}
+		span.SetAttributes(
+			attribute.Int64("mail_messages", int64(len(msgs))),
+			attribute.Int64("mail_messages_pushed", pushed),
+			attribute.Int64("mail_messages_push_failed", failed),
+		)
+		if lastErr != nil {
+			span.RecordError(lastErr)
+			span.SetStatus(codes.Error, lastErr.Error())
+		}
+		span.End()
 	}()
 }

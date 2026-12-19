@@ -24,7 +24,7 @@ type KeyAndOwner struct {
 func ServNoCommand(ctx context.Context, keyID int64) (*asymkey_model.PublicKey, *user_model.User, error) {
 	reqURL := setting.LocalURL + fmt.Sprintf("api/internal/serv/none/%d", keyID)
 	req := newInternalRequestAPI(ctx, reqURL, "GET")
-	keyAndOwner, extra := requestJSONResp(req, &KeyAndOwner{})
+	keyAndOwner, extra := requestJSONResp(ctx, "serv/none", req, &KeyAndOwner{})
 	if extra.HasError() {
 		return nil, nil, extra.Error
 	}
@@ -61,5 +61,5 @@ func ServCommand(ctx context.Context, keyID int64, ownerName, repoName string, m
 	// reqURL += "&lfs_verb=" + url.QueryEscape(lfsVerb) // TODO: actually there is no use of this parameter. In the future, the URL construction should be more flexible
 	_ = lfsVerb
 	req := newInternalRequestAPI(ctx, reqURL, "GET")
-	return requestJSONResp(req, &ServCommandResults{})
+	return requestJSONResp(ctx, "serv/command", req, &ServCommandResults{})
 }

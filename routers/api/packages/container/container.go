@@ -35,7 +35,12 @@ import (
 	container_service "gitea.dev/services/packages/container"
 
 	"github.com/opencontainers/go-digest"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/routers/api/packages/container")
 
 // maximum size of a container manifest
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pushing-manifests
@@ -95,6 +100,7 @@ func apiError(ctx *context.Context, status int, err error) {
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#error-codes
 func apiErrorDefined(ctx *context.Context, err *namedError) {
+	helper.SetPackageAttrs(ctx, attribute.String("refusal_message", err.Code))
 	type ContainerError struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -132,9 +138,22 @@ func APIUnauthorizedError(ctx *context.Context) {
 
 // ReqContainerAccess is a middleware which checks the current user valid (real user or ghost if anonymous access is enabled)
 func ReqContainerAccess(ctx *context.Context) {
-	if ctx.Doer == nil || (setting.Service.RequireSignInViewStrict && ctx.Doer.IsGhost()) {
-		APIUnauthorizedError(ctx)
+	_, span := tracer.Start(ctx, "package_api_access", trace.WithAttributes(
+		attribute.String("package_type", string(packages_model.TypeContainer)),
+		attribute.Bool("require_signin_strict", setting.Service.RequireSignInViewStrict),
+	))
+	defer span.End()
+	if ctx.Doer != nil {
+		span.SetAttributes(attribute.Int64("actor_id", ctx.Doer.ID))
+	} else {
+		span.SetAttributes(attribute.Int64("actor_id", 0))
 	}
+	if ctx.Doer == nil || (setting.Service.RequireSignInViewStrict && ctx.Doer.IsGhost()) {
+		span.SetAttributes(attribute.String("outcome", "refused_anonymous"))
+		APIUnauthorizedError(ctx)
+		return
+	}
+	span.SetAttributes(attribute.String("outcome", "granted"))
 }
 
 // VerifyImageName is a middleware which checks if the image name is allowed
@@ -147,12 +166,14 @@ func VerifyImageName(ctx *context.Context) {
 // DetermineSupport is used to test if the registry supports OCI
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#determining-support
 func DetermineSupport(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeContainer).End()
 	writeResponseHeaders(ctx.Resp, &containerHeaders{Status: http.StatusOK})
 }
 
 // Authenticate creates a token for the current user
 // If the current user is anonymous, the ghost user is used unless RequireSignInView is enabled.
 func Authenticate(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_token_issue", packages_model.TypeContainer).End()
 	u := ctx.Doer
 	packageScope := auth_service.GetAccessScope(ctx.Data)
 	if u == nil {
@@ -176,6 +197,11 @@ func Authenticate(ctx *context.Context) {
 		}
 	}
 
+	helper.SetPackageAttrs(ctx,
+		attribute.Int64("package_token_user_id", u.ID),
+		attribute.String("token_scope", string(packageScope)),
+		attribute.Bool("require_signin_strict", setting.Service.RequireSignInViewStrict),
+	)
 	token, err := packages_service.CreateAuthorizationToken(u, packageScope)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -189,6 +215,7 @@ func Authenticate(ctx *context.Context) {
 
 // https://distribution.github.io/distribution/spec/auth/oauth/
 func AuthenticateNotImplemented(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeContainer).End()
 	// This optional endpoint can be used to authenticate a client.
 	// It must implement the specification described in:
 	// https://datatracker.ietf.org/doc/html/rfc6749
@@ -200,6 +227,7 @@ func AuthenticateNotImplemented(ctx *context.Context) {
 
 // https://docs.docker.com/registry/spec/api/#listing-repositories
 func GetRepositoryList(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeContainer).End()
 	n := ctx.FormInt("n")
 	if n <= 0 || n > 100 {
 		n = 100
@@ -235,6 +263,7 @@ func GetRepositoryList(ctx *context.Context) {
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#single-post
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pushing-a-blob-in-chunks
 func PostBlobsUploads(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeContainer).End()
 	image := ctx.PathParam("image")
 
 	mount := ctx.FormTrim("mount")
@@ -275,6 +304,7 @@ func PostBlobsUploads(ctx *context.Context) {
 			return
 		}
 		defer buf.Close()
+		helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 		if digest != digestFromHashSummer(buf) {
 			apiErrorDefined(ctx, errDigestInvalid)
@@ -323,6 +353,7 @@ func PostBlobsUploads(ctx *context.Context) {
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pushing-a-blob-in-chunks
 func GetBlobsUpload(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeContainer).End()
 	image := ctx.PathParam("image")
 	uuid := ctx.PathParam("uuid")
 
@@ -351,6 +382,7 @@ func GetBlobsUpload(ctx *context.Context) {
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#single-post
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pushing-a-blob-in-chunks
 func PatchBlobsUpload(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeContainer).End()
 	image := ctx.PathParam("image")
 
 	uploader, err := container_service.NewBlobUploader(ctx, ctx.PathParam("uuid"))
@@ -399,6 +431,7 @@ func PatchBlobsUpload(ctx *context.Context) {
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pushing-a-blob-in-chunks
 func PutBlobsUpload(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeContainer).End()
 	image := ctx.PathParam("image")
 
 	digest := ctx.FormTrim("digest")
@@ -468,6 +501,7 @@ func PutBlobsUpload(ctx *context.Context) {
 
 // https://docs.docker.com/registry/spec/api/#delete-blob-upload
 func DeleteBlobsUpload(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeContainer).End()
 	uuid := ctx.PathParam("uuid")
 
 	_, err := packages_model.GetBlobUploadByID(ctx, uuid)
@@ -503,6 +537,7 @@ func getBlobFromContext(ctx *context.Context) (*packages_model.PackageFileDescri
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#checking-if-content-exists-in-the-registry
 func HeadBlob(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeContainer).End()
 	blob, err := getBlobFromContext(ctx)
 	if err != nil {
 		if errors.Is(err, container_model.ErrContainerBlobNotExist) {
@@ -522,6 +557,7 @@ func HeadBlob(ctx *context.Context) {
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pulling-blobs
 func GetBlob(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeContainer).End()
 	blob, err := getBlobFromContext(ctx)
 	if err != nil {
 		if errors.Is(err, container_model.ErrContainerBlobNotExist) {
@@ -538,6 +574,7 @@ func GetBlob(ctx *context.Context) {
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#deleting-blobs
 func DeleteBlob(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeContainer).End()
 	d := digest.Digest(ctx.PathParam("digest"))
 	if d.Validate() != nil {
 		apiErrorDefined(ctx, errBlobUnknown)
@@ -554,6 +591,7 @@ func DeleteBlob(ctx *context.Context) {
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pushing-manifests
 func PutManifest(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeContainer).End()
 	reference := ctx.PathParam("reference")
 
 	mci := &manifestCreationInfo{
@@ -564,6 +602,7 @@ func PutManifest(ctx *context.Context) {
 		Reference: reference,
 		IsTagged:  digest.Digest(reference).Validate() != nil,
 	}
+	helper.SetPackageAttrs(ctx, attribute.String("container_reference", util.EllipsisDisplayString(reference, 200)), attribute.Bool("container_reference_tagged", mci.IsTagged))
 
 	if mci.IsTagged && !globalVars().referencePattern.MatchString(reference) {
 		apiErrorDefined(ctx, errManifestInvalid.WithMessage("Tag is invalid"))
@@ -577,6 +616,7 @@ func PutManifest(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	if buf.Size() > maxManifestSize {
 		apiErrorDefined(ctx, errManifestInvalid.WithMessage("Manifest exceeds maximum size").WithStatusCode(http.StatusRequestEntityTooLarge))
@@ -641,6 +681,7 @@ func getManifestFromContext(ctx *context.Context) (_ *packages_model.PackageFile
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#checking-if-content-exists-in-the-registry
 func HeadManifest(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeContainer).End()
 	manifest, contentType, err := getManifestFromContext(ctx)
 	if err != nil {
 		if errors.Is(err, container_model.ErrContainerBlobNotExist) {
@@ -660,6 +701,7 @@ func HeadManifest(ctx *context.Context) {
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pulling-manifests
 func GetManifest(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeContainer).End()
 	manifest, contentType, err := getManifestFromContext(ctx)
 	if err != nil {
 		if errors.Is(err, container_model.ErrContainerBlobNotExist) {
@@ -675,6 +717,7 @@ func GetManifest(ctx *context.Context) {
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#deleting-tags
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#deleting-manifests
 func DeleteManifest(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeContainer).End()
 	opts, err := getBlobSearchOptionsFromContext(ctx)
 	if err != nil {
 		apiErrorDefined(ctx, errManifestUnknown)
@@ -732,6 +775,7 @@ func serveBlob(ctx *context.Context, pfd *packages_model.PackageFileDescriptor, 
 
 // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#content-discovery
 func GetTagsList(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeContainer).End()
 	image := ctx.PathParam("image")
 
 	if _, err := packages_model.GetPackageByName(ctx, ctx.Package.Owner.ID, packages_model.TypeContainer, image); err != nil {

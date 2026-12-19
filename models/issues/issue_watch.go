@@ -11,6 +11,9 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // IssueWatch is connection request for receiving issue notification.
@@ -31,7 +34,28 @@ func init() {
 type IssueWatchList []*IssueWatch
 
 // CreateOrUpdateIssueWatch set watching for a user and issue
-func CreateOrUpdateIssueWatch(ctx context.Context, userID, issueID int64, isWatching bool) error {
+func CreateOrUpdateIssueWatch(ctx context.Context, userID, issueID int64, isWatching bool) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_watch_set", trace.WithAttributes(
+		attribute.Int64("issue_id", issueID),
+		attribute.Int64("user_id", userID),
+		attribute.Bool("issue_watch_requested", isWatching),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	defer func() {
+		if err != nil {
+			return
+		}
+		var rows, watching int64
+		if rows, err = countRows(ctx, "issue_watch", "user_id = ? AND issue_id = ?", userID, issueID); err != nil {
+			return
+		}
+		if watching, err = countRows(ctx, "issue_watch", "user_id = ? AND issue_id = ? AND is_watching = ?", userID, issueID, true); err != nil {
+			return
+		}
+		span.SetAttributes(attribute.Int64("issue_watch_rows_after", rows), attribute.Bool("issue_watching_after", watching > 0))
+	}()
+
 	iw, exists, err := GetIssueWatch(ctx, userID, issueID)
 	if err != nil {
 		return err
@@ -129,10 +153,23 @@ func CountIssueWatchers(ctx context.Context, issueID int64) (int64, error) {
 }
 
 // RemoveIssueWatchersByRepoID remove issue watchers by repoID
-func RemoveIssueWatchersByRepoID(ctx context.Context, userID, repoID int64) error {
-	_, err := db.GetEngine(ctx).
+func RemoveIssueWatchersByRepoID(ctx context.Context, userID, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_user_issue_state_remove", trace.WithAttributes(
+		attribute.String("issue_state_kind", "watch"),
+		attribute.Int64("user_id", userID),
+		attribute.Int64("repo_id", repoID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	deleted, err := db.GetEngine(ctx).
 		Join("INNER", "issue", "`issue`.id = `issue_watch`.issue_id AND `issue`.repo_id = ?", repoID).
 		Where("`issue_watch`.user_id = ?", userID).
 		Delete(new(IssueWatch))
+	if err != nil {
+		return err
+	}
+	left, err := countRows(ctx, "issue_watch", "user_id = ? AND issue_id IN (SELECT id FROM issue WHERE repo_id = ?)", userID, repoID)
+	span.SetAttributes(attribute.Int64("issue_state_rows_deleted", deleted), attribute.Int64("issue_state_rows_left", left))
 	return err
 }

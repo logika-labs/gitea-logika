@@ -6,6 +6,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +22,8 @@ import (
 
 	"gitea.com/go-chi/session"
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newDumpCommand() *cli.Command {
@@ -98,36 +101,49 @@ func newDumpCommand() *cli.Command {
 	}
 }
 
-func fatal(format string, args ...any) {
+// fatal ends the dump's span as failed before log.Fatal exits, which skips every deferred call
+func fatal(span trace.Span, outcome, format string, args ...any) {
+	endSpan(span, outcome, fmt.Errorf(format, args...))
 	log.Fatal(format, args...)
 }
 
-func runDump(ctx context.Context, cmd *cli.Command) error {
+func runDump(ctx context.Context, cmd *cli.Command) (err error) {
 	setting.MustInstalled()
+
+	var parts []string
+	ctx, span := tracer.Start(ctx, "dump", trace.WithAttributes(
+		attribute.Bool("dump_skip_db", cmd.Bool("skip-db")),
+		attribute.Bool("dump_skip_repositories", cmd.Bool("skip-repository")),
+	))
+	defer func() {
+		span.SetAttributes(attribute.StringSlice("dump_parts", parts))
+		endSpan(span, "", err)
+	}()
 
 	quite := cmd.Bool("quiet")
 	verbose := cmd.Bool("verbose")
 	if verbose && quite {
-		fatal("Option --quiet and --verbose cannot both be set")
+		fatal(span, "refused_invalid_flags", "Option --quiet and --verbose cannot both be set")
 	}
 
 	// outFileName is either "-" or a file name (will be made absolute)
 	outFileName, outType := dump.PrepareFileNameAndType(cmd.String("file"), cmd.String("type"))
+	span.SetAttributes(attribute.String("dump_format", outType), attribute.Bool("dump_to_stdout", outFileName == "-"))
 	if outType == "" {
-		fatal("Invalid output type")
+		fatal(span, "refused_invalid_flags", "Invalid output type")
 	}
 
 	outFile := os.Stdout
 	if outFileName != "-" {
 		var err error
 		if outFileName, err = filepath.Abs(outFileName); err != nil {
-			fatal("Unable to get absolute path of dump file: %v", err)
+			fatal(span, "", "Unable to get absolute path of dump file: %v", err)
 		}
 		if exist, _ := util.IsExist(outFileName); exist {
-			fatal("Dump file %q exists", outFileName)
+			fatal(span, "refused_file_exists", "Dump file %q exists", outFileName)
 		}
 		if outFile, err = os.Create(outFileName); err != nil {
-			fatal("Unable to create dump file %q: %v", outFileName, err)
+			fatal(span, "", "Unable to create dump file %q: %v", outFileName, err)
 		}
 		defer outFile.Close()
 	}
@@ -137,7 +153,7 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 	setting.DisableLoggerInit()
 	setting.LoadSettings() // cannot access session settings otherwise
 
-	err := db.InitEngine(ctx)
+	err = db.InitEngine(ctx)
 	if err != nil {
 		return err
 	}
@@ -148,14 +164,14 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 
 	dumper, err := dump.NewDumper(ctx, outType, outFile)
 	if err != nil {
-		fatal("Failed to create archive %q: %v", outFile, err)
+		fatal(span, "", "Failed to create archive %q: %v", outFileName, err)
 		return err
 	}
 	dumper.Verbose = verbose
 	dumper.GlobalExcludeAbsPath(outFileName)
 	defer func() {
 		if err := dumper.Close(); err != nil {
-			fatal("Failed to save archive %q: %v", outFileName, err)
+			fatal(span, "", "Failed to save archive %q: %v", outFileName, err)
 		}
 	}()
 
@@ -164,8 +180,9 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 	} else {
 		log.Info("Dumping local repositories... %s", setting.RepoRootPath)
 		if err := dumper.AddRecursiveExclude("repos", setting.RepoRootPath, nil); err != nil {
-			fatal("Failed to include repositories: %v", err)
+			fatal(span, "", "Failed to include repositories: %v", err)
 		}
+		parts = append(parts, "repos")
 
 		if cmd.IsSet("skip-lfs-data") && cmd.Bool("skip-lfs-data") {
 			log.Info("Skip dumping LFS data")
@@ -178,7 +195,7 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 			}
 			return dumper.AddFileByReader(object, info, path.Join("data", "lfs", objPath))
 		}); err != nil {
-			fatal("Failed to dump LFS objects: %v", err)
+			fatal(span, "", "Failed to dump LFS objects: %v", err)
 		}
 	}
 
@@ -189,12 +206,12 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 	} else {
 		tmpDir := cmd.String("tempdir")
 		if _, err := os.Stat(tmpDir); os.IsNotExist(err) {
-			fatal("Path does not exist: %s", tmpDir)
+			fatal(span, "refused_invalid_flags", "Path does not exist: %s", tmpDir)
 		}
 
 		dbDump, err := os.CreateTemp(tmpDir, "gitea-db.sql")
 		if err != nil {
-			fatal("Failed to create tmp file: %v", err)
+			fatal(span, "", "Failed to create tmp file: %v", err)
 		}
 		defer func() {
 			_ = dbDump.Close()
@@ -211,18 +228,20 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 		}
 
 		if err := db.DumpDatabase(dbDump.Name(), targetDBType); err != nil {
-			fatal("Failed to dump database: %v", err)
+			fatal(span, "", "Failed to dump database: %v", err)
 		}
 
 		if err = dumper.AddFileByPath("gitea-db.sql", dbDump.Name()); err != nil {
-			fatal("Failed to include gitea-db.sql: %v", err)
+			fatal(span, "", "Failed to include gitea-db.sql: %v", err)
 		}
+		parts = append(parts, "db")
 	}
 
 	log.Info("Adding custom configuration file from %s", setting.CustomConf)
 	if err = dumper.AddFileByPath("app.ini", setting.CustomConf); err != nil {
-		fatal("Failed to include specified app.ini: %v", err)
+		fatal(span, "", "Failed to include specified app.ini: %v", err)
 	}
+	parts = append(parts, "app.ini")
 
 	if cmd.IsSet("skip-custom-dir") && cmd.Bool("skip-custom-dir") {
 		log.Info("Skipping custom directory")
@@ -231,7 +250,7 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 		if err == nil && customDir.IsDir() {
 			if is, _ := dump.IsSubdir(setting.AppDataPath, setting.CustomPath); !is {
 				if err := dumper.AddRecursiveExclude("custom", setting.CustomPath, nil); err != nil {
-					fatal("Failed to include custom: %v", err)
+					fatal(span, "", "Failed to include custom: %v", err)
 				}
 			} else {
 				log.Info("Custom dir %s is inside data dir %s, skipped", setting.CustomPath, setting.AppDataPath)
@@ -269,8 +288,9 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 		excludes = append(excludes, setting.RepoArchive.Storage.Path)
 		excludes = append(excludes, setting.Log.RootPath)
 		if err := dumper.AddRecursiveExclude("data", setting.AppDataPath, excludes); err != nil {
-			fatal("Failed to include data directory: %v", err)
+			fatal(span, "", "Failed to include data directory: %v", err)
 		}
+		parts = append(parts, "data")
 	}
 
 	if cmd.IsSet("skip-attachment-data") && cmd.Bool("skip-attachment-data") {
@@ -282,7 +302,7 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 		}
 		return dumper.AddFileByReader(object, info, path.Join("data", "attachments", objPath))
 	}); err != nil {
-		fatal("Failed to dump attachments: %v", err)
+		fatal(span, "", "Failed to dump attachments: %v", err)
 	}
 
 	if cmd.IsSet("skip-package-data") && cmd.Bool("skip-package-data") {
@@ -296,7 +316,7 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 		}
 		return dumper.AddFileByReader(object, info, path.Join("data", "packages", objPath))
 	}); err != nil {
-		fatal("Failed to dump packages: %v", err)
+		fatal(span, "", "Failed to dump packages: %v", err)
 	}
 
 	// Doesn't check if LogRootPath exists before processing --skip-log intentionally,
@@ -311,7 +331,7 @@ func runDump(ctx context.Context, cmd *cli.Command) error {
 		}
 		if isExist {
 			if err := dumper.AddRecursiveExclude("log", setting.Log.RootPath, nil); err != nil {
-				fatal("Failed to include log: %v", err)
+				fatal(span, "", "Failed to include log: %v", err)
 			}
 		}
 	}

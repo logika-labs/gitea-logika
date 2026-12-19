@@ -8,9 +8,12 @@ import (
 
 	repo_model "gitea.dev/models/repo"
 	unit_model "gitea.dev/models/unit"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	release_service "gitea.dev/services/release"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetReleaseByTag get a single release of a repository by tag name
@@ -41,6 +44,8 @@ func GetReleaseByTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Release"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetReleaseByTag"))
+	defer span.End()
 
 	tag := ctx.PathParam("tag")
 
@@ -59,8 +64,10 @@ func GetReleaseByTag(ctx *context.APIContext) {
 		return
 	}
 
+	logRelease(ctx, release, "")
 	if release.IsDraft { // only the users with write access can see draft releases
-		if !ctx.IsSigned || !ctx.Repo.Permission.CanWrite(unit_model.TypeReleases) {
+		logTokenRepoWriteScope(ctx)
+		if !logReleaseDraftAccess(ctx, ctx.IsSigned && ctx.Repo.Permission.CanWrite(unit_model.TypeReleases)) {
 			ctx.APIErrorNotFound()
 			return
 		}
@@ -101,8 +108,11 @@ func DeleteReleaseByTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_release_by_tag")
+	defer span.End()
 
 	tag := ctx.PathParam("tag")
+	span.LogAPIAttrs(attribute.String("tag_name", tag), attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit_model.TypeReleases))))
 
 	release, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, tag)
 	if err != nil {
@@ -113,19 +123,30 @@ func DeleteReleaseByTag(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logRelease(ctx, release, "")
 
 	if release.IsTag {
+		span.Outcome("refused_tag_only")
 		ctx.APIErrorNotFound()
 		return
 	}
 
 	if err = release_service.DeleteReleaseByID(ctx, ctx.Repo.Repository, release, ctx.Doer, false); err != nil {
 		if release_service.IsErrProtectedTagName(err) {
+			span.Outcome("refused_protected_tag")
 			ctx.APIError(http.StatusUnprocessableEntity, "user not allowed to delete protected tag")
 			return
 		}
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if after, err := repo_model.GetReleaseByID(ctx, release.ID); err == nil {
+		logRelease(ctx, after, "_after")
+		span.LogAPIAttrs(attribute.Bool("release_exists_after", !after.IsTag))
+	} else if repo_model.IsErrReleaseNotExist(err) {
+		span.LogAPIAttrs(attribute.Bool("release_exists_after", false))
+	} else {
+		span.Fail(err)
 	}
 
 	ctx.Status(http.StatusNoContent)

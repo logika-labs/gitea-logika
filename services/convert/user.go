@@ -10,6 +10,9 @@ import (
 	user_model "gitea.dev/models/user"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func UserTypeToString(t user_model.UserType) api.UserTypeString {
@@ -52,10 +55,36 @@ func ToUser(ctx context.Context, user, doer *user_model.User) *api.User {
 
 // ToUsers convert list of user_model.User to list of api.User
 func ToUsers(ctx context.Context, doer *user_model.User, users []*user_model.User) []*api.User {
+	_, span := tracer.Start(ctx, "convert_users", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.Int("rows_in", len(users)))...))
+	var self, emailPrivate, emailShown, emailPrivateShown int
 	result := make([]*api.User, len(users))
 	for i := range users {
 		result[i] = ToUser(ctx, users[i], doer)
+		if users[i] == nil {
+			continue
+		}
+		shown := result[i].Email == users[i].Email && users[i].Email != users[i].GetPlaceholderEmail()
+		if doer != nil && users[i].ID == doer.ID {
+			self++
+		}
+		if users[i].KeepEmailPrivate {
+			emailPrivate++
+		}
+		if shown {
+			emailShown++
+			if users[i].KeepEmailPrivate {
+				emailPrivateShown++
+			}
+		}
 	}
+	span.SetAttributes(
+		attribute.Int("users_self", self),
+		attribute.Int("users_email_private", emailPrivate),
+		attribute.Int("users_email_shown", emailShown),
+		attribute.Int("users_email_private_shown", emailPrivateShown),
+	)
+	span.End()
 	return result
 }
 

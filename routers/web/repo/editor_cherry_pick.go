@@ -7,14 +7,19 @@ import (
 	"bytes"
 	"net/http"
 
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	"gitea.dev/services/repository/files"
 )
 
 func CherryPick(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "editor_cherry_pick", unit.TypeCode)
+	defer span.End()
+
 	prepareEditorPage(ctx, "_cherrypick")
 	if ctx.Written() {
 		return
@@ -41,6 +46,9 @@ func CherryPick(ctx *context.Context) {
 }
 
 func CherryPickPost(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "cherry_pick")
+	defer span.End()
+
 	fromCommitID := ctx.PathParam("sha")
 	parsed := prepareEditorCommitSubmittedForm[*forms.CherryPickForm](ctx)
 	if ctx.Written() {

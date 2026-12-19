@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"strings"
 
+	packages_model "gitea.dev/models/packages"
 	conan_model "gitea.dev/models/packages/conan"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/json"
 	conan_module "gitea.dev/modules/packages/conan"
+	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 )
 
@@ -22,6 +24,7 @@ type SearchResult struct {
 
 // SearchRecipes searches all recipes matching the query
 func SearchRecipes(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	q := ctx.FormTrim("q")
 
 	opts := parseQuery(ctx.Package.Owner, q)
@@ -31,6 +34,7 @@ func SearchRecipes(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, opts.OwnerID, 0, q, "", len(results))
 
 	jsonResponse(ctx, http.StatusOK, &SearchResult{
 		Results: results,
@@ -63,11 +67,13 @@ func parseQuery(owner *user_model.User, query string) *conan_model.RecipeSearchO
 
 // SearchPackagesV1 searches all packages of a recipe (Conan v1 endpoint)
 func SearchPackagesV1(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	searchPackages(ctx, true)
 }
 
 // SearchPackagesV2 searches all packages of a recipe (Conan v2 endpoint)
 func SearchPackagesV2(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	searchPackages(ctx, false)
 }
 

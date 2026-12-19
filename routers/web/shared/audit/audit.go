@@ -14,8 +14,11 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ViewOptions configures a scoped audit log listing. The admin view leaves
@@ -35,6 +38,16 @@ var filterableOrigins = []audit_model.Origin{audit_model.OriginUI, audit_model.O
 // publishes the applied values to ctx.Data so the filter form can render its
 // current state. The listing and the export share it to stay in sync.
 func SearchOptionsFromRequest(ctx *context.Context, scopeType audit_model.ScopeType, scopeID int64) *audit_model.EventSearchOptions {
+	op := webop.StartWebOp(ctx, "web_audit_log_filter",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.String("audit_filter_scope_type", string(scopeType)),
+		attribute.Int64("audit_filter_scope_id", scopeID),
+		attribute.String("audit_filter_action_requested", ctx.FormString("action")),
+		attribute.String("audit_filter_origin_requested", ctx.FormString("origin")),
+		attribute.Bool("audit_filter_actor_given", ctx.FormTrim("actor") != ""),
+	)
+	defer op.End()
 	// only the two known sort values are accepted, anything else falls back to the default
 	sort := util.Iif(audit_model.EventSort(ctx.FormString("sort")) == audit_model.SortTimestampAsc, audit_model.SortTimestampAsc, audit_model.SortTimestampDesc)
 
@@ -62,6 +75,14 @@ func SearchOptionsFromRequest(ctx *context.Context, scopeType audit_model.ScopeT
 			opts.ActorID = u.ID
 		}
 	}
+
+	op.SetWebAttrs(
+		attribute.String("audit_filter_action", string(opts.Action)),
+		attribute.String("audit_filter_action_prefix", string(opts.ActionPrefix)),
+		attribute.String("audit_filter_origin", string(opts.Origin)),
+		attribute.Int64("audit_filter_actor_id", opts.ActorID),
+	)
+	op.Outcome("applied")
 
 	ctx.Data["AuditSort"] = string(opts.Sort)
 	ctx.Data["AuditFilterAction"] = string(opts.Action)

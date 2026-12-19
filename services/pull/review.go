@@ -20,6 +20,9 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/services/gitdiff"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func isErrBlameNotFoundOrNotEnoughLines(err error) bool {
@@ -298,7 +301,38 @@ func createCodeComment(ctx context.Context, doer *user_model.User, repo *repo_mo
 }
 
 // SubmitReview creates a review out of the existing pending review or creates a new one if no pending review exist
-func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repository, issue *issues_model.Issue, reviewType issues_model.ReviewType, content, commitID string, attachmentUUIDs []string) (*issues_model.Review, *issues_model.Comment, error) {
+func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repository, issue *issues_model.Issue, reviewType issues_model.ReviewType, content, commitID string, attachmentUUIDs []string) (_ *issues_model.Review, _ *issues_model.Comment, err error) {
+	ctx, span := tracer.Start(ctx, "pull_review_submit", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.String("review_type", reviewTypeName(reviewType)),
+		attribute.String("review_commit_sha", commitID),
+		attribute.Int64("pr_poster_id", issue.PosterID),
+		attribute.Bool("issue_is_closed", issue.IsClosed),
+	))
+	outcome := "failed"
+	var stored *issues_model.Review
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if stored != nil {
+			var after issues_model.Review
+			if has, errGet := db.GetEngine(ctx).ID(stored.ID).Get(&after); errGet != nil || !has {
+				failSpan(span, errors.Join(errGet, util.Iif(has, nil, error(util.ErrNotExist))))
+			} else {
+				span.SetAttributes(
+					attribute.Int64("review_id", after.ID),
+					attribute.String("review_type_after", reviewTypeName(after.Type)),
+					attribute.Bool("review_stale_after", after.Stale),
+					attribute.Int64("reviewer_id_after", after.ReviewerID),
+				)
+			}
+		}
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if err := issue.LoadPullRequest(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -309,6 +343,7 @@ func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repos
 		stale = false
 	} else {
 		if issue.IsClosed {
+			outcome = "refused_closed"
 			return nil, nil, ErrSubmitReviewOnClosedPR
 		}
 
@@ -316,6 +351,7 @@ func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repos
 		if err != nil {
 			return nil, nil, err
 		}
+		span.SetAttributes(attribute.String("head_sha", headCommitID))
 
 		if headCommitID == commitID {
 			stale = false
@@ -329,8 +365,13 @@ func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repos
 
 	review, comm, err := issues_model.SubmitReview(ctx, doer, issue, reviewType, content, commitID, stale, attachmentUUIDs)
 	if err != nil {
+		if issues_model.IsContentEmptyErr(err) {
+			outcome = "refused_empty"
+		}
 		return nil, nil, err
 	}
+	stored = review
+	outcome = "done"
 	if reviewType == issues_model.ReviewTypePending {
 		return review, nil, nil
 	}
@@ -339,9 +380,11 @@ func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repos
 	if err != nil {
 		return nil, nil, err
 	}
+	span.SetAttributes(attribute.Int("review_content_length", len(comm.Content)), attribute.Int("review_mentions_found", len(mentions)))
 
 	notify_service.PullRequestReview(ctx, pr, review, comm, mentions)
 
+	codeComments, codeMentions, codeContentLength := 0, 0, 0
 	for _, lines := range review.CodeComments {
 		for _, comments := range lines {
 			for _, codeComment := range comments {
@@ -349,10 +392,14 @@ func SubmitReview(ctx context.Context, doer *user_model.User, gitRepo *git.Repos
 				if err != nil {
 					return nil, nil, err
 				}
+				codeComments++
+				codeContentLength += len(codeComment.Content)
+				codeMentions += len(mentions)
 				notify_service.PullRequestCodeComment(ctx, pr, codeComment, mentions)
 			}
 		}
 	}
+	span.SetAttributes(attribute.Int("code_comments_notified", codeComments), attribute.Int("code_comment_mentions_found", codeMentions), attribute.Int("code_comments_content_length", codeContentLength))
 
 	return review, comm, nil
 }
@@ -403,12 +450,32 @@ func DismissApprovalReviews(ctx context.Context, doer *user_model.User, pull *is
 
 // DismissReview dismissing stale review by repo admin
 func DismissReview(ctx context.Context, reviewID, repoID int64, message string, doer *user_model.User, isDismiss, dismissPriors bool) (comment *issues_model.Comment, err error) {
+	ctx, span := tracer.Start(ctx, "pull_review_dismiss", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("review_id", reviewID),
+		attribute.Int64("repo_id", repoID),
+		attribute.Bool("is_dismiss", isDismiss),
+		attribute.Bool("dismiss_priors", dismissPriors),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "done" {
+			span.SetAttributes(attribute.Bool("review_dismissed_after", readBool(ctx, "review", "dismissed", reviewID)))
+		}
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	review, err := issues_model.GetReviewByID(ctx, reviewID)
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.String("review_type", reviewTypeName(review.Type)))
 
 	if review.Type != issues_model.ReviewTypeApprove && review.Type != issues_model.ReviewTypeReject {
+		outcome = "refused_type"
 		return nil, errors.New("not need to dismiss this review because it's type is not Approve or change request")
 	}
 
@@ -417,14 +484,17 @@ func DismissReview(ctx context.Context, reviewID, repoID int64, message string, 
 		return nil, err
 	}
 
+	span.SetAttributes(attribute.Int64("review_repo_id", review.Issue.RepoID), attribute.Bool("issue_is_closed", review.Issue.IsClosed))
 	// Check if the review's repoID is the one we're currently expecting.
 	if review.Issue.RepoID != repoID {
+		outcome = "refused_other_repo"
 		return nil, errors.New("reviews's repository is not the same as the one we expect")
 	}
 
 	issue := review.Issue
 
 	if issue.IsClosed {
+		outcome = "refused_closed"
 		return nil, ErrDismissRequestOnClosedPR{}
 	}
 
@@ -432,7 +502,9 @@ func DismissReview(ctx context.Context, reviewID, repoID int64, message string, 
 		if err := issue.LoadPullRequest(ctx); err != nil {
 			return nil, err
 		}
+		span.SetAttributes(attribute.Bool("pr_has_merged", issue.PullRequest.HasMerged))
 		if issue.PullRequest.HasMerged {
+			outcome = "refused_closed"
 			return nil, ErrDismissRequestOnClosedPR{}
 		}
 	}
@@ -457,6 +529,7 @@ func DismissReview(ctx context.Context, reviewID, repoID int64, message string, 
 		}
 	}
 
+	outcome = "done"
 	if !isDismiss {
 		return nil, nil //nolint:nilnil // return nil because this is not a dismiss action
 	}
@@ -484,4 +557,20 @@ func DismissReview(ctx context.Context, reviewID, repoID int64, message string, 
 	notify_service.PullReviewDismiss(ctx, doer, review, comment)
 
 	return comment, nil
+}
+
+func reviewTypeName(t issues_model.ReviewType) string {
+	switch t {
+	case issues_model.ReviewTypePending:
+		return "pending"
+	case issues_model.ReviewTypeApprove:
+		return "approve"
+	case issues_model.ReviewTypeComment:
+		return "comment"
+	case issues_model.ReviewTypeReject:
+		return "reject"
+	case issues_model.ReviewTypeRequest:
+		return "request"
+	}
+	return "unknown"
 }

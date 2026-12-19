@@ -13,12 +13,17 @@ import (
 
 	process_module "gitea.dev/modules/process"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Processes prints out the processes
 func Processes(ctx *context.PrivateContext) {
 	pid := ctx.FormString("cancel-pid")
+	op := startPrivateOp(ctx, "private_manager_command", attribute.String("manager_command", "processes"))
+	defer op.end()
 	if pid != "" {
+		op.setPrivateAttrs(attribute.Bool("process_cancel_requested", true))
 		process_module.GetManager().Cancel(process_module.IDType(pid))
 		runtime.Gosched()
 		time.Sleep(100 * time.Millisecond)
@@ -36,13 +41,14 @@ func Processes(ctx *context.PrivateContext) {
 	if stacktraces {
 		processes, processCount, goroutineCount, err = process_module.GetManager().ProcessStacktraces(flat, noSystem)
 		if err != nil {
-			ctx.PrivateInternalErrorf("Failed to get stacktraces: %v", err)
+			op.failPrivatef("Failed to get stacktraces: %v", err)
 			return
 		}
 	} else {
 		processes, processCount = process_module.GetManager().Processes(flat, noSystem)
 	}
 
+	op.setPrivateOutcome("done")
 	if json {
 		ctx.JSON(http.StatusOK, map[string]any{
 			"TotalNumberOfGoroutines": goroutineCount,
@@ -56,6 +62,8 @@ func Processes(ctx *context.PrivateContext) {
 	ctx.Resp.WriteHeader(http.StatusOK)
 
 	if err := writeProcesses(ctx.Resp, processes, processCount, goroutineCount, "", flat); err != nil {
+		op.recordPrivateError(err)
+		op.setPrivateOutcome("failed")
 		if !ctx.Written() {
 			ctx.PrivateInternalErrorf("Failed to get stacktraces: %v", err)
 		}

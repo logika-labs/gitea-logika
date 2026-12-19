@@ -12,9 +12,26 @@ import (
 	"gitea.dev/modules/lfstransfer/backend"
 
 	"github.com/charmbracelet/git-lfs-transfer/transfer"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
-func Main(ctx context.Context, ownerName, repoName, verb, token string) error {
+var tracer = otel.Tracer("gitea.dev/modules/lfstransfer")
+
+func Main(ctx context.Context, ownerName, repoName, verb, token string) (err error) {
+	ctx, span := tracer.Start(ctx, "lfs_transfer_session", trace.WithAttributes(attribute.String("lfs_operation", verb)))
+	outcome := "done"
+	defer func() {
+		if err != nil && outcome == "done" {
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	logger := newLogger()
 	backendReqPath := fmt.Sprintf("api/internal/repo/%s/%s.git/info/lfs", url.PathEscape(ownerName), url.PathEscape(repoName))
 	giteaBackend, err := backend.New(ctx, backendReqPath, verb, token, logger)
@@ -39,6 +56,7 @@ func Main(ctx context.Context, ownerName, repoName, verb, token string) error {
 	case "download":
 		return p.ProcessCommands(transfer.DownloadOperation)
 	default:
+		outcome = "refused_unknown_operation"
 		return fmt.Errorf("unknown operation %q", verb)
 	}
 }

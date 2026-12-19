@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"html/template"
+	"unicode/utf8"
 
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
@@ -17,6 +18,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -258,7 +261,18 @@ func GetSearchOrderByBySortType(sortType string) db.SearchOrderBy {
 
 // NewProject creates a new Project
 // The title will be cut off at 255 characters if it's longer than 255 characters.
-func NewProject(ctx context.Context, p *Project) error {
+func NewProject(ctx context.Context, p *Project) (err error) {
+	ctx, span := tracer.Start(ctx, "project_record_create", trace.WithAttributes(
+		attribute.Int64("repo_id", p.RepoID),
+		attribute.Int64("owner_id", p.OwnerID),
+		attribute.Int64("actor_id", p.CreatorID),
+		attribute.Int64("project_type", int64(p.Type)),
+		attribute.Int64("project_template_requested", int64(p.TemplateType)),
+		attribute.Int64("project_card_type_requested", int64(p.CardType)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	if !IsTemplateTypeValid(p.TemplateType) {
 		p.TemplateType = TemplateTypeNone
 	}
@@ -268,12 +282,16 @@ func NewProject(ctx context.Context, p *Project) error {
 	}
 
 	if !IsTypeValid(p.Type) {
+		outcome = "refused_invalid_type"
 		return util.NewInvalidArgumentErrorf("project type is not valid")
 	}
 
 	p.Title = util.EllipsisDisplayString(p.Title, 255)
 
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		if err := setRepoProjectNums(ctx, span, p.RepoID, false); err != nil {
+			return err
+		}
 		if err := db.Insert(ctx, p); err != nil {
 			return err
 		}
@@ -284,7 +302,18 @@ func NewProject(ctx context.Context, p *Project) error {
 			}
 		}
 
-		return createDefaultColumnsForProject(ctx, p)
+		if err := createDefaultColumnsForProject(ctx, p); err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int64("project_id", p.ID),
+			attribute.Int64("project_template_stored", int64(p.TemplateType)),
+			attribute.Int64("project_card_type_stored", int64(p.CardType)),
+		)
+		if err := setProjectColumns(ctx, span, p.ID, true); err != nil {
+			return err
+		}
+		return setRepoProjectNums(ctx, span, p.RepoID, true)
 	})
 }
 
@@ -342,18 +371,40 @@ func GetAllProjectsIDsByOwnerIDAndType(ctx context.Context, ownerID int64, proje
 }
 
 // UpdateProject updates project properties
-func UpdateProject(ctx context.Context, p *Project) error {
+func UpdateProject(ctx context.Context, p *Project) (err error) {
+	ctx, span := tracer.Start(ctx, "project_record_update", trace.WithAttributes(
+		attribute.Int64("project_id", p.ID),
+		attribute.Int64("repo_id", p.RepoID),
+		attribute.Int64("project_card_type_requested", int64(p.CardType)),
+	))
+	defer func() { endSpan(span, err, "done") }()
+
 	if !IsCardTypeValid(p.CardType) {
 		p.CardType = CardTypeTextOnly
 	}
 
 	p.Title = util.EllipsisDisplayString(p.Title, 255)
-	_, err := db.GetEngine(ctx).ID(p.ID).Cols(
+	if _, err = db.GetEngine(ctx).ID(p.ID).Cols(
 		"title",
 		"description",
 		"card_type",
-	).Update(p)
-	return err
+	).Update(p); err != nil {
+		return err
+	}
+	var stored struct {
+		CardType int64
+		Title    string
+	}
+	found, err := db.GetEngine(ctx).Table("project").Where("id = ?", p.ID).Cols("card_type", "title").Get(&stored.CardType, &stored.Title)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Bool("project_found", found),
+		attribute.Int64("project_card_type_stored", stored.CardType),
+		attribute.Int64("project_title_runes_stored", int64(utf8.RuneCountInString(stored.Title))),
+	)
+	return nil
 }
 
 func updateRepositoryProjectCount(ctx context.Context, repoID int64) error {
@@ -401,7 +452,29 @@ func ChangeProjectStatus(ctx context.Context, p *Project, isClosed bool) error {
 	})
 }
 
-func changeProjectStatus(ctx context.Context, p *Project, isClosed bool) error {
+func changeProjectStatus(ctx context.Context, p *Project, isClosed bool) (err error) {
+	ctx, span := tracer.Start(ctx, "project_status_change", trace.WithAttributes(
+		attribute.Int64("project_id", p.ID),
+		attribute.Int64("repo_id", p.RepoID),
+		attribute.Bool("project_closed_requested", isClosed),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	var closedBefore bool
+	found, err := db.GetEngine(ctx).Table("project").Where("id = ? AND repo_id = ?", p.ID, p.RepoID).Cols("is_closed").Get(&closedBefore)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Bool("project_found", found), attribute.Bool("project_closed_before", closedBefore))
+	if err = setRepoProjectNums(ctx, span, p.RepoID, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			err = setRepoProjectNums(ctx, span, p.RepoID, true)
+		}
+	}()
+
 	p.IsClosed = isClosed
 	p.ClosedDateUnix = timeutil.TimeStampNow()
 	count, err := db.GetEngine(ctx).ID(p.ID).Where("repo_id = ? AND is_closed = ?", p.RepoID, !isClosed).Cols("is_closed", "closed_date_unix").Update(p)
@@ -409,6 +482,7 @@ func changeProjectStatus(ctx context.Context, p *Project, isClosed bool) error {
 		return err
 	}
 	if count < 1 {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
@@ -417,15 +491,32 @@ func changeProjectStatus(ctx context.Context, p *Project, isClosed bool) error {
 
 // DeleteProjectByID deletes a project from a repository. if it's not in a database
 // transaction, it will start a new database transaction
-func DeleteProjectByID(ctx context.Context, id int64) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func DeleteProjectByID(ctx context.Context, id int64) (err error) {
+	ctx, span := tracer.Start(ctx, "project_record_delete", trace.WithAttributes(attribute.Int64("project_id", id), attribute.String("project_delete_mode", "one")))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
 		p, err := GetProjectByID(ctx, id)
 		if err != nil {
 			if IsErrProjectNotExist(err) {
+				outcome = "skipped_not_found"
 				return nil
 			}
 			return err
 		}
+		span.SetAttributes(attribute.Int64("repo_id", p.RepoID), attribute.Bool("project_closed_before", p.IsClosed))
+		if err = setRepoProjectNums(ctx, span, p.RepoID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setProjectLeftovers(ctx, span, []int64{id})
+			}
+			if err == nil {
+				err = setRepoProjectNums(ctx, span, p.RepoID, true)
+			}
+		}()
 
 		if err := deleteProjectIssuesByProjectID(ctx, id); err != nil {
 			return err
@@ -443,7 +534,21 @@ func DeleteProjectByID(ctx context.Context, id int64) error {
 	})
 }
 
-func DeleteProjectByRepoID(ctx context.Context, repoID int64) error {
+func DeleteProjectByRepoID(ctx context.Context, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "project_record_delete", trace.WithAttributes(attribute.Int64("repo_id", repoID), attribute.String("project_delete_mode", "repo")))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	var projectIDs []int64
+	if err = db.GetEngine(ctx).Table("project").Where("repo_id = ?", repoID).Cols("id").Find(&projectIDs); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64Slice("project_ids", projectIDs))
+	defer func() {
+		if err == nil {
+			err = setProjectLeftovers(ctx, span, projectIDs)
+		}
+	}()
+
 	switch {
 	case setting.Database.Type.IsSQLite3():
 		if _, err := db.GetEngine(ctx).Exec("DELETE FROM project_issue WHERE project_issue.id IN (SELECT project_issue.id FROM project_issue INNER JOIN project WHERE project.id = project_issue.project_id AND project.repo_id = ?)", repoID); err != nil {

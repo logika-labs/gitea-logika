@@ -14,6 +14,7 @@ import (
 	git_model "gitea.dev/models/git"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unittest"
+	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/lfs"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/test"
@@ -58,4 +59,22 @@ func TestIterateLFSMetaObjectsForRepoUpdatesDoNotSkip(t *testing.T) {
 
 	expected := []int64{created[0].ID, created[1].ID, created[2].ID}
 	assert.Equal(t, expected, iterated)
+}
+
+func TestLFSObjectAccessible(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+	ctx := t.Context()
+	privateRepo, err := repo_model.GetRepositoryByOwnerAndName(ctx, "user2", "repo2")
+	assert.NoError(t, err)
+	pointer, err := lfs.GeneratePointer(bytes.NewReader([]byte("gitea-lfs-private")))
+	assert.NoError(t, err)
+	_, err = git_model.NewLFSMetaObject(ctx, privateRepo.ID, pointer)
+	assert.NoError(t, err)
+
+	for userID, want := range map[int64]bool{1: true, 2: true, 4: false} {
+		user := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: userID})
+		accessible, err := git_model.LFSObjectAccessible(ctx, user, pointer.Oid)
+		assert.NoError(t, err)
+		assert.Equal(t, want, accessible, "user %d", userID)
+	}
 }

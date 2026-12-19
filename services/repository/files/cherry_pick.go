@@ -14,6 +14,9 @@ import (
 	"gitea.dev/modules/reqctx"
 	"gitea.dev/modules/structs"
 	"gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrCommitIDDoesNotMatch represents a "CommitIDDoesNotMatch" kind of error.
@@ -33,8 +36,17 @@ func (err ErrCommitIDDoesNotMatch) Error() string {
 }
 
 // CherryPick cherry-picks or reverts a commit to the given repository
-func CherryPick(ctx reqctx.RequestContext, repo *repo_model.Repository, doer *user_model.User, revert bool, opts *ApplyDiffPatchOptions) (*structs.FileResponse, error) {
-	gitRepo, err := git.RepositoryFromRequestContextOrOpen(ctx, repo)
+func CherryPick(reqCtx reqctx.RequestContext, repo *repo_model.Repository, doer *user_model.User, revert bool, opts *ApplyDiffPatchOptions) (_ *structs.FileResponse, err error) {
+	ctx, span := tracer.Start(reqCtx, "repo_cherry_pick", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Bool("revert", revert),
+		attribute.String("cherry_pick_commit_requested", strings.TrimSpace(opts.Content)),
+		attribute.String("last_commit_sha_requested", opts.LastCommitID),
+	))
+	var conflict bool
+	defer func() { endPatchSpan(ctx, span, repo, opts, conflict, err) }()
+	gitRepo, err := git.RepositoryFromRequestContextOrOpen(reqCtx, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +77,7 @@ func CherryPick(ctx reqctx.RequestContext, repo *repo_model.Repository, doer *us
 	}
 
 	description := fmt.Sprintf("CherryPick %s onto %s", right, opts.OldBranch)
-	conflict, _, err := pull.AttemptThreeWayMerge(ctx, t.basePath, t.gitRepo, base, opts.LastCommitID, right, description)
+	conflict, _, err = pull.AttemptThreeWayMerge(ctx, t.basePath, t.gitRepo, base, opts.LastCommitID, right, description)
 	if err != nil {
 		return nil, fmt.Errorf("failed to three-way merge %s onto %s: %w", right, opts.OldBranch, err)
 	}

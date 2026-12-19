@@ -11,6 +11,9 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // CompareInfo represents needed information for comparing references.
@@ -52,6 +55,33 @@ func (ci *CompareInfo) DirectComparison() bool {
 // It does its best to fill the fields as many as it can.
 // MergeBase can be empty if the base and head are unrelated.
 func GetCompareInfo(ctx context.Context, baseRepo, headRepo *repo_model.Repository, headGitRepo *git.Repository, baseRef, headRef git.RefName, directComparison, fileOnly bool) (compareInfo CompareInfo, err error) {
+	ctx, span := tracer.Start(ctx, "git_compare", trace.WithAttributes(
+		attribute.Int64("compare_base_repo_id", baseRepo.ID),
+		attribute.Int64("head_repo_id", headRepo.ID),
+		attribute.Bool("compare_direct", directComparison),
+		attribute.Bool("compare_file_only", fileOnly),
+	))
+	defer func() {
+		outcome := "done"
+		switch {
+		case err != nil && errors.Is(err, util.ErrNotExist) && (compareInfo.BaseCommitID == "" || compareInfo.HeadCommitID == ""):
+			outcome = "refused_ref_missing"
+		case err != nil:
+			outcome = "failed"
+			failSpan(span, err)
+		case compareInfo.CompareBase == "":
+			outcome = "no_merge_base"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.String("base_commit_sha", compareInfo.BaseCommitID),
+			attribute.String("head_commit_sha", compareInfo.HeadCommitID),
+			attribute.String("compare_base_sha", compareInfo.CompareBase),
+			attribute.Int("compare_commits", len(compareInfo.Commits)),
+			attribute.Int("compare_files_changed", compareInfo.NumFiles),
+		)
+		span.End()
+	}()
 	baseCommitID, err1 := git.GetFullCommitID(ctx, baseRepo, baseRef.String())
 	headCommitID, err2 := git.GetFullCommitID(ctx, headRepo, headRef.String())
 	compareInfo = CompareInfo{
@@ -72,6 +102,7 @@ func GetCompareInfo(ctx context.Context, baseRepo, headRepo *repo_model.Reposito
 	// because we will use headGitRepo in the following code
 	if baseRepo.ID != headRepo.ID {
 		exist := headGitRepo.IsReferenceExist(ctx, compareInfo.BaseCommitID)
+		span.SetAttributes(attribute.Bool("base_commit_fetched", !exist))
 		if !exist {
 			if err := git.FetchRemoteCommit(ctx, headRepo, baseRepo, compareInfo.BaseCommitID); err != nil {
 				return compareInfo, fmt.Errorf("FetchRemoteCommit: %w", err)

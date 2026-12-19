@@ -73,6 +73,11 @@ func (b64embedder *mailAttachmentBase64Embedder) Base64InlineImages(ctx context.
 	}
 
 	b64embedder.estimateSize = int64(len(string(body)))
+	stats := mailStatsFrom(ctx)
+	defer func() {
+		stats.embedMaxBytes = b64embedder.maxSize
+		stats.embedEstimateBytes = max(stats.embedEstimateBytes, b64embedder.estimateSize)
+	}()
 
 	var processNode func(*html.Node)
 	processNode = func(n *html.Node) {
@@ -81,11 +86,14 @@ func (b64embedder *mailAttachmentBase64Embedder) Base64InlineImages(ctx context.
 				for i, attr := range n.Attr {
 					if attr.Key == "src" {
 						attachmentSrc := attr.Val
+						stats.imagesFound++
 						dataURI, err := b64embedder.AttachmentSrcToBase64DataURI(ctx, attachmentSrc)
 						if err != nil {
+							stats.imagesSkipped++
 							// Not an error, just skip. This is probably an image from outside the gitea instance.
 							log.Trace("Unable to embed attachment %q to mail body: %v", attachmentSrc, err)
 						} else {
+							stats.imagesEmbedded++
 							n.Attr[i].Val = dataURI
 						}
 						break

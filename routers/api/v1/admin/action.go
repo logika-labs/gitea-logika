@@ -5,7 +5,10 @@ package admin
 
 import (
 	"gitea.dev/routers/api/v1/shared"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListWorkflowJobs Lists all jobs
@@ -46,6 +49,8 @@ func ListWorkflowJobs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.ListWorkflowJobs"))
+	defer span.End()
 
 	shared.ListJobs(ctx, 0, 0, 0, nil)
 }
@@ -98,6 +103,8 @@ func ListWorkflowRuns(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.ListWorkflowRuns"))
+	defer span.End()
 
 	shared.ListRuns(ctx, 0, 0, "")
 }

@@ -34,6 +34,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	secret_service "gitea.dev/services/secrets"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListActionsSecrets list a repo's actions secrets
@@ -67,6 +69,8 @@ func (Action) ListActionsSecrets(ctx *context.APIContext) {
 	//     "$ref": "#/responses/SecretList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListActionsSecrets"))
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	listOptions := utils.GetListOptions(ctx)
@@ -75,12 +79,25 @@ func (Action) ListActionsSecrets(ctx *context.APIContext) {
 		RepoID:      repo.ID,
 		ListOptions: listOptions,
 	}
+	logListPage(ctx, span, opts.ListOptions)
 
 	secrets, count, err := db.FindAndCount[secret_model.Secret](ctx, opts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if counted, err := db.GetEngine(ctx).Where("repo_id = ? AND owner_id = 0", repo.ID).Count(new(secret_model.Secret)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("list_matching_counted", counted))
+	}
+	otherScope := 0
+	for _, v := range secrets {
+		if v.RepoID != repo.ID || v.OwnerID != 0 {
+			otherScope++
+		}
+	}
+	logListResult(span, len(secrets), count, otherScope)
 
 	apiSecrets := make([]*api.Secret, len(secrets))
 	for k, v := range secrets {
@@ -133,15 +150,30 @@ func (Action) CreateOrUpdateSecret(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_create_or_update_secret")
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 
 	opt := web.GetForm[*api.CreateOrUpdateSecretOption](ctx)
+	name := ctx.PathParam("secretname")
+	before, err := countRepoSecrets(ctx, name)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("secret_existed_before", before > 0))
 
-	s, created, err := secret_service.CreateOrUpdateSecret(ctx, 0, repo.ID, ctx.PathParam("secretname"), opt.Data, opt.Description)
+	s, created, err := secret_service.CreateOrUpdateSecret(ctx, 0, repo.ID, name, opt.Data, opt.Description)
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	span.LogAPIAttrs(attribute.Int64("secret_owner_id_after", s.OwnerID), attribute.Int64("secret_repo_id_after", s.RepoID), attribute.Bool("secret_created", created))
+	if after, err := countRepoSecrets(ctx, name); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("secrets_with_name_after", after))
 	}
 
 	actions := audit.SecretUpdate
@@ -189,14 +221,29 @@ func (Action) DeleteSecret(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_secret")
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 
-	s, err := secret_service.DeleteSecretByName(ctx, 0, repo.ID, ctx.PathParam("secretname"))
+	name := ctx.PathParam("secretname")
+	before, err := countRepoSecrets(ctx, name)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("secret_existed_before", before > 0))
+	s, err := secret_service.DeleteSecretByName(ctx, 0, repo.ID, name)
+	if after, errAfter := countRepoSecrets(ctx, name); errAfter != nil {
+		span.Fail(errAfter)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("secrets_with_name_after", after))
+	}
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("secret_owner_id_after", s.OwnerID), attribute.Int64("secret_repo_id_after", s.RepoID))
 
 	audit.RecordScoped(ctx, nil, repo, audit.SecretRemove, "secret", s.Name)
 
@@ -233,6 +280,9 @@ func (Action) GetVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetVariable"))
+	defer span.End()
+
 	v, err := actions_service.GetVariable(ctx, actions_model.FindVariablesOpts{
 		RepoID: ctx.Repo.Repository.ID,
 		Name:   ctx.PathParam("variablename"),
@@ -291,8 +341,23 @@ func (Action) DeleteVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_variable")
+	defer span.End()
 
-	if err := actions_service.DeleteVariableByName(ctx, 0, ctx.Repo.Repository.ID, ctx.PathParam("variablename")); err != nil {
+	name := ctx.PathParam("variablename")
+	before, err := countRepoVariables(ctx, name)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("variable_existed_before", before > 0))
+	err = actions_service.DeleteVariableByName(ctx, 0, ctx.Repo.Repository.ID, name)
+	if after, errAfter := countRepoVariables(ctx, name); errAfter != nil {
+		span.Fail(errAfter)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("variables_with_name_after", after))
+	}
+	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
@@ -336,6 +401,8 @@ func (Action) CreateVariable(ctx *context.APIContext) {
 	//     description: variable name already exists.
 	//   "500":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_repo_create_variable")
+	defer span.End()
 
 	opt := web.GetForm[*api.CreateVariableOption](ctx)
 
@@ -350,15 +417,25 @@ func (Action) CreateVariable(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	before, err := countRepoVariables(ctx, variableName)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("variable_existed_before", before > 0), attribute.Int64("variable_data_length_requested", int64(len(opt.Value))))
 	if v != nil && v.ID > 0 {
+		span.Outcome("refused_name_exists")
 		ctx.APIError(http.StatusConflict, "variable name already exists")
 		return
 	}
 
-	if _, err := actions_service.CreateVariable(ctx, 0, repoID, variableName, opt.Value, opt.Description); err != nil {
+	createdVar, err := actions_service.CreateVariable(ctx, 0, repoID, variableName, opt.Value, opt.Description)
+	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("variable_owner_id_after", createdVar.OwnerID), attribute.Int64("variable_repo_id_after", createdVar.RepoID))
+	logStoredVariable(ctx, span, variableName)
 
 	ctx.Status(http.StatusCreated)
 }
@@ -399,6 +476,8 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_update_variable")
+	defer span.End()
 
 	opt := web.GetForm[*api.UpdateVariableOption](ctx)
 
@@ -414,6 +493,8 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 	if opt.Name == "" {
 		opt.Name = ctx.PathParam("variablename")
 	}
+	renamed := !strings.EqualFold(opt.Name, ctx.PathParam("variablename"))
+	span.LogAPIAttrs(attribute.Bool("variable_rename_requested", renamed), attribute.Int64("variable_data_length_requested", int64(len(opt.Value))))
 
 	v.Name = opt.Name
 	v.Data = opt.Value
@@ -422,6 +503,15 @@ func (Action) UpdateVariable(ctx *context.APIContext) {
 	if _, err := actions_service.UpdateVariableNameData(ctx, v); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	span.LogAPIAttrs(attribute.Int64("variable_owner_id_after", v.OwnerID), attribute.Int64("variable_repo_id_after", v.RepoID))
+	logStoredVariable(ctx, span, opt.Name)
+	if renamed {
+		if left, err := countRepoVariables(ctx, ctx.PathParam("variablename")); err != nil {
+			span.Fail(err)
+		} else {
+			span.LogAPIAttrs(attribute.Int64("variables_with_old_name_after", left))
+		}
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -460,17 +550,33 @@ func (Action) ListVariables(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListVariables"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
-	vars, count, err := db.FindAndCount[actions_model.ActionVariable](ctx, &actions_model.FindVariablesOpts{
+	findOpts := &actions_model.FindVariablesOpts{
 		RepoID:      ctx.Repo.Repository.ID,
 		ListOptions: listOptions,
-	})
+	}
+	logListPage(ctx, span, findOpts.ListOptions)
+	vars, count, err := db.FindAndCount[actions_model.ActionVariable](ctx, findOpts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if counted, err := db.GetEngine(ctx).Where("repo_id = ? AND owner_id = 0", findOpts.RepoID).Count(new(actions_model.ActionVariable)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("list_matching_counted", counted))
+	}
+	otherScope := 0
+	for _, v := range vars {
+		if v.RepoID != findOpts.RepoID || v.OwnerID != 0 {
+			otherScope++
+		}
+	}
+	logListResult(span, len(vars), count, otherScope)
 
 	variables := make([]*api.ActionVariable, len(vars))
 	for i, v := range vars {
@@ -509,7 +615,6 @@ func (Action) CreateRegistrationToken(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/RegistrationToken"
-
 	shared.GetRegistrationToken(ctx, 0, ctx.Repo.Repository.ID)
 }
 
@@ -701,7 +806,6 @@ func (Action) ListWorkflowJobs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
-
 	repoID := ctx.Repo.Repository.ID
 
 	shared.ListJobs(ctx, 0, repoID, 0, nil)
@@ -770,7 +874,6 @@ func (Action) ListWorkflowRuns(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
-
 	repoID := ctx.Repo.Repository.ID
 
 	shared.ListRuns(ctx, 0, repoID, "")
@@ -825,16 +928,28 @@ func ListActionTasks(ctx *context.APIContext) {
 	//     "$ref": "#/responses/conflict"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListActionTasks"))
+	defer span.End()
+
 	listOptions := utils.GetListOptions(ctx)
 
-	tasks, total, err := db.FindAndCount[actions_model.ActionTask](ctx, &actions_model.FindTaskOptions{
+	taskOpts := &actions_model.FindTaskOptions{
 		ListOptions: listOptions,
 		RepoID:      ctx.Repo.Repository.ID,
-	})
+	}
+	logListPage(ctx, span, taskOpts.ListOptions)
+	tasks, total, err := db.FindAndCount[actions_model.ActionTask](ctx, taskOpts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	otherScope := 0
+	for _, t := range tasks {
+		if t.RepoID != taskOpts.RepoID {
+			otherScope++
+		}
+	}
+	logListResult(span, len(tasks), total, otherScope)
 
 	res := new(api.ActionTaskResponse)
 	res.TotalCount = total
@@ -890,6 +1005,8 @@ func ActionsListRepositoryWorkflows(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "500":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ActionsListRepositoryWorkflows"))
+	defer span.End()
 
 	workflows, err := convert.ListActionWorkflows(ctx, ctx.Repo.GitRepo, ctx.Repo.Repository)
 	if err != nil {
@@ -935,6 +1052,8 @@ func ActionsGetWorkflow(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "500":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ActionsGetWorkflow"))
+	defer span.End()
 
 	workflowID := ctx.PathParam("workflow_id")
 	workflow, err := convert.GetActionWorkflow(ctx, ctx.Repo.GitRepo, ctx.Repo.Repository, workflowID)
@@ -1024,6 +1143,8 @@ func ActionsListWorkflowRuns(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ActionsListWorkflowRuns"))
+	defer span.End()
 
 	workflowID := ctx.PathParam("workflow_id")
 	scopedWorkflowSourceRepoID := ctx.FormInt64("scoped_workflow_source_repo_id")
@@ -1084,9 +1205,14 @@ func ActionsDisableWorkflow(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_actions_disable_workflow")
+	defer span.End()
 
 	workflowID := ctx.PathParam("workflow_id")
+	span.LogAPIAttrs(attribute.String("workflow_id", workflowID))
+	logWorkflowDisabled(ctx, span, workflowID, false)
 	err := actions_service.EnableOrDisableWorkflow(ctx, workflowID, false)
+	logWorkflowDisabled(ctx, span, workflowID, true)
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
 			ctx.APIError(http.StatusNotFound, err.Error())
@@ -1147,9 +1273,12 @@ func ActionsDispatchWorkflow(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_actions_dispatch_workflow")
+	defer span.End()
 
 	workflowID := ctx.PathParam("workflow_id")
 	opt := web.GetForm[*api.CreateActionWorkflowDispatch](ctx)
+	span.LogAPIAttrs(attribute.String("workflow_id", workflowID), attribute.Int64("ref_input_length", int64(len(opt.Ref))))
 	if opt.Ref == "" {
 		ctx.APIError(http.StatusUnprocessableEntity, "ref is required parameter")
 		return
@@ -1157,6 +1286,7 @@ func ActionsDispatchWorkflow(ctx *context.APIContext) {
 
 	// a non-zero scoped_workflow_source_repo_id dispatches a scoped workflow from that source repo; 0/absent is repo-level.
 	scopedWorkflowSourceRepoID := ctx.FormInt64("scoped_workflow_source_repo_id")
+	span.LogAPIAttrs(attribute.Int64("workflow_repo_id", scopedWorkflowSourceRepoID))
 	runID, err := actions_service.DispatchActionWorkflow(ctx, ctx.Doer, ctx.Repo.Repository, ctx.Repo.GitRepo, workflowID, opt.Ref, scopedWorkflowSourceRepoID, func(workflowDispatch *model.WorkflowDispatch, inputs map[string]any) error {
 		if strings.Contains(ctx.Req.Header.Get("Content-Type"), "form-urlencoded") {
 			// The chi framework's "Binding" doesn't support to bind the form map values into a map[string]string
@@ -1188,6 +1318,12 @@ func ActionsDispatchWorkflow(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 		}
 		return
+	}
+	if run, has, err := db.GetByID[actions_model.ActionRun](ctx, runID); err != nil {
+		span.Fail(err)
+	} else if has {
+		span.LogAPIAttrs(attribute.Int64("run_id", run.ID), attribute.Int64("run_repo_id", run.RepoID), attribute.String("run_workflow_id", run.WorkflowID),
+			attribute.Int64("run_trigger_user_id", run.TriggerUserID), attribute.String("run_event", string(run.Event)))
 	}
 
 	if !ctx.FormBool("return_run_details") {
@@ -1237,9 +1373,14 @@ func ActionsEnableWorkflow(ctx *context.APIContext) {
 	//     "$ref": "#/responses/conflict"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_actions_enable_workflow")
+	defer span.End()
 
 	workflowID := ctx.PathParam("workflow_id")
+	span.LogAPIAttrs(attribute.String("workflow_id", workflowID))
+	logWorkflowDisabled(ctx, span, workflowID, false)
 	err := actions_service.EnableOrDisableWorkflow(ctx, workflowID, true)
+	logWorkflowDisabled(ctx, span, workflowID, true)
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
 			ctx.APIError(http.StatusNotFound, err.Error())
@@ -1333,6 +1474,8 @@ func GetWorkflowRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetWorkflowRun"))
+	defer span.End()
 
 	run := getCurrentRepoActionRunByID(ctx)
 	if ctx.Written() {
@@ -1377,6 +1520,8 @@ func GetWorkflowRunAttempt(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetWorkflowRunAttempt"))
+	defer span.End()
 
 	run, attempt := getCurrentRepoActionRunAttemptByNumber(ctx)
 	if ctx.Written() {
@@ -1427,11 +1572,16 @@ func RerunWorkflowRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_rerun_workflow_run")
+	defer span.End()
 
 	run, jobs := getCurrentRepoActionRunJobsByID(ctx)
 	if ctx.Written() {
 		return
 	}
+	logRunFound(span, run)
+	span.LogAPIAttrs(attribute.Int64("jobs_given", int64(len(jobs))))
+	defer logRunAfter(ctx, span, run.ID)
 
 	if _, err := actions_service.RerunWorkflowRunJobs(ctx, ctx.Repo.Repository, run, ctx.Doer, jobs); err != nil {
 		handleWorkflowRerunError(ctx, err)
@@ -1480,15 +1630,27 @@ func RerunFailedWorkflowRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_rerun_failed_workflow_run")
+	defer span.End()
 
 	run, jobs := getCurrentRepoActionRunJobsByID(ctx)
 	if ctx.Written() {
 		return
 	}
 
+	logRunFound(span, run)
+	defer logRunAfter(ctx, span, run.ID)
 	failedJobs := actions_service.GetFailedJobsForRerun(jobs)
+	failed := 0
+	for _, job := range jobs {
+		if job.Status == actions_model.StatusFailure {
+			failed++
+		}
+	}
+	span.LogAPIAttrs(attribute.Int64("jobs_given", int64(len(failedJobs))), attribute.Int64("run_jobs_failed", int64(failed)))
 	// Empty failedJobs means no failed jobs to re-run
 	if len(failedJobs) == 0 {
+		span.Outcome("refused_no_failed_jobs")
 		ctx.APIError(http.StatusBadRequest, "this workflow run has no failed jobs to re-run")
 		return
 	}
@@ -1542,18 +1704,25 @@ func RerunWorkflowJob(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_rerun_workflow_job")
+	defer span.End()
 
 	run, jobs := getCurrentRepoActionRunJobsByID(ctx)
 	if ctx.Written() {
 		return
 	}
 
+	logRunFound(span, run)
+	defer logRunAfter(ctx, span, run.ID)
 	jobID := ctx.PathParamInt64("job_id")
+	span.LogAPIAttrs(attribute.Int64("job_id", jobID), attribute.Int64("jobs_found", int64(len(jobs))))
 	jobIdx := slices.IndexFunc(jobs, func(job *actions_model.ActionRunJob) bool { return job.ID == jobID })
 	if jobIdx == -1 {
+		span.Outcome("refused_job_not_in_run")
 		ctx.APIErrorNotFound("workflow job not found")
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("job_repo_id", jobs[jobIdx].RepoID))
 
 	targetJob := jobs[jobIdx]
 	newAttempt, err := actions_service.RerunWorkflowRunJobs(ctx, ctx.Repo.Repository, run, ctx.Doer, []*actions_model.ActionRunJob{targetJob})
@@ -1576,6 +1745,7 @@ func RerunWorkflowJob(ctx *context.APIContext) {
 		handleWorkflowRerunError(ctx, err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("job_attempt_id_after", rerunJob.RunAttemptID))
 
 	convertedJob, err := convert.ToActionWorkflowJob(ctx, ctx.Repo.Repository, nil, rerunJob)
 	if err != nil {
@@ -1652,6 +1822,8 @@ func ListWorkflowRunJobs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListWorkflowRunJobs"))
+	defer span.End()
 
 	repoID, runID := ctx.Repo.Repository.ID, ctx.PathParamInt64("run")
 
@@ -1719,6 +1891,8 @@ func ListWorkflowRunAttemptJobs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListWorkflowRunAttemptJobs"))
+	defer span.End()
 
 	run, attempt := getCurrentRepoActionRunAttemptByNumber(ctx)
 	if ctx.Written() {
@@ -1758,6 +1932,8 @@ func GetWorkflowJob(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetWorkflowJob"))
+	defer span.End()
 
 	jobID := ctx.PathParamInt64("job_id")
 	job, has, err := db.GetByID[actions_model.ActionRunJob](ctx, jobID)
@@ -1814,21 +1990,27 @@ func GetArtifactsOfRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.GetArtifactsOfRun"))
+	defer span.End()
 
 	artifactName := ctx.Req.URL.Query().Get("name")
 	repoID, runID := ctx.Repo.Repository.ID, ctx.PathParamInt64("run")
 
-	artifacts, total, err := db.FindAndCount[actions_model.ActionArtifact](ctx, actions_model.FindArtifactsOptions{
+	artOpts := actions_model.FindArtifactsOptions{
 		RepoID:               repoID,
 		RunID:                runID,
 		ArtifactName:         artifactName,
 		FinalizedArtifactsV4: true,
 		ListOptions:          utils.GetListOptions(ctx),
-	})
+	}
+	logListPage(ctx, span, artOpts.ListOptions)
+	span.LogAPIAttrs(attribute.Int64("search_keyword_length", int64(len(artOpts.ArtifactName))), attribute.Int64("run_id", artOpts.RunID))
+	artifacts, total, err := db.FindAndCount[actions_model.ActionArtifact](ctx, artOpts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logListResult(span, len(artifacts), total, artifactsOutsideFilter(artifacts, artOpts))
 
 	res := new(api.ActionArtifactsResponse)
 	res.TotalCount = total
@@ -1876,13 +2058,18 @@ func DeleteActionRun(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_action_run")
+	defer span.End()
 
 	run := getCurrentRepoActionRunByID(ctx)
 	if ctx.Written() {
 		return
 	}
+	logRunFound(span, run)
+	defer logRunAfter(ctx, span, run.ID)
 
 	if !run.Status.IsDone() {
+		span.Outcome("refused_run_not_done")
 		ctx.APIError(http.StatusBadRequest, "this workflow run is not done")
 		return
 	}
@@ -1924,20 +2111,26 @@ func GetArtifacts(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.GetArtifacts"))
+	defer span.End()
 
 	repoID := ctx.Repo.Repository.ID
 	artifactName := ctx.Req.URL.Query().Get("name")
 
-	artifacts, total, err := db.FindAndCount[actions_model.ActionArtifact](ctx, actions_model.FindArtifactsOptions{
+	artOpts := actions_model.FindArtifactsOptions{
 		RepoID:               repoID,
 		ArtifactName:         artifactName,
 		FinalizedArtifactsV4: true,
 		ListOptions:          utils.GetListOptions(ctx),
-	})
+	}
+	logListPage(ctx, span, artOpts.ListOptions)
+	span.LogAPIAttrs(attribute.Int64("search_keyword_length", int64(len(artOpts.ArtifactName))))
+	artifacts, total, err := db.FindAndCount[actions_model.ActionArtifact](ctx, artOpts)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logListResult(span, len(artifacts), total, artifactsOutsideFilter(artifacts, artOpts))
 
 	res := new(api.ActionArtifactsResponse)
 	res.TotalCount = total
@@ -1985,6 +2178,8 @@ func GetArtifact(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_artifact_read", attribute.String("api_operation", "repo.GetArtifact"))
+	defer span.End()
 
 	art := getArtifactByPathParam(ctx, ctx.Repo.Repository)
 	if ctx.Written() {
@@ -2034,6 +2229,8 @@ func DeleteArtifact(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_artifact")
+	defer span.End()
 
 	art := getArtifactByPathParam(ctx, ctx.Repo.Repository)
 	if ctx.Written() {
@@ -2044,6 +2241,11 @@ func DeleteArtifact(ctx *context.APIContext) {
 		if err := actions_model.SetArtifactNeedDeleteByID(ctx, art.ID); err != nil {
 			ctx.APIErrorInternal(err)
 			return
+		}
+		if stored, has, err := db.GetByID[actions_model.ActionArtifact](ctx, art.ID); err != nil {
+			span.Fail(err)
+		} else if has {
+			span.LogAPIAttrs(attribute.Int64("artifact_status_code_after", int64(stored.Status)))
 		}
 		ctx.Status(http.StatusNoContent)
 		return
@@ -2097,6 +2299,8 @@ func DownloadArtifact(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_artifact_read", attribute.String("api_operation", "repo.DownloadArtifact"))
+	defer span.End()
 
 	art := getArtifactByPathParam(ctx, ctx.Repo.Repository)
 	if ctx.Written() {
@@ -2129,17 +2333,24 @@ func DownloadArtifact(ctx *context.APIContext) {
 // DownloadArtifactRaw Downloads a specific artifact for a workflow run directly.
 func DownloadArtifactRaw(ctx *context.APIContext) {
 	// it doesn't use repoAssignment middleware, so it needs to prepare the repo and check permission (sig) by itself
+	span := utils.StartAPISpan(ctx, "api_repo_artifact_read", attribute.String("api_operation", "repo.DownloadArtifactRaw"))
+	defer span.End()
+
 	ownerName, repoName := ctx.PathParam("username"), ctx.PathParam("reponame")
 	query := ctx.Req.URL.Query()
 	sigBytes, _ := base64.RawURLEncoding.DecodeString(query.Get("sig"))
 	expires, _ := strconv.ParseInt(query.Get("expires"), 10, 64)
 	artifactID := ctx.PathParamInt64("artifact_id")
 
+	now := time.Now()
+	span.LogAPIAttrs(attribute.Int64("link_expires_unix", expires), attribute.Int64("link_checked_unix", now.Unix()), attribute.Int64("link_sig_length", int64(len(sigBytes))))
 	if !hmac.Equal(sigBytes, buildSignature(buildDownloadRawEndpoint(ownerName, repoName, artifactID), expires, artifactID)) {
+		span.Outcome("refused_bad_signature")
 		ctx.APIErrorNotFound()
 		return
 	}
-	if time.Unix(expires, 0).Before(time.Now()) {
+	if time.Unix(expires, 0).Before(now) {
+		span.Outcome("refused_link_expired")
 		ctx.APIError(http.StatusUnauthorized, "Error link expired")
 		return
 	}
@@ -2153,6 +2364,7 @@ func DownloadArtifactRaw(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("link_repo_id", repo.ID))
 	art := getArtifactByPathParam(ctx, repo)
 	if ctx.Written() {
 		return
@@ -2183,6 +2395,9 @@ func getArtifactByPathParam(ctx *context.APIContext, repo *repo_model.Repository
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return nil
+	}
+	if ok {
+		logArtifactFound(ctx, art)
 	}
 	// if artifacts status is not uploaded-confirmed, treat it as not found
 	// only check RepoID here, because the repository owner may change over the time

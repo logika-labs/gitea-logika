@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -140,22 +142,35 @@ func (r *RepoTransfer) LoadAttributes(ctx context.Context) error {
 // CanUserAcceptOrRejectTransfer checks if the user has the rights to accept/decline a repo transfer.
 // For user, it checks if it's himself
 // For organizations, it checks if the user is able to create repos
-func (r *RepoTransfer) CanUserAcceptOrRejectTransfer(ctx context.Context, u *user_model.User) bool {
-	if err := r.LoadAttributes(ctx); err != nil {
+func (r *RepoTransfer) CanUserAcceptOrRejectTransfer(ctx context.Context, u *user_model.User) (allowed bool) {
+	ctx, span := tracer.Start(ctx, "repo_transfer_accept_check", trace.WithAttributes(
+		attribute.Int64("repo_id", r.RepoID),
+		attribute.Int64("actor_id", u.ID),
+		attribute.Int64("recipient_id", r.RecipientID),
+	))
+	outcome := "failed"
+	var err error
+	defer func() { endSpan(span, outcome, err) }()
+
+	if err = r.LoadAttributes(ctx); err != nil {
 		log.Error("LoadAttributes: %v", err)
 		return false
 	}
+	span.SetAttributes(attribute.Bool("recipient_is_org", r.Recipient.IsOrganization()))
 
 	if !r.Recipient.IsOrganization() {
-		return r.RecipientID == u.ID
+		allowed = r.RecipientID == u.ID
+		outcome = util.Iif(allowed, "allowed", "refused_not_recipient")
+		return allowed
 	}
 
-	allowed, err := organization.CanCreateOrgRepo(ctx, r.RecipientID, u.ID)
+	allowed, err = organization.CanCreateOrgRepo(ctx, r.RecipientID, u.ID)
 	if err != nil {
 		log.Error("CanCreateOrgRepo: %v", err)
 		return false
 	}
-
+	span.SetAttributes(attribute.Bool("actor_can_create_in_recipient", allowed))
+	outcome = util.Iif(allowed, "allowed", "refused_cannot_create_in_org")
 	return allowed
 }
 
@@ -205,9 +220,23 @@ func GetPendingRepositoryTransfer(ctx context.Context, repo *Repository) (*RepoT
 	return transfers[0], nil
 }
 
-func DeleteRepositoryTransfer(ctx context.Context, repoID int64) error {
-	_, err := db.GetEngine(ctx).Where("repo_id = ?", repoID).Delete(&RepoTransfer{})
-	return err
+func DeleteRepositoryTransfer(ctx context.Context, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_transfer_delete", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("pending_transfers_before", countSQL(ctx, "SELECT COUNT(*) FROM `repo_transfer` WHERE repo_id = ?", repoID)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("pending_transfers_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_transfer` WHERE repo_id = ?", repoID)))
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).Where("repo_id = ?", repoID).Delete(&RepoTransfer{}); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 // TestRepositoryReadyForTransfer make sure repo is ready to transfer
@@ -223,12 +252,29 @@ func TestRepositoryReadyForTransfer(status RepositoryStatus) error {
 
 // CreatePendingRepositoryTransfer transfer a repo from one owner to a new one.
 // it marks the repository transfer as "pending"
-func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.User, repoID int64, teams []*organization.Team, recipientAccessGranted bool) error {
+func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_model.User, repoID int64, teams []*organization.Team, recipientAccessGranted bool) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_transfer_pending_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("recipient_id", newOwner.ID),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("pending_transfers_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_transfer` WHERE repo_id = ?", repoID)),
+				attribute.Int64("repo_status_after", countSQL(ctx, "SELECT status FROM `repository` WHERE id = ?", repoID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		repo, err := GetRepositoryByID(ctx, repoID)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("repo_status_before", int64(repo.Status)))
 
 		if _, err := user_model.GetUserByID(ctx, newOwner.ID); err != nil {
 			return err
@@ -236,6 +282,7 @@ func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_m
 
 		// Make sure repo is ready to transfer
 		if err := TestRepositoryReadyForTransfer(repo.Status); err != nil {
+			outcome = "refused_not_ready"
 			return err
 		}
 
@@ -243,7 +290,9 @@ func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_m
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("transfer_pending_found", exist))
 		if exist {
+			outcome = "refused_in_progress"
 			return ErrRepoTransferInProgress{
 				Uname: repo.Owner.LowerName,
 				Name:  repo.Name,
@@ -256,9 +305,13 @@ func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_m
 		}
 
 		// Check if new owner has repository with same name.
-		if has, err := IsRepositoryModelExist(ctx, newOwner, repo.Name); err != nil {
+		has, err := IsRepositoryModelExist(ctx, newOwner, repo.Name)
+		if err != nil {
 			return fmt.Errorf("IsRepositoryExist: %w", err)
-		} else if has {
+		}
+		span.SetAttributes(attribute.Bool("recipient_has_repo_name", has))
+		if has {
+			outcome = "refused_name_taken"
 			return ErrRepoAlreadyExist{
 				Uname: newOwner.LowerName,
 				Name:  repo.Name,
@@ -280,6 +333,10 @@ func CreatePendingRepositoryTransfer(ctx context.Context, doer, newOwner *user_m
 			transfer.TeamIDs = append(transfer.TeamIDs, teams[k].ID)
 		}
 
-		return db.Insert(ctx, transfer)
+		if err := db.Insert(ctx, transfer); err != nil {
+			return err
+		}
+		outcome = "done"
+		return nil
 	})
 }

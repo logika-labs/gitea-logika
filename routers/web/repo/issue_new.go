@@ -30,10 +30,14 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/utils"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/forms"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Tries to load and set an issue template. The first return value indicates if a template was loaded.
@@ -98,6 +102,9 @@ func setTemplateIfExists(ctx *context.Context, ctxDataKey string, possibleFiles 
 
 // NewIssue render creating issue page
 func NewIssue(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issue_new", unit.TypeIssues)
+	defer span.End()
+
 	issueConfig, _ := issue_service.GetTemplateConfigFromDefaultBranch(ctx, ctx.Repo.Repository, ctx.Repo.GitRepo)
 	hasTemplates := issue_service.HasTemplatesOrContactLinks(ctx, ctx.Repo.Repository, ctx.Repo.GitRepo)
 
@@ -183,6 +190,9 @@ func renderErrorOfTemplates(ctx *context.Context, errs map[string]error) templat
 
 // NewIssueChooseTemplate render creating issue from template page
 func NewIssueChooseTemplate(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issue_choose_template", unit.TypeIssues)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.issues.new")
 	ctx.Data["PageIsIssueList"] = true
 
@@ -211,12 +221,15 @@ func NewIssueChooseTemplate(ctx *context.Context) {
 
 // DeleteIssue deletes an issue
 func DeleteIssue(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "delete")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	if err := issue_service.DeleteIssue(ctx, ctx.Doer, issue); err != nil {
+		span.Fail(err)
 		ctx.ServerError("DeleteIssueByID", err)
 		return
 	}
@@ -252,9 +265,12 @@ func ValidateRepoMetasForNewIssue(ctx *context.Context, form forms.CreateIssueFo
 		return ret
 	}
 
+	span := trace.SpanFromContext(ctx)
 	inputLabelIDs := ctx.FormStringInt64s("label_ids")
 	candidateLabels := toSet(pageMetaData.LabelsData.AllLabels, func(label *issues_model.Label) int64 { return label.ID })
+	span.SetAttributes(attribute.Int64Slice("label_ids_requested", inputLabelIDs), attribute.Int64("milestone_id", form.MilestoneID))
 	if len(inputLabelIDs) > 0 && !candidateLabels.Contains(inputLabelIDs...) {
+		span.SetAttributes(attribute.String("issue_meta_refused", "label"))
 		ctx.NotFound(nil)
 		return ret
 	}
@@ -263,6 +279,7 @@ func ValidateRepoMetasForNewIssue(ctx *context.Context, form forms.CreateIssueFo
 	allMilestones := append(slices.Clone(pageMetaData.MilestonesData.OpenMilestones), pageMetaData.MilestonesData.ClosedMilestones...)
 	candidateMilestones := toSet(allMilestones, func(milestone *issues_model.Milestone) int64 { return milestone.ID })
 	if form.MilestoneID > 0 && !candidateMilestones.Contains(form.MilestoneID) {
+		span.SetAttributes(attribute.String("issue_meta_refused", "milestone"))
 		ctx.NotFound(nil)
 		return ret
 	}
@@ -270,6 +287,10 @@ func ValidateRepoMetasForNewIssue(ctx *context.Context, form forms.CreateIssueFo
 
 	inputProjectIDs := ctx.FormStringInt64s("project_ids")
 	pageMetaData.SetSelectedProjectIDs(inputProjectIDs)
+	span.SetAttributes(
+		attribute.Int64("project_ids_requested", int64(len(inputProjectIDs))),
+		attribute.Int64("project_ids_matched", int64(len(pageMetaData.ProjectsData.ProjectCards))),
+	)
 
 	// prepare assignees
 	candidateAssignees := toSet(pageMetaData.AssigneesData.CandidateAssignees, func(user *user_model.User) int64 { return user.ID })
@@ -281,6 +302,10 @@ func ValidateRepoMetasForNewIssue(ctx *context.Context, form forms.CreateIssueFo
 		}
 	}
 	pageMetaData.AssigneesData.SelectedAssigneeIDs = strings.Join(assigneeIDStrings, ",")
+	span.SetAttributes(
+		attribute.Int64("assignee_ids_requested", int64(len(inputAssigneeIDs))),
+		attribute.Int64("assignee_ids_matched", int64(len(assigneeIDStrings))),
+	)
 
 	// Check if the passed reviewers (user/team) actually exist
 	var reviewers []*user_model.User
@@ -299,6 +324,7 @@ func ValidateRepoMetasForNewIssue(ctx *context.Context, form forms.CreateIssueFo
 			if rID < 0 { // negative reviewIDs represent team requests
 				team, ok := teamReviewersMap[-rID]
 				if !ok {
+					span.SetAttributes(attribute.String("issue_meta_refused", "team_reviewer"))
 					ctx.NotFound(nil)
 					return ret
 				}
@@ -306,6 +332,7 @@ func ValidateRepoMetasForNewIssue(ctx *context.Context, form forms.CreateIssueFo
 			} else {
 				user, ok := userReviewersMap[rID]
 				if !ok {
+					span.SetAttributes(attribute.String("issue_meta_refused", "reviewer"))
 					ctx.NotFound(nil)
 					return ret
 				}
@@ -322,6 +349,12 @@ func ValidateRepoMetasForNewIssue(ctx *context.Context, form forms.CreateIssueFo
 
 // NewIssuePost response for creating new issue
 func NewIssuePost(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "issue_web_create",
+		attribute.Bool("repo_is_archived", ctx.Repo.Repository.IsArchived),
+		attribute.Int64("unit_access_mode", repotrace.UnitMode(ctx, unit.TypeIssues)),
+		attribute.Int64("projects_unit_access_mode", repotrace.UnitMode(ctx, unit.TypeProjects)),
+	)
+	defer span.End()
 	form := web.GetForm[*forms.CreateIssueForm](ctx)
 
 	repo := ctx.Repo.Repository
@@ -335,6 +368,7 @@ func NewIssuePost(ctx *context.Context) {
 
 	if len(projectIDs) > 0 {
 		if !ctx.Repo.Permission.CanRead(unit.TypeProjects) {
+			span.Refuse("projects_not_readable")
 			// User must also be able to see the project.
 			ctx.HTTPError(http.StatusBadRequest, "user hasn't permissions to read projects")
 			return
@@ -347,6 +381,7 @@ func NewIssuePost(ctx *context.Context) {
 	}
 
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
@@ -371,14 +406,18 @@ func NewIssuePost(ctx *context.Context) {
 
 	if err := issue_service.NewIssue(ctx, repo, issue, labelIDs, attachments, assigneeIDs, projectIDs); err != nil {
 		if repo_model.IsErrUserDoesNotHaveAccessToRepo(err) {
+			span.Refuse("assignee_without_access")
 			ctx.HTTPError(http.StatusBadRequest, "UserDoesNotHaveAccessToRepo", err.Error())
 		} else if errors.Is(err, user_model.ErrBlockedUser) {
+			span.Refuse("blocked_user")
 			ctx.JSONError(ctx.Tr("repo.issues.new.blocked_user"))
 		} else {
+			span.Fail(err)
 			ctx.ServerError("NewIssue", err)
 		}
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("issue_id", issue.ID), attribute.Int64("issue_poster_id", issue.PosterID), attribute.Int64("issue_repo_id", issue.RepoID))
 
 	log.Trace("Issue created: %d/%d", repo.ID, issue.ID)
 	if ctx.FormString("redirect_after_creation") == "project" && len(projectIDs) > 0 {

@@ -12,6 +12,9 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/actions/jobparser"
 	"gitea.dev/modules/log"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // CancelRun cancels a run's cancellable jobs and returns the run's post-cancellation state.
@@ -26,10 +29,21 @@ func ForceCancelRun(ctx context.Context, run *actions_model.ActionRun, jobs []*a
 	return cancelRun(ctx, run, jobs, true)
 }
 
-func cancelRun(ctx context.Context, run *actions_model.ActionRun, jobs []*actions_model.ActionRunJob, force bool) (*actions_model.ActionRun, error) {
+func cancelRun(ctx context.Context, run *actions_model.ActionRun, jobs []*actions_model.ActionRunJob, force bool) (_ *actions_model.ActionRun, err error) {
+	ctx, span := tracer.Start(ctx, "actions_run_cancel", trace.WithAttributes(
+		attribute.Int64("run_id", run.ID),
+		attribute.Int64("repo_id", run.RepoID),
+		attribute.Bool("run_cancel_forced", force),
+		attribute.String("run_status_before", run.Status.String()),
+		attribute.Int64("jobs_given", int64(len(jobs))),
+	))
+	outcome := "failed"
+	defer func() { finishSpan(span, err, outcome) }()
 	var updatedJobs []*actions_model.ActionRunJob
+	toCancel := cancellableJobs(run, jobs, force)
+	span.SetAttributes(attribute.Int64("jobs_cancellable", int64(len(toCancel))))
 	if err := db.WithTx(ctx, func(ctx context.Context) (err error) {
-		updatedJobs, err = actions_model.CancelJobs(ctx, cancellableJobs(run, jobs, force), force)
+		updatedJobs, err = actions_model.CancelJobs(ctx, toCancel, force)
 		if err != nil {
 			return fmt.Errorf("CancelJobs: %w", err)
 		}
@@ -50,6 +64,11 @@ func cancelRun(ctx context.Context, run *actions_model.ActionRun, jobs []*action
 	if err != nil {
 		return nil, fmt.Errorf("GetRunByRepoAndID: %w", err)
 	}
+	span.SetAttributes(
+		attribute.Int64("jobs_cancelled", int64(len(updatedJobs))),
+		attribute.String("run_status_after", reloaded.Status.String()),
+	)
+	outcome = "done"
 	if len(updatedJobs) > 0 || reloaded.Status != run.Status {
 		NotifyWorkflowRunStatusUpdate(ctx, reloaded)
 	}

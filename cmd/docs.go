@@ -18,7 +18,7 @@ func newDocsCommand() *cli.Command {
 		Name:        "docs",
 		Usage:       "Output CLI documentation",
 		Description: "A command to output Gitea's CLI documentation, optionally to a file.",
-		Action:      runDocs,
+		Action:      withCommandSpan(runDocs),
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:  "man",

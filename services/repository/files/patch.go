@@ -18,6 +18,9 @@ import (
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	asymkey_service "gitea.dev/services/asymkey"
+
+	oattr "go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrUserCannotCommit represents "UserCannotCommit" kind of error.
@@ -78,6 +81,7 @@ func (opts *ApplyDiffPatchOptions) Validate(ctx context.Context, repo *repo_mode
 		if err != nil {
 			return err
 		} else if exist {
+			trace.SpanFromContext(ctx).SetAttributes(oattr.Bool("new_branch_existed", true))
 			return git_model.ErrBranchAlreadyExists{
 				BranchName: opts.NewBranch,
 			}
@@ -87,13 +91,18 @@ func (opts *ApplyDiffPatchOptions) Validate(ctx context.Context, repo *repo_mode
 		if err != nil {
 			return err
 		}
+		span := trace.SpanFromContext(ctx)
 		if protectedBranch != nil {
+			span.SetAttributes(oattr.Int64("protected_branch_rule_id", protectedBranch.ID), oattr.Bool("rule_requires_signed_commits", protectedBranch.RequireSignedCommits))
 			protectedBranch.Repo = repo
 			perm, err := access.GetDoerRepoPermission(ctx, repo, doer)
 			if err != nil {
 				return err
 			}
-			if !protectedBranch.CanUserPush(ctx, doer, perm) {
+			canPush := protectedBranch.CanUserPush(ctx, doer, perm)
+			span.SetAttributes(oattr.Bool("actor_can_push_to_rule", canPush))
+			if !canPush {
+				span.SetAttributes(oattr.String("protection_blocked_by", "push_rule"))
 				return ErrUserCannotCommit{
 					UserName: doer.LowerName,
 				}
@@ -105,6 +114,7 @@ func (opts *ApplyDiffPatchOptions) Validate(ctx context.Context, repo *repo_mode
 				if !asymkey_service.IsErrWontSign(err) {
 					return err
 				}
+				span.SetAttributes(oattr.String("protection_blocked_by", "unsigned"))
 				return ErrUserCannotCommit{
 					UserName: doer.LowerName,
 				}
@@ -147,6 +157,7 @@ func gitPatchPrepare(ctx context.Context, repo *repo_model.Repository, gitRepo *
 		return nil, err // Couldn't get a commit for the branch
 	}
 
+	trace.SpanFromContext(ctx).SetAttributes(oattr.String("old_branch_sha_before", commit.ID.String()))
 	// Assigned LastCommitID in opts if it hasn't been set
 	if opts.LastCommitID == "" {
 		opts.LastCommitID = commit.ID.String()
@@ -167,8 +178,14 @@ func gitPatchPrepare(ctx context.Context, repo *repo_model.Repository, gitRepo *
 }
 
 // ApplyDiffPatch applies a patch to the given repository
-func ApplyDiffPatch(ctx reqctx.RequestContext, repo *repo_model.Repository, doer *user_model.User, opts *ApplyDiffPatchOptions) (*structs.FileResponse, error) {
-	gitRepo, err := git.RepositoryFromRequestContextOrOpen(ctx, repo)
+func ApplyDiffPatch(reqCtx reqctx.RequestContext, repo *repo_model.Repository, doer *user_model.User, opts *ApplyDiffPatchOptions) (_ *structs.FileResponse, err error) {
+	ctx, span := tracer.Start(reqCtx, "repo_patch_apply", trace.WithAttributes(
+		oattr.Int64("actor_id", doer.ID),
+		oattr.Int64("repo_id", repo.ID),
+		oattr.String("last_commit_sha_requested", opts.LastCommitID),
+	))
+	defer func() { endPatchSpan(ctx, span, repo, opts, false, err) }()
+	gitRepo, err := git.RepositoryFromRequestContextOrOpen(reqCtx, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +233,7 @@ func gitPatchCommitPush(ctx context.Context, t *TemporaryUploadRepository, repo 
 	if err != nil {
 		return nil, err
 	}
+	trace.SpanFromContext(ctx).SetAttributes(oattr.String("commit_sha_created", commitHash))
 
 	// Then push this tree to NewBranch
 	if err := t.Push(ctx, doer, commitHash, opts.NewBranch, false); err != nil {

@@ -29,6 +29,10 @@ import (
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type methodCtxKeyType struct{}
@@ -115,9 +119,30 @@ func (input *notifyInput) Notify(ctx context.Context) {
 	}
 }
 
-func notify(ctx context.Context, input *notifyInput) error {
+func notify(ctx context.Context, input *notifyInput) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_notify", trace.WithAttributes(
+		attribute.Int64("repo_id", input.Repo.ID),
+		attribute.Int64("actor_id", input.Doer.ID),
+		attribute.String("hook_event", string(input.Event)),
+		attribute.String("event_ref", input.Ref.String()),
+		attribute.Bool("repo_is_empty", input.Repo.IsEmpty),
+		attribute.Bool("repo_is_archived", input.Repo.IsArchived),
+	))
+	outcome := "failed"
+	var workflowsDetected, workflowsDisabled, workflowsFiltered, workflowsInvalid int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("workflows_detected", int64(workflowsDetected)),
+			attribute.Int64("workflows_disabled", int64(workflowsDisabled)),
+			attribute.Int64("workflows_filtered", int64(workflowsFiltered)),
+			attribute.Int64("workflows_invalid", int64(workflowsInvalid)),
+		)
+		finishSpan(span, err, outcome)
+	}()
+
 	shouldDetectSchedules := input.Event == webhook_module.HookEventPush && input.Ref.BranchName() == input.Repo.DefaultBranch
 	if input.Doer.ID == user_model.ActionsUserID {
+		outcome = "skipped_actions_actor"
 		// avoiding triggering cyclically, for example:
 		// a comment of an issue will trigger the runner to add a new comment as reply,
 		// and the new comment will trigger the runner again.
@@ -133,9 +158,11 @@ func notify(ctx context.Context, input *notifyInput) error {
 		return nil
 	}
 	if input.Repo.IsEmpty || input.Repo.IsArchived {
+		outcome = "skipped_repo_empty_or_archived"
 		return nil
 	}
 	if unit_model.TypeActions.UnitGlobalDisabled() {
+		outcome = "skipped_actions_disabled"
 		if err := CleanRepoScheduleTasks(ctx, input.Repo); err != nil {
 			log.Error("CleanRepoScheduleTasks: %v", err)
 		}
@@ -144,6 +171,7 @@ func notify(ctx context.Context, input *notifyInput) error {
 	if err := input.Repo.LoadUnits(ctx); err != nil {
 		return fmt.Errorf("repo.LoadUnits: %w", err)
 	} else if !input.Repo.UnitEnabled(ctx, unit_model.TypeActions) {
+		outcome = "skipped_actions_unit_disabled"
 		return nil
 	}
 
@@ -166,6 +194,7 @@ func notify(ctx context.Context, input *notifyInput) error {
 		ref = git.RefNameFromBranch(input.Repo.DefaultBranch)
 	}
 
+	span.SetAttributes(attribute.String("workflow_ref", ref.String()))
 	commitID, err := gitRepo.GetRefCommitID(ctx, ref.String())
 	if err != nil {
 		return fmt.Errorf("gitRepo.GetRefCommitID: %w", err)
@@ -178,6 +207,7 @@ func notify(ctx context.Context, input *notifyInput) error {
 	}
 
 	if skipWorkflows(ctx, input, commit) {
+		outcome = "skipped_by_commit_or_recursion"
 		return nil
 	}
 
@@ -201,9 +231,12 @@ func notify(ctx context.Context, input *notifyInput) error {
 		len(schedules),
 	)
 
+	workflowsInvalid = len(invalid)
 	for _, wf := range workflows {
 		if actionsConfig.IsWorkflowDisabled(wf.EntryName) {
 			log.Trace("repo %s has disable workflows %s", input.Repo.FullName(), wf.EntryName)
+			workflowsDisabled++
+			logWorkflowSkip(ctx, wf.EntryName, wf.TriggerEvent.Name, input.Repo.ID, false, "skipped_disabled")
 			continue
 		}
 
@@ -240,6 +273,10 @@ func notify(ctx context.Context, input *notifyInput) error {
 			for _, wf := range baseWorkflows {
 				if actionsConfig.IsWorkflowDisabled(wf.EntryName) {
 					log.Trace("repo %s has disable workflows %s", input.Repo.FullName(), wf.EntryName)
+					if wf.TriggerEvent.Name == actions_module.GithubEventPullRequestTarget {
+						workflowsDisabled++
+						logWorkflowSkip(ctx, wf.EntryName, wf.TriggerEvent.Name, input.Repo.ID, false, "skipped_disabled")
+					}
 					continue
 				}
 				if wf.TriggerEvent.Name == actions_module.GithubEventPullRequestTarget {
@@ -268,13 +305,18 @@ func notify(ctx context.Context, input *notifyInput) error {
 		handleInvalidWorkflows(ctx, input, ref, commit, invalid)
 	}
 
+	workflowsDetected, workflowsFiltered = len(detectedWorkflows), len(filteredWorkflows)
 	if err := handleWorkflows(ctx, detectedWorkflows, commit, input, ref); err != nil {
 		return err
 	}
 
 	handleFilteredWorkflows(ctx, input, filteredWorkflows)
 
-	return detectAndHandleScopedWorkflows(ctx, input, ref, gitRepo, commit)
+	if err = detectAndHandleScopedWorkflows(ctx, input, ref, gitRepo, commit); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 func skipWorkflows(ctx context.Context, input *notifyInput, commit *git.Commit) bool {
@@ -285,14 +327,17 @@ func skipWorkflows(ctx context.Context, input *notifyInput, commit *git.Commit) 
 		webhook_module.HookEventPullRequest,
 		webhook_module.HookEventPullRequestSync,
 	}
+	span := trace.SpanFromContext(ctx)
 	if slices.Contains(skipWorkflowEvents, input.Event) {
 		for _, s := range setting.Actions.SkipWorkflowStrings {
 			if input.PullRequest != nil && strings.Contains(input.PullRequest.Issue.Title, s) {
 				log.Debug("repo %s: skipped run for pr %v because of %s string", input.Repo.FullName(), input.PullRequest.Issue.ID, s)
+				span.SetAttributes(attribute.String("skip_workflow_string", s), attribute.String("skip_workflow_source", "pull_request_title"))
 				return true
 			}
 			if strings.Contains(commit.MessageRaw, s) {
 				log.Debug("repo %s with commit %s: skipped run because of %s string", input.Repo.FullName(), commit.ID, s)
+				span.SetAttributes(attribute.String("skip_workflow_string", s), attribute.String("skip_workflow_source", "commit_message"))
 				return true
 			}
 		}
@@ -306,16 +351,19 @@ func skipWorkflows(ctx context.Context, input *notifyInput, commit *git.Commit) 
 			r, err := actions_model.GetRunByRepoAndID(ctx, input.Repo.ID, wrun.WorkflowRun.ID)
 			if err != nil {
 				log.Error("GetRunByRepoAndID: %v", err)
+				span.SetAttributes(attribute.String("skip_workflow_source", "lookup_failed"))
 				return true
 			}
 			wrun, err = r.GetWorkflowRunEventPayload()
 			if err != nil {
 				log.Error("GetWorkflowRunEventPayload: %v", err)
+				span.SetAttributes(attribute.String("skip_workflow_source", "lookup_failed"))
 				return true
 			}
 		}
 		// skip workflow runs events exceeding the maximum of 5 recursive events
 		log.Debug("repo %s: skipped workflow_run because of recursive event of 5", input.Repo.FullName())
+		span.SetAttributes(attribute.String("skip_workflow_source", "workflow_run_recursion"))
 		return true
 	}
 	return false
@@ -365,12 +413,32 @@ func buildApproveAndInsertRun(
 	dwf *actions_module.DetectedWorkflow,
 	workflowRepoID int64,
 	isScopedRun bool,
-) error {
+) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_notify.workflow", trace.WithAttributes(
+		attribute.String("workflow_id", dwf.EntryName),
+		attribute.String("workflow_trigger_event", dwf.TriggerEvent.Name),
+		attribute.Int64("workflow_repo_id", workflowRepoID),
+		attribute.Bool("is_scoped_run", isScopedRun),
+		attribute.Bool("run_is_fork_pull_request", isForkPullRequest),
+	))
+	decision := "failed"
+	var run *actions_model.ActionRun
+	defer func() {
+		span.SetAttributes(attribute.String("workflow_decision", decision))
+		if run != nil {
+			span.SetAttributes(attribute.Bool("run_need_approval", run.NeedApproval), attribute.Int64("run_id", run.ID))
+		}
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	if dwf.SourceCommitSHA == "" {
 		// unreachable in the normal flow; catches a test case that builds a DetectedWorkflow without it
 		setting.PanicInDevOrTesting("workflow %q has no source commit", dwf.EntryName)
 	}
-	run := &actions_model.ActionRun{
+	run = &actions_model.ActionRun{
 		Title:             commit.MessageTitle(),
 		RepoID:            input.Repo.ID,
 		Repo:              input.Repo,
@@ -394,6 +462,7 @@ func buildApproveAndInsertRun(
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("approval_users_count", int64(len(approvalUsers))))
 	for _, user := range approvalUsers {
 		need, err := ifNeedApproval(ctx, run, input.Repo, user)
 		if err != nil {
@@ -408,10 +477,12 @@ func buildApproveAndInsertRun(
 	if err := PrepareRunAndInsert(ctx, dwf.Content, run, nil); err != nil {
 		if errors.Is(err, util.ErrInvalidArgument) && !isScopedRun {
 			insertInvalidWorkflowRun(ctx, run, err)
+			decision = "run_invalid"
 			return nil
 		}
 		return fmt.Errorf("PrepareRunAndInsert: %w", err)
 	}
+	decision = "run_inserted"
 	return nil
 }
 
@@ -533,6 +604,8 @@ func ifNeedApprovalWith(
 		return false, nil
 	}
 
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.Bool("approval_user_restricted", user.IsRestricted))
 	// always need approval if the user is restricted
 	if user.IsRestricted {
 		log.Trace("need approval because user %d is restricted", user.ID)
@@ -542,7 +615,7 @@ func ifNeedApprovalWith(
 	// don't need approval if the user can write
 	if ok, err := canWriteActions(ctx, repo, user); err != nil {
 		return false, fmt.Errorf("GetDoerRepoPermission: %w", err)
-	} else if ok {
+	} else if span.SetAttributes(attribute.Bool("approval_user_can_write", ok)); ok {
 		log.Trace("do not need approval because user %d can write", user.ID)
 		return false, nil
 	}
@@ -551,7 +624,7 @@ func ifNeedApprovalWith(
 	// fork PR's run must not implicitly trust later fork PRs that replace the workflow.
 	if merged, err := hasMergedPR(ctx, repo.ID, user.ID); err != nil {
 		return false, fmt.Errorf("HasMergedPullRequestInRepo: %w", err)
-	} else if merged {
+	} else if span.SetAttributes(attribute.Bool("approval_user_has_merged_pr", merged)); merged {
 		log.Trace("do not need approval because user %d has a merged pull request in repo %d", user.ID, repo.ID)
 		return false, nil
 	}
@@ -567,24 +640,44 @@ func handleSchedules(
 	commit *git.Commit,
 	input *notifyInput,
 	ref git.RefName,
-) error {
+) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_schedules_replace", trace.WithAttributes(
+		attribute.Int64("repo_id", input.Repo.ID),
+		attribute.String("workflow_ref", ref.String()),
+		attribute.String("repo_default_branch", input.Repo.DefaultBranch),
+		attribute.Int64("schedule_workflows_detected", int64(len(detectedWorkflows))),
+	))
+	outcome := "failed"
+	var created int
+	defer func() {
+		if outcome == "done" {
+			// counted apart from the replace: the repo's schedules as stored now
+			if after, cerr := db.Count[actions_model.ActionSchedule](ctx, actions_model.FindScheduleOptions{RepoID: input.Repo.ID}); cerr == nil {
+				span.SetAttributes(attribute.Int64("schedules_after", after), attribute.Int64("schedules_created", int64(created)))
+			}
+		}
+		finishSpan(span, err, outcome)
+	}()
 	if ref.BranchName() != input.Repo.DefaultBranch {
 		log.Trace("commit branch is not default branch in repo")
+		outcome = "skipped_not_default_branch"
 		return nil
 	}
 
 	if count, err := db.Count[actions_model.ActionSchedule](ctx, actions_model.FindScheduleOptions{RepoID: input.Repo.ID}); err != nil {
 		log.Error("CountSchedules: %v", err)
 		return err
-	} else if count > 0 {
+	} else if span.SetAttributes(attribute.Int64("schedules_before", count)); count > 0 {
 		// replacing the schedules leaves their in-progress runs alone, as GitHub does
 		if err := actions_model.DeleteScheduleTaskByRepo(ctx, input.Repo.ID); err != nil {
 			log.Error("DeleteScheduleTaskByRepo: %v", err)
+			span.RecordError(err)
 		}
 	}
 
 	if len(detectedWorkflows) == 0 {
 		log.Trace("repo %s with commit %s couldn't find schedules", input.Repo.FullName(), commit.ID)
+		outcome = "done"
 		return nil
 	}
 
@@ -626,7 +719,11 @@ func handleSchedules(
 		crons = append(crons, run)
 	}
 
-	return actions_model.CreateScheduleTaskBySchedules(ctx, crons)
+	if err = actions_model.CreateScheduleTaskBySchedules(ctx, crons); err != nil {
+		return err
+	}
+	created, outcome = len(crons), "done"
+	return nil
 }
 
 // DetectAndHandleSchedules detects the schedule workflows on the default branch and create schedule tasks
@@ -749,6 +846,7 @@ func detectAndHandleScopedWorkflows(
 			// A consuming repo can opt out of a non-required scoped workflow.
 			// A required workflow (marked required at any effective level) can never be opted out.
 			if actions_model.ScopedWorkflowOptedOut(actionsConfig, sources, sourceRepo.ID, dwf.EntryName) {
+				logWorkflowSkip(ctx, dwf.EntryName, dwf.TriggerEvent.Name, sourceRepo.ID, true, "skipped_opted_out")
 				continue
 			}
 

@@ -12,6 +12,9 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -143,12 +146,35 @@ func InsertEvent(ctx context.Context, e *Event) error {
 }
 
 // DeleteOldEvents removes events older than the given duration, keeping everything if it is not positive.
-func DeleteOldEvents(ctx context.Context, olderThan time.Duration) error {
+func DeleteOldEvents(ctx context.Context, olderThan time.Duration) (err error) {
+	ctx, span := tracer.Start(ctx, "audit_events_delete_old", trace.WithAttributes(
+		attribute.Int64("older_than_seconds", int64(olderThan.Seconds())),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	if olderThan <= 0 {
+		outcome = "skipped_keep_all"
 		return nil
 	}
-	_, err := db.GetEngine(ctx).Where("timestamp_unix < ?", time.Now().Add(-olderThan).Unix()).Delete(&Event{})
-	return err
+	cutoff := time.Now().Add(-olderThan).Unix()
+	n, err := db.GetEngine(ctx).Where("timestamp_unix < ?", cutoff).Delete(&Event{})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where("timestamp_unix < ?", cutoff).Count(&Event{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("rows_deleted", n), attribute.Int64("audit_events_older_left", left))
+	outcome = "deleted"
+	return nil
 }
 
 type EventSort string

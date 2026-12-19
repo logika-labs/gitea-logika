@@ -13,6 +13,9 @@ import (
 	"gitea.dev/modules/charset"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ToPullReview convert a review to api format
@@ -65,11 +68,33 @@ func ToPullReview(ctx context.Context, r *issues_model.Review, doer *user_model.
 }
 
 // ToPullReviewList convert a list of review to it's api format
-func ToPullReviewList(ctx context.Context, rl []*issues_model.Review, doer *user_model.User) ([]*api.PullReview, error) {
+func ToPullReviewList(ctx context.Context, rl []*issues_model.Review, doer *user_model.User) (_ []*api.PullReview, err error) {
+	ctx, span := tracer.Start(ctx, "convert_pull_reviews", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.Int("rows_in", len(rl)))...))
+	var hidden, pending, pendingOwn int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("rows_hidden", hidden),
+			attribute.Int("reviews_pending", pending),
+			attribute.Int("reviews_pending_own", pendingOwn),
+			attribute.String("outcome", util.Iif(err == nil, "done", "failed")),
+		)
+		endSpan(span, err)
+	}()
+	for _, r := range rl {
+		if r.Type == issues_model.ReviewTypePending {
+			pending++
+			if doer != nil && r.ReviewerID == doer.ID {
+				pendingOwn++
+			}
+		}
+	}
+
 	result := make([]*api.PullReview, 0, len(rl))
 	for i := range rl {
 		// show pending reviews only for the user who created them
 		if rl[i].Type == issues_model.ReviewTypePending && (doer == nil || (!doer.IsAdmin && doer.ID != rl[i].ReviewerID)) {
+			hidden++
 			continue
 		}
 		r, err := ToPullReview(ctx, rl[i], doer)
@@ -78,6 +103,7 @@ func ToPullReviewList(ctx context.Context, rl []*issues_model.Review, doer *user
 		}
 		result = append(result, r)
 	}
+	span.SetAttributes(attribute.Int("rows_listed", len(result)))
 	return result, nil
 }
 

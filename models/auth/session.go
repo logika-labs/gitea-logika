@@ -10,6 +10,8 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -59,15 +61,32 @@ func ExistSession(ctx context.Context, key string) (bool, error) {
 }
 
 // DestroySession destroys a session
-func DestroySession(ctx context.Context, key string) error {
-	_, err := db.GetEngine(ctx).Delete(&Session{
+func DestroySession(ctx context.Context, key string) (err error) {
+	ctx, span := tracer.Start(ctx, "session_destroy", trace.WithAttributes(
+		attribute.Int64("session_key_length", int64(len(key))),
+	))
+	defer func() { endSpan(span, err) }()
+	rows, err := db.GetEngine(ctx).Delete(&Session{
 		Key: key,
 	})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where(builder.Eq{"`key`": key}).Count(&Session{})
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", rows),
+		attribute.Int64("session_rows_left", left),
+	)
 	return err
 }
 
 // RegenerateSession regenerates a session from the old id
-func RegenerateSession(ctx context.Context, oldKey, newKey string) (*Session, error) {
+func RegenerateSession(ctx context.Context, oldKey, newKey string) (_ *Session, err error) {
+	ctx, span := tracer.Start(ctx, "session_regenerate", trace.WithAttributes(
+		attribute.Int64("session_key_length", int64(len(newKey))),
+		attribute.Bool("session_key_changed", oldKey != newKey),
+	))
+	defer func() { endSpan(span, err) }()
 	return db.WithTx2(ctx, func(ctx context.Context) (*Session, error) {
 		if has, err := db.Exist[Session](ctx, builder.Eq{"`key`": newKey}); err != nil {
 			return nil, err
@@ -75,9 +94,12 @@ func RegenerateSession(ctx context.Context, oldKey, newKey string) (*Session, er
 			return nil, fmt.Errorf("session Key: %s already exists", newKey)
 		}
 
-		if has, err := db.Exist[Session](ctx, builder.Eq{"`key`": oldKey}); err != nil {
+		has, err := db.Exist[Session](ctx, builder.Eq{"`key`": oldKey})
+		if err != nil {
 			return nil, err
-		} else if !has {
+		}
+		span.SetAttributes(attribute.Bool("session_old_existed", has))
+		if !has {
 			if err := db.Insert(ctx, &Session{
 				Key:    oldKey,
 				Expiry: timeutil.TimeStampNow(),
@@ -95,6 +117,14 @@ func RegenerateSession(ctx context.Context, oldKey, newKey string) (*Session, er
 			// is not exist, it should be impossible
 			return nil, err
 		}
+		oldLeft, err := db.GetEngine(ctx).Where(builder.Eq{"`key`": oldKey}).Count(&Session{})
+		if err != nil {
+			return nil, err
+		}
+		span.SetAttributes(
+			attribute.Bool("session_new_found", s != nil),
+			attribute.Int64("session_old_rows_left", oldLeft),
+		)
 
 		return s, nil
 	})
@@ -106,7 +136,20 @@ func CountSessions(ctx context.Context) (int64, error) {
 }
 
 // CleanupSessions cleans up expired sessions
-func CleanupSessions(ctx context.Context, maxLifetime int64) error {
-	_, err := db.GetEngine(ctx).Where("expiry <= ?", timeutil.TimeStampNow().Add(-maxLifetime)).Delete(&Session{})
+func CleanupSessions(ctx context.Context, maxLifetime int64) (err error) {
+	ctx, span := tracer.Start(ctx, "session_cleanup", trace.WithAttributes(
+		attribute.Int64("session_max_lifetime_seconds", maxLifetime),
+	))
+	defer func() { endSpan(span, err) }()
+	cutoff := timeutil.TimeStampNow().Add(-maxLifetime)
+	rows, err := db.GetEngine(ctx).Where("expiry <= ?", cutoff).Delete(&Session{})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where("expiry <= ?", cutoff).Count(&Session{})
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", rows),
+		attribute.Int64("session_expired_rows_left", left),
+	)
 	return err
 }

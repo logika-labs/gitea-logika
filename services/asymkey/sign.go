@@ -20,6 +20,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type signingMode string
@@ -131,9 +133,11 @@ func PublicSigningKey(ctx context.Context) (content, format string, err error) {
 }
 
 // SignInitialCommit determines if we should sign the initial commit to this repository
-func SignInitialCommit(ctx context.Context, u *user_model.User) (bool, *git.SigningKey, *git.Signature, error) {
+func SignInitialCommit(ctx context.Context, u *user_model.User) (sign bool, _ *git.SigningKey, _ *git.Signature, err error) {
 	rules := signingModeFromStrings(setting.Repository.Signing.InitialCommit)
 	signingKey, sig := git.GetSigningKey(ctx)
+	ctx, d := startSignDecision(ctx, "initial_commit", setting.Repository.Signing.InitialCommit, rules, u, signingKey)
+	defer func() { d.end(sign, err) }()
 	if signingKey == nil {
 		return false, nil, nil, &ErrWontSign{noKey}
 	}
@@ -150,6 +154,7 @@ Loop:
 			if err != nil {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_pubkeys", hasKeys))
 			if !hasKeys {
 				return false, nil, nil, &ErrWontSign{pubkey}
 			}
@@ -158,6 +163,7 @@ Loop:
 			if err != nil && !auth.IsErrTwoFactorNotEnrolled(err) {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_twofa", twofaModel != nil))
 			if twofaModel == nil {
 				return false, nil, nil, &ErrWontSign{twofa}
 			}
@@ -167,9 +173,12 @@ Loop:
 }
 
 // SignWikiCommit determines if we should sign the commits to this repository wiki
-func SignWikiCommit(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, u *user_model.User) (bool, *git.SigningKey, *git.Signature, error) {
+func SignWikiCommit(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, u *user_model.User) (sign bool, _ *git.SigningKey, _ *git.Signature, err error) {
 	rules := signingModeFromStrings(setting.Repository.Signing.Wiki)
 	signingKey, sig := git.GetSigningKey(ctx)
+	ctx, d := startSignDecision(ctx, "wiki", setting.Repository.Signing.Wiki, rules, u, signingKey)
+	d.note(attribute.Int64("repo_id", repo.ID))
+	defer func() { d.end(sign, err) }()
 	if signingKey == nil {
 		return false, nil, nil, &ErrWontSign{noKey}
 	}
@@ -186,6 +195,7 @@ Loop:
 			if err != nil {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_pubkeys", hasKeys))
 			if !hasKeys {
 				return false, nil, nil, &ErrWontSign{pubkey}
 			}
@@ -194,6 +204,7 @@ Loop:
 			if err != nil && !auth.IsErrTwoFactorNotEnrolled(err) {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_twofa", twofaModel != nil))
 			if twofaModel == nil {
 				return false, nil, nil, &ErrWontSign{twofa}
 			}
@@ -203,9 +214,11 @@ Loop:
 				return false, nil, nil, err
 			}
 			if commit.Signature == nil {
+				d.note(attribute.Bool("parent_verified", false))
 				return false, nil, nil, &ErrWontSign{parentSigned}
 			}
 			verification := ParseCommitWithSignature(ctx, commit)
+			d.note(attribute.Bool("parent_verified", verification.Verified))
 			if !verification.Verified {
 				return false, nil, nil, &ErrWontSign{parentSigned}
 			}
@@ -215,9 +228,11 @@ Loop:
 }
 
 // SignCRUDAction determines if we should sign a CRUD commit to this repository
-func SignCRUDAction(ctx context.Context, u *user_model.User, gitRepo *git.Repository, parentCommit string) (bool, *git.SigningKey, *git.Signature, error) {
+func SignCRUDAction(ctx context.Context, u *user_model.User, gitRepo *git.Repository, parentCommit string) (sign bool, _ *git.SigningKey, _ *git.Signature, err error) {
 	rules := signingModeFromStrings(setting.Repository.Signing.CRUDActions)
 	signingKey, sig := git.GetSigningKey(ctx)
+	ctx, d := startSignDecision(ctx, "crud", setting.Repository.Signing.CRUDActions, rules, u, signingKey)
+	defer func() { d.end(sign, err) }()
 	if signingKey == nil {
 		return false, nil, nil, &ErrWontSign{noKey}
 	}
@@ -234,6 +249,7 @@ Loop:
 			if err != nil {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_pubkeys", hasKeys))
 			if !hasKeys {
 				return false, nil, nil, &ErrWontSign{pubkey}
 			}
@@ -242,6 +258,7 @@ Loop:
 			if err != nil && !auth.IsErrTwoFactorNotEnrolled(err) {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_twofa", twofaModel != nil))
 			if twofaModel == nil {
 				return false, nil, nil, &ErrWontSign{twofa}
 			}
@@ -256,9 +273,11 @@ Loop:
 					return false, nil, nil, err
 				}
 				if commit.Signature == nil {
+					d.note(attribute.Bool("parent_verified", false))
 					return false, nil, nil, &ErrWontSign{parentSigned}
 				}
 				verification := ParseCommitWithSignature(ctx, commit)
+				d.note(attribute.Bool("parent_verified", verification.Verified))
 				if !verification.Verified {
 					return false, nil, nil, &ErrWontSign{parentSigned}
 				}
@@ -271,7 +290,12 @@ Loop:
 // SignMerge determines if we should sign a PR merge commit to the base repository.
 // baseRef and headRef must resolve in gitRepo. Callers pass the temporary merge repo's own
 // refs for an update by merge, whose fake reverse PR has no head ref in the base repository.
-func SignMerge(ctx context.Context, pr *issues_model.PullRequest, u *user_model.User, gitRepo *git.Repository, baseRef, headRef string) (bool, *git.SigningKey, *git.Signature, error) {
+func SignMerge(ctx context.Context, pr *issues_model.PullRequest, u *user_model.User, gitRepo *git.Repository, baseRef, headRef string) (sign bool, _ *git.SigningKey, _ *git.Signature, err error) {
+	signingKey, signer := git.GetSigningKey(ctx)
+	rules := signingModeFromStrings(setting.Repository.Signing.Merges)
+	ctx, d := startSignDecision(ctx, "merge", setting.Repository.Signing.Merges, rules, u, signingKey)
+	d.note(attribute.Int64("pull_id", pr.ID))
+	defer func() { d.end(sign, err) }()
 	if err := pr.LoadBaseRepo(ctx); err != nil {
 		log.Error("Unable to get Base Repo for pull request")
 		return false, nil, nil, err
@@ -287,11 +311,9 @@ func SignMerge(ctx context.Context, pr *issues_model.PullRequest, u *user_model.
 		return false, nil, nil, err
 	}
 
-	signingKey, signer := git.GetSigningKey(ctx)
 	if signingKey == nil {
 		return false, nil, nil, &ErrWontSign{noKey}
 	}
-	rules := signingModeFromStrings(setting.Repository.Signing.Merges)
 
 Loop:
 	for _, rule := range rules {
@@ -305,6 +327,7 @@ Loop:
 			if err != nil {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_pubkeys", hasKeys))
 			if !hasKeys {
 				return false, nil, nil, &ErrWontSign{pubkey}
 			}
@@ -313,6 +336,7 @@ Loop:
 			if err != nil && !auth.IsErrTwoFactorNotEnrolled(err) {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("user_has_twofa", twofaModel != nil))
 			if twofaModel == nil {
 				return false, nil, nil, &ErrWontSign{twofa}
 			}
@@ -322,18 +346,23 @@ Loop:
 				return false, nil, nil, err
 			}
 			if protectedBranch == nil {
+				d.note(attribute.Bool("branch_protected", false))
 				return false, nil, nil, &ErrWontSign{approved}
 			}
-			if issues_model.GetGrantedApprovalsCount(ctx, protectedBranch, pr) < 1 {
+			approvals := issues_model.GetGrantedApprovalsCount(ctx, protectedBranch, pr)
+			d.note(attribute.Bool("branch_protected", true), attribute.Int64("granted_approvals", approvals))
+			if approvals < 1 {
 				return false, nil, nil, &ErrWontSign{approved}
 			}
 		case baseSigned:
 			verification := ParseCommitWithSignature(ctx, baseCommit)
+			d.note(attribute.Bool("base_verified", verification.Verified))
 			if !verification.Verified {
 				return false, nil, nil, &ErrWontSign{baseSigned}
 			}
 		case headSigned:
 			verification := ParseCommitWithSignature(ctx, headCommit)
+			d.note(attribute.Bool("head_verified", verification.Verified))
 			if !verification.Verified {
 				return false, nil, nil, &ErrWontSign{headSigned}
 			}
@@ -342,6 +371,7 @@ Loop:
 			if err != nil {
 				return false, nil, nil, err
 			}
+			d.note(attribute.Bool("all_commits_verified", verified))
 			if !verified {
 				return false, nil, nil, &ErrWontSign{commitsSigned}
 			}

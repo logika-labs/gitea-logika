@@ -20,11 +20,13 @@ import (
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/web/shared/issue"
 	shared_user "gitea.dev/routers/web/shared/user"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	project_service "gitea.dev/services/projects"
 
+	"go.opentelemetry.io/otel/attribute"
 	"xorm.io/builder"
 )
 
@@ -143,6 +145,9 @@ func RenderNewProject(ctx *context.Context) {
 // NewProjectPost creates a new project
 func NewProjectPost(ctx *context.Context) {
 	form := web.GetForm[*forms.CreateProjectForm](ctx)
+	op := startProjectOp(ctx, "create", 0)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("project_card_type_requested", int64(form.CardType)))
 	ctx.Data["Title"] = ctx.Tr("repo.projects.new")
 	if _, err := shared_user.RenderUserOrgHeader(ctx); err != nil {
 		ctx.ServerError("RenderUserOrgHeader", err)
@@ -150,6 +155,7 @@ func NewProjectPost(ctx *context.Context) {
 	}
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		RenderNewProject(ctx)
 		return
 	}
@@ -170,9 +176,13 @@ func NewProjectPost(ctx *context.Context) {
 	}
 
 	if err := project_model.NewProject(ctx, &newProject); err != nil {
+		op.Fail(err)
 		ctx.ServerError("NewProject", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("project_id", newProject.ID))
+	logProjectAfter(ctx, op, newProject.ID)
+	op.Outcome("done")
 	audit.Record(ctx, audit_model.ProjectCreate, ctx.ContextUser, "project", newProject.Title, "project_id", newProject.ID)
 
 	ctx.Flash.Success(ctx.Tr("repo.projects.create_success", form.Title))
@@ -181,6 +191,9 @@ func NewProjectPost(ctx *context.Context) {
 
 // ChangeProjectStatus updates the status of a project between "open" and "close"
 func ChangeProjectStatus(ctx *context.Context) {
+	id := ctx.PathParamInt64("id")
+	op := startProjectOp(ctx, "status_"+ctx.PathParam("action"), id)
+	defer op.End()
 	var toClose bool
 	switch ctx.PathParam("action") {
 	case "open":
@@ -188,36 +201,47 @@ func ChangeProjectStatus(ctx *context.Context) {
 	case "close":
 		toClose = true
 	default:
+		op.Outcome("refused_unknown_action")
 		ctx.JSONRedirect(ctx.ContextUser.HomeLink() + "/-/projects")
 		return
 	}
-	id := ctx.PathParamInt64("id")
+	op.SetWebAttrs(attribute.Bool("project_closed_requested", toClose))
 
 	project, err := project_model.GetProjectByIDAndOwner(ctx, id, ctx.ContextUser.ID)
 	if err != nil {
+		projectLookupRefusal(op, err)
 		ctx.NotFoundOrServerError("GetProjectByID", project_model.IsErrProjectNotExist, err)
 		return
 	}
 
 	if err := project_model.ChangeProjectStatusByRepoIDAndID(ctx, 0, project.ID, toClose); err != nil {
+		projectLookupRefusal(op, err)
 		ctx.NotFoundOrServerError("ChangeProjectStatusByRepoIDAndID", project_model.IsErrProjectNotExist, err)
 		return
 	}
+	logProjectAfter(ctx, op, project.ID)
+	op.Outcome("done")
 	audit.Record(ctx, audit_model.ProjectUpdate, ctx.ContextUser, "project", project.Title, "project_id", project.ID)
 	ctx.JSONRedirect(project_model.ProjectLinkForOrg(ctx.ContextUser, project.ID))
 }
 
 // DeleteProject delete a project
 func DeleteProject(ctx *context.Context) {
+	op := startProjectOp(ctx, "delete", ctx.PathParamInt64("id"))
+	defer op.End()
 	p, err := project_model.GetProjectByIDAndOwner(ctx, ctx.PathParamInt64("id"), ctx.ContextUser.ID)
 	if err != nil {
+		projectLookupRefusal(op, err)
 		ctx.NotFoundOrServerError("GetProjectByID", project_model.IsErrProjectNotExist, err)
 		return
 	}
 
 	if err := project_model.DeleteProjectByID(ctx, p.ID); err != nil {
+		op.Fail(err)
 		ctx.Flash.Error("DeleteProjectByID: " + err.Error())
 	} else {
+		logProjectAfter(ctx, op, p.ID)
+		op.Outcome("done")
 		audit.Record(ctx, audit_model.ProjectDelete, ctx.ContextUser, "project", p.Title, "project_id", p.ID)
 		ctx.Flash.Success(ctx.Tr("repo.projects.deletion_success"))
 	}
@@ -259,6 +283,9 @@ func RenderEditProject(ctx *context.Context) {
 func EditProjectPost(ctx *context.Context) {
 	form := web.GetForm[*forms.CreateProjectForm](ctx)
 	projectID := ctx.PathParamInt64("id")
+	op := startProjectOp(ctx, "edit", projectID)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("project_card_type_requested", int64(form.CardType)))
 	ctx.Data["Title"] = ctx.Tr("repo.projects.edit")
 	ctx.Data["PageIsEditProjects"] = true
 	ctx.Data["PageIsViewProjects"] = true
@@ -272,12 +299,14 @@ func EditProjectPost(ctx *context.Context) {
 	}
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplProjectsNew)
 		return
 	}
 
 	p, err := project_model.GetProjectByIDAndOwner(ctx, projectID, ctx.ContextUser.ID)
 	if err != nil {
+		projectLookupRefusal(op, err)
 		ctx.NotFoundOrServerError("GetProjectByID", project_model.IsErrProjectNotExist, err)
 		return
 	}
@@ -286,9 +315,12 @@ func EditProjectPost(ctx *context.Context) {
 	p.Description = form.Content
 	p.CardType = form.CardType
 	if err = project_model.UpdateProject(ctx, p); err != nil {
+		op.Fail(err)
 		ctx.ServerError("UpdateProjects", err)
 		return
 	}
+	logProjectAfter(ctx, op, p.ID)
+	op.Outcome("done")
 	audit.Record(ctx, audit_model.ProjectUpdate, ctx.ContextUser, "project", p.Title, "project_id", p.ID)
 
 	ctx.Flash.Success(ctx.Tr("repo.projects.edit_success", p.Title))
@@ -462,4 +494,49 @@ func ViewProject(ctx *context.Context) {
 	}
 
 	ctx.HTML(http.StatusOK, tplProjectsView)
+}
+
+// startProjectOp opens web_org_project_write with the owner and the projects access the route's middleware compared.
+func startProjectOp(ctx *context.Context, action string, projectID int64) *webop.Op {
+	attrs := []attribute.KeyValue{
+		attribute.String("project_action", action),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Int64("owner_id", ctx.ContextUser.ID),
+		attribute.Bool("owner_is_org", ctx.ContextUser.IsOrganization()),
+	}
+	if ctx.ContextUser.IsOrganization() {
+		attrs = append(attrs, attribute.Int64("owner_projects_access_mode", int64(ctx.Org.Organization.AnyRepoUnitPermission(ctx, ctx.Doer, unit.TypeProjects))))
+	}
+	op := webop.StartWebOp(ctx, "web_org_project_write", attrs...)
+	if projectID != 0 {
+		op.SetWebAttrs(attribute.Int64("project_id", projectID))
+		if p, err := project_model.GetProjectByID(ctx, projectID); err == nil {
+			op.SetWebAttrs(attribute.Int64("project_owner_id", p.OwnerID))
+		} else if !project_model.IsErrProjectNotExist(err) {
+			op.Error(err)
+		}
+	}
+	return op
+}
+
+func projectLookupRefusal(op *webop.Op, err error) {
+	if project_model.IsErrProjectNotExist(err) {
+		op.Outcome("refused_not_found")
+	} else {
+		op.Fail(err)
+	}
+}
+
+// logProjectAfter reads the project back by id alone after the write.
+func logProjectAfter(ctx *context.Context, op *webop.Op, projectID int64) {
+	p, err := project_model.GetProjectByID(ctx, projectID)
+	switch {
+	case project_model.IsErrProjectNotExist(err):
+		op.SetWebAttrs(attribute.Bool("project_exists_after", false))
+	case err != nil:
+		op.Error(err)
+	default:
+		op.SetWebAttrs(attribute.Bool("project_exists_after", true), attribute.Int64("project_owner_id_after", p.OwnerID),
+			attribute.Bool("project_closed_after", p.IsClosed), attribute.Int64("project_card_type_stored", int64(p.CardType)))
+	}
 }

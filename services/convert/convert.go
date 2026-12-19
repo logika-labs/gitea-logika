@@ -1018,6 +1018,7 @@ func ToOAuth2Application(app *auth.OAuth2Application) *api.OAuth2Application {
 func ToLFSLock(ctx context.Context, l *git_model.LFSLock) *api.LFSLock {
 	_, u, err := user_model.GetPossibleUserByID(ctx, l.OwnerID)
 	if err != nil {
+		log.Error("ToLFSLock GetPossibleUserByID[%d]: %v", l.OwnerID, err)
 		return nil
 	}
 	return &api.LFSLock{

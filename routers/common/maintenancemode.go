@@ -9,6 +9,9 @@ import (
 
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func MaintenanceModeHandler() func(h http.Handler) http.Handler {
@@ -44,6 +47,11 @@ func MaintenanceModeHandler() func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			maintenanceMode := setting.Config().Instance.MaintenanceMode.Value(req.Context())
 			if maintenanceMode.IsActive() && !isMaintenanceModeAllowedRequest(req) {
+				_, span := tracer.Start(req.Context(), "request_blocked_maintenance", trace.WithAttributes(
+					attribute.String("url_path", req.URL.Path),
+					attribute.String("outcome", "refused_maintenance"),
+				))
+				span.End()
 				renderServiceUnavailable(resp, req)
 				return
 			}

@@ -17,6 +17,9 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -103,11 +106,27 @@ var ErrLFSObjectNotExist = db.ErrNotExist{Resource: "LFS Meta object"}
 
 // NewLFSMetaObject stores a given populated LFSMetaObject structure in the database
 // if it is not already present.
-func NewLFSMetaObject(ctx context.Context, repoID int64, p lfs.Pointer) (*LFSMetaObject, error) {
+func NewLFSMetaObject(ctx context.Context, repoID int64, p lfs.Pointer) (m *LFSMetaObject, err error) {
+	ctx, span := tracer.Start(ctx, "lfs_meta_object_add", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("lfs_oid", p.Oid),
+		attribute.Int64("lfs_object_size", p.Size),
+		attribute.Int64("repo_oid_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_meta_object` WHERE repository_id = ? AND oid = ?", repoID, p.Oid)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("repo_oid_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_meta_object` WHERE repository_id = ? AND oid = ?", repoID, p.Oid)))
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	m, exist, err := db.Get[LFSMetaObject](ctx, builder.Eq{"repository_id": repoID, "oid": p.Oid})
 	if err != nil {
 		return nil, err
 	} else if exist {
+		span.SetAttributes(attribute.Int64("lfs_object_size_stored", m.Size))
+		outcome = "existed"
 		return m, nil
 	}
 
@@ -115,6 +134,7 @@ func NewLFSMetaObject(ctx context.Context, repoID int64, p lfs.Pointer) (*LFSMet
 	if err = db.Insert(ctx, m); err != nil {
 		return nil, err
 	}
+	outcome = "created"
 	return m, nil
 }
 
@@ -143,14 +163,28 @@ func RemoveLFSMetaObjectByOid(ctx context.Context, repoID int64, oid string) (in
 
 // RemoveLFSMetaObjectByOidFn removes a LFSMetaObject entry from database by its OID.
 // It may return ErrLFSObjectNotExist or a database error. It will run Fn with the current count within the transaction
-func RemoveLFSMetaObjectByOidFn(ctx context.Context, repoID int64, oid string, fn func(count int64) error) (int64, error) {
+func RemoveLFSMetaObjectByOidFn(ctx context.Context, repoID int64, oid string, fn func(count int64) error) (_ int64, err error) {
+	ctx, span := tracer.Start(ctx, "lfs_meta_object_remove", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("lfs_oid", oid),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("repo_oid_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_meta_object` WHERE repository_id = ? AND oid = ?", repoID, oid)))
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	if len(oid) == 0 {
+		outcome = "refused_empty_oid"
 		return 0, ErrLFSObjectNotExist
 	}
 
 	return db.WithTx2(ctx, func(ctx context.Context) (int64, error) {
 		m := &LFSMetaObject{Pointer: lfs.Pointer{Oid: oid}, RepositoryID: repoID}
-		if _, err := db.DeleteByBean(ctx, m); err != nil {
+		deleted, err := db.DeleteByBean(ctx, m)
+		if err != nil {
 			return -1, err
 		}
 
@@ -158,6 +192,11 @@ func RemoveLFSMetaObjectByOidFn(ctx context.Context, repoID int64, oid string, f
 		if err != nil {
 			return count, err
 		}
+		span.SetAttributes(
+			attribute.Int64("lfs_meta_objects_deleted", deleted),
+			attribute.Int64("oid_references_left", count),
+		)
+		outcome = "done"
 
 		if fn != nil {
 			if err := fn(count); err != nil {
@@ -190,16 +229,28 @@ func CountLFSMetaObjects(ctx context.Context, repoID int64) (int64, error) {
 }
 
 // LFSObjectAccessible checks if a provided Oid is accessible to the user
-func LFSObjectAccessible(ctx context.Context, user *user_model.User, oid string) (bool, error) {
+func LFSObjectAccessible(ctx context.Context, user *user_model.User, oid string) (accessible bool, err error) {
+	ctx, span := tracer.Start(ctx, "lfs_object_access_check", trace.WithAttributes(
+		attribute.Int64("actor_id", user.ID),
+		attribute.Bool("actor_is_admin", user.IsAdmin),
+		attribute.String("lfs_oid", oid),
+		// counted apart from the access query: every repository holding the object
+		attribute.Int64("lfs_object_repos_total", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_meta_object` WHERE oid = ?", oid)),
+	))
+	var count int64
+	defer func() {
+		span.SetAttributes(attribute.Int64("lfs_object_repos_accessible", count))
+		endSpan(span, util.Iif(accessible, "accessible", "inaccessible"), err)
+	}()
 	if user.IsAdmin {
-		count, err := db.GetEngine(ctx).Count(&LFSMetaObject{Pointer: lfs.Pointer{Oid: oid}})
+		count, err = db.GetEngine(ctx).Count(&LFSMetaObject{Pointer: lfs.Pointer{Oid: oid}})
 		return count > 0, err
 	}
 	// LFS objects are repository code content, so authorization must require
 	// Code-unit access; other unit accesses (e.g. Issues) must not authorize
 	// reuse of an existing LFS object across repositories.
 	cond := repo_model.AccessibleRepositoryCondition(user, unit.TypeCode)
-	count, err := db.GetEngine(ctx).Where(cond).Join("INNER", "repository", "`lfs_meta_object`.repository_id = `repository`.id").Count(&LFSMetaObject{Pointer: lfs.Pointer{Oid: oid}})
+	count, err = db.GetEngine(ctx).Where(cond).Join("INNER", "repository", "`lfs_meta_object`.repository_id = `repository`.id").Count(&LFSMetaObject{Pointer: lfs.Pointer{Oid: oid}})
 	return count > 0, err
 }
 
@@ -209,7 +260,22 @@ func ExistsLFSObject(ctx context.Context, oid string) (bool, error) {
 }
 
 // LFSAutoAssociate auto associates accessible LFSMetaObjects
-func LFSAutoAssociate(ctx context.Context, metas []*LFSMetaObject, user *user_model.User, repoID int64) error {
+func LFSAutoAssociate(ctx context.Context, metas []*LFSMetaObject, user *user_model.User, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "lfs_auto_associate", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("actor_id", user.ID),
+		attribute.Bool("actor_is_admin", user.IsAdmin),
+		attribute.Int64("lfs_objects_requested", int64(len(metas))),
+		attribute.Int64("repo_lfs_objects_before", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_meta_object` WHERE repository_id = ?", repoID)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("repo_lfs_objects_after", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_meta_object` WHERE repository_id = ?", repoID)))
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		oids := make([]any, len(metas))
 		oidMap := make(map[string]*LFSMetaObject, len(metas))
@@ -227,37 +293,65 @@ func LFSAutoAssociate(ctx context.Context, metas []*LFSMetaObject, user *user_mo
 			if err := db.GetEngine(ctx).Cols("oid").Where(cond).In("oid", oids...).GroupBy("oid").Find(&newMetas); err != nil {
 				return err
 			}
+			span.SetAttributes(
+				attribute.Int64("lfs_oids_requested", int64(len(oidMap))),
+				attribute.Int64("lfs_oids_accessible", int64(len(newMetas))),
+			)
 			if len(newMetas) != len(oidMap) {
+				outcome = "refused_inaccessible"
 				return fmt.Errorf("unable collect all LFS objects from database, expected %d, actually %d", len(oidMap), len(newMetas))
 			}
 			for i := range newMetas {
 				newMetas[i].Size = oidMap[newMetas[i].Oid].Size
 				newMetas[i].RepositoryID = repoID
 			}
-			return db.Insert(ctx, newMetas)
+			if err := db.Insert(ctx, newMetas); err != nil {
+				return err
+			}
+			outcome = "done"
+			return nil
 		}
 
 		// admin can associate any LFS object to any repository, and we do not care about errors (eg: duplicated unique key),
 		// even if error occurs, it won't hurt users and won't make things worse
+		var insertFailed int64
 		for i := range metas {
 			p := lfs.Pointer{Oid: metas[i].Oid, Size: metas[i].Size}
 			if err := db.Insert(ctx, &LFSMetaObject{
 				Pointer:      p,
 				RepositoryID: repoID,
 			}); err != nil {
+				insertFailed++
 				log.Warn("failed to insert LFS meta object %-v for repo_id: %d into database, err=%v", p, repoID, err)
 			}
 		}
+		span.SetAttributes(attribute.Int64("lfs_objects_insert_failed", insertFailed))
+		outcome = "done"
 		return nil
 	})
 }
 
 // CopyLFS copies LFS data from one repo to another
-func CopyLFS(ctx context.Context, newRepo, oldRepo *repo_model.Repository) error {
+func CopyLFS(ctx context.Context, newRepo, oldRepo *repo_model.Repository) (err error) {
+	ctx, span := tracer.Start(ctx, "lfs_meta_objects_copy", trace.WithAttributes(
+		attribute.Int64("repo_id", newRepo.ID),
+		attribute.Int64("source_repo_id", oldRepo.ID),
+	))
+	outcome := "failed"
+	var inserted int64
+	defer func() {
+		span.SetAttributes(attribute.Int64("lfs_objects_inserted", inserted))
+		if err == nil {
+			span.SetAttributes(attribute.Int64("repo_lfs_objects_after", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_meta_object` WHERE repository_id = ?", newRepo.ID)))
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	var lfsObjects []*LFSMetaObject
 	if err := db.GetEngine(ctx).Where("repository_id=?", oldRepo.ID).Find(&lfsObjects); err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("source_lfs_objects", int64(len(lfsObjects))))
 
 	for _, v := range lfsObjects {
 		v.ID = 0
@@ -265,8 +359,10 @@ func CopyLFS(ctx context.Context, newRepo, oldRepo *repo_model.Repository) error
 		if err := db.Insert(ctx, v); err != nil {
 			return err
 		}
+		inserted++
 	}
 
+	outcome = "done"
 	return nil
 }
 
@@ -368,6 +464,11 @@ func MarkLFSMetaObject(ctx context.Context, id int64) error {
 	count, err := db.GetEngine(ctx).ID(id).Update(obj)
 	if count != 1 {
 		log.Error("Unexpectedly updated %d LFSMetaObjects with ID: %d", count, id)
+		if err == nil { // called per object in repo_lfs_gc's loop, so the miss fails that span
+			span := trace.SpanFromContext(ctx)
+			span.RecordError(fmt.Errorf("marking LFS meta object %d as used updated %d rows", id, count))
+			span.SetStatus(codes.Error, "LFS meta object not marked as used")
+		}
 	}
 	return err
 }

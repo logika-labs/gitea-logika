@@ -12,6 +12,9 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type IssuePin struct {
@@ -58,8 +61,27 @@ func GetIssuePinsByIssueIDs(ctx context.Context, issueIDs []int64) ([]IssuePin, 
 }
 
 // Pin pins a Issue
-func PinIssue(ctx context.Context, issue *Issue, user *user_model.User) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func PinIssue(ctx context.Context, issue *Issue, user *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_pin_change", trace.WithAttributes(
+		attribute.String("pin_change_mode", "pin"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("actor_id", actorID(user)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	span.SetAttributes(attribute.Int64("pins_max", int64(setting.Repository.Issue.MaxPinned)))
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setPinState(ctx, span, issue, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setPinState(ctx, span, issue, true)
+			}
+		}()
 		pinnedIssuesNum, err := getPinnedIssuesNum(ctx, issue.RepoID, issue.IsPull)
 		if err != nil {
 			return err
@@ -67,6 +89,7 @@ func PinIssue(ctx context.Context, issue *Issue, user *user_model.User) error {
 
 		// Check if the maximum allowed Pins reached
 		if pinnedIssuesNum >= setting.Repository.Issue.MaxPinned {
+			outcome = "refused_max_reached"
 			return ErrIssueMaxPinReached
 		}
 
@@ -96,14 +119,33 @@ func PinIssue(ctx context.Context, issue *Issue, user *user_model.User) error {
 }
 
 // UnpinIssue unpins a Issue
-func UnpinIssue(ctx context.Context, issue *Issue, user *user_model.User) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func UnpinIssue(ctx context.Context, issue *Issue, user *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_pin_change", trace.WithAttributes(
+		attribute.String("pin_change_mode", "unpin"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("actor_id", actorID(user)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setPinState(ctx, span, issue, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setPinState(ctx, span, issue, true)
+			}
+		}()
 		// This sets the Pin for all Issues that come after the unpined Issue to the correct value
 		cnt, err := db.GetEngine(ctx).Where("issue_id=?", issue.ID).Delete(new(IssuePin))
 		if err != nil {
 			return err
 		}
 		if cnt == 0 {
+			outcome = "skipped_not_pinned"
 			return nil
 		}
 
@@ -131,16 +173,40 @@ func getPinnedIssuesMaxPinOrder(ctx context.Context, repoID int64, isPull bool) 
 }
 
 // MovePin moves a Pinned Issue to a new Position
-func MovePin(ctx context.Context, issue *Issue, newPosition int) error {
+func MovePin(ctx context.Context, issue *Issue, newPosition int) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_pin_change", trace.WithAttributes(
+		attribute.String("pin_change_mode", "move"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("actor_id", 0),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	span.SetAttributes(attribute.Int64("pin_order_requested", int64(newPosition)))
+	if err = setPinState(ctx, span, issue, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			err = setPinState(ctx, span, issue, true)
+		}
+	}()
+
 	if newPosition < 1 {
+		outcome = "refused_invalid_position"
 		return errors.New("The Position can't be lower than 1")
 	}
 
 	issuePin, err := GetIssuePin(ctx, issue)
 	if err != nil {
+		if db.IsErrNotExist(err) {
+			outcome = "refused_not_pinned"
+		}
 		return err
 	}
 	if issuePin.PinOrder == newPosition {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
@@ -163,6 +229,37 @@ func MovePin(ctx context.Context, issue *Issue, newPosition int) error {
 			})
 		return err
 	})
+}
+
+// setPinState logs the repository's stored pins of the issue's kind, and the issue's position, before or after a change.
+func setPinState(ctx context.Context, span trace.Span, issue *Issue, after bool) error {
+	var pins struct {
+		Pins     int64
+		Distinct int64
+	}
+	if _, err := db.GetEngine(ctx).SQL("SELECT count(*) AS pins, count(DISTINCT pin_order) AS distinct_orders FROM issue_pin WHERE repo_id = ? AND is_pull = ?", issue.RepoID, issue.IsPull).Get(&pins.Pins, &pins.Distinct); err != nil {
+		return err
+	}
+	var order int64
+	pinned, err := db.GetEngine(ctx).Table("issue_pin").Where("issue_id = ?", issue.ID).Cols("pin_order").Get(&order)
+	if err != nil {
+		return err
+	}
+	if after {
+		span.SetAttributes(
+			attribute.Int64("pins_after", pins.Pins),
+			attribute.Int64("pin_orders_distinct_after", pins.Distinct),
+			attribute.Bool("issue_pinned_after", pinned),
+			attribute.Int64("pin_order_after", order),
+		)
+	} else {
+		span.SetAttributes(
+			attribute.Int64("pins_before", pins.Pins),
+			attribute.Bool("issue_pinned_before", pinned),
+			attribute.Int64("pin_order_before", order),
+		)
+	}
+	return nil
 }
 
 func GetIssuePinsByRepoID(ctx context.Context, repoID int64, isPull bool) ([]*IssuePin, error) {

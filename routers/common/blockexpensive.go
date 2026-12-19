@@ -14,6 +14,8 @@ import (
 	"gitea.dev/modules/web/routing"
 
 	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func BlockExpensive() func(next http.Handler) http.Handler {
@@ -25,6 +27,14 @@ func BlockExpensive() func(next http.Handler) http.Handler {
 			ret := determineRequestPriority(reqctx.FromContext(req.Context()))
 			if !ret.SignedIn {
 				if ret.Expensive || ret.LongPolling {
+					_, span := tracer.Start(req.Context(), "request_blocked_expensive", trace.WithAttributes(
+						attribute.Bool("actor_signed_in", ret.SignedIn),
+						attribute.Bool("route_is_expensive", ret.Expensive),
+						attribute.Bool("route_is_long_polling", ret.LongPolling),
+						attribute.String("http_route", chi.RouteContext(req.Context()).RoutePattern()),
+						attribute.String("outcome", "redirected_sign_in"),
+					))
+					span.End()
 					http.Redirect(w, req, middleware.RedirectLinkUserLogin(req), http.StatusSeeOther)
 					return
 				}

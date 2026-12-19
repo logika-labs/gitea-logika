@@ -8,18 +8,25 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"gitea.dev/modules/packages"
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/arch")
 
 const (
 	PropertyRepository   = "arch.repository"
@@ -87,8 +94,21 @@ type FileMetadata struct {
 	Files         []string `json:"files,omitempty"`
 }
 
-// ParsePackage parses an Arch package file
-func ParsePackage(r io.Reader) (*Package, error) {
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "arch")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r)
+}
+
+// doParsePackage parses an Arch package file
+func doParsePackage(r io.Reader) (*Package, error) {
 	header := make([]byte, 10)
 	n, err := util.ReadAtMost(r, header)
 	if err != nil {

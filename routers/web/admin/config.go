@@ -16,10 +16,13 @@ import (
 	"gitea.dev/modules/setting/config"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	"gitea.dev/services/mailer"
 
 	"gitea.com/go-chi/session"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -30,10 +33,22 @@ const (
 // SendTestMail send test mail to confirm mail service is OK
 func SendTestMail(ctx *context.Context) {
 	email := ctx.FormString("email")
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "send_test_mail"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Bool("mail_service_configured", setting.MailService != nil))
 	// Send a test email to the user's email address and redirect back to Config
-	if err := mailer.SendTestMail(email); err != nil {
+	if setting.MailService == nil {
+		op.Outcome("skipped_mail_disabled") // mailer.SendTestMail returns nil without sending
+		ctx.Flash.Info(ctx.Tr("admin.config.test_mail_sent", email))
+	} else if err := mailer.SendTestMail(email); err != nil {
+		op.Fail(err) // shown to the admin as a flash, but the mail service failed
 		ctx.Flash.Error(ctx.Tr("admin.config.test_mail_failed", email, err))
 	} else {
+		op.Outcome("done")
 		ctx.Flash.Info(ctx.Tr("admin.config.test_mail_sent", email))
 	}
 
@@ -42,11 +57,22 @@ func SendTestMail(ctx *context.Context) {
 
 // TestCache test the cache settings
 func TestCache(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "test_cache"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("cache_slow_threshold_ms", cache.SlowCacheThreshold.Milliseconds()),
+	)
+	defer op.End()
 	elapsed, err := cache.Test()
+	op.SetWebAttrs(attribute.Int64("cache_test_elapsed_ms", elapsed.Milliseconds()))
+	op.Outcome("done")
 	if err != nil {
+		op.Fail(err)
 		ctx.Flash.Error(ctx.Tr("admin.config.cache_test_failed", err))
 	} else {
 		if elapsed > cache.SlowCacheThreshold {
+			op.Outcome("found_cache_slow")
 			ctx.Flash.Warning(ctx.Tr("admin.config.cache_test_slow", elapsed))
 		} else {
 			ctx.Flash.Info(ctx.Tr("admin.config.cache_test_succeeded", elapsed))
@@ -146,13 +172,21 @@ func validateConfigKeyValue(dynKey, input string) error {
 }
 
 func ChangeConfig(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "change_config"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	_ = ctx.Req.ParseForm()
 	configKeys := ctx.Req.Form["key"]
 	configValues := ctx.Req.Form["value"]
+	op.SetWebAttrs(attribute.Int64("config_keys_requested", int64(len(configKeys))), attribute.Int64("config_values_requested", int64(len(configValues))))
 	configSettings := map[string]string{}
 loop:
 	for i, key := range configKeys {
 		if i >= len(configValues) {
+			op.Outcome("refused_form_invalid")
 			ctx.JSONError(ctx.Tr("admin.config.set_setting_failed", key))
 			break loop
 		}
@@ -160,6 +194,8 @@ loop:
 
 		err := validateConfigKeyValue(key, value)
 		if err != nil {
+			op.Outcome("refused_invalid_setting")
+			op.SetWebAttrs(attribute.String("config_key_refused", key))
 			ctx.JSONErrorAuto(err)
 			break loop
 		}
@@ -173,5 +209,7 @@ loop:
 		return
 	}
 	config.GetDynGetter().InvalidateCache()
+	op.SetWebAttrs(attribute.Int64("config_settings_stored", int64(len(configSettings))))
+	op.Outcome("done")
 	ctx.JSONOK()
 }

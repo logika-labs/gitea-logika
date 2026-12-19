@@ -14,6 +14,9 @@ import (
 	"gitea.dev/modules/setting/config"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -40,10 +43,12 @@ const keyRevision = "revision"
 func GetRevision(ctx context.Context) int {
 	revision, exist, err := db.Get[Setting](ctx, builder.Eq{"setting_key": keyRevision})
 	if err != nil {
+		log.Error("Unable to read the system settings revision: %v", err)
 		return 0
 	} else if !exist {
 		err = db.Insert(ctx, &Setting{SettingKey: keyRevision, Version: 1})
 		if err != nil {
+			log.Error("Unable to insert the system settings revision: %v", err)
 			return 0
 		}
 		return 1
@@ -51,6 +56,7 @@ func GetRevision(ctx context.Context) int {
 	if revision.Version <= 0 || revision.Version >= math.MaxInt-1 {
 		_, err = db.Exec(ctx, "UPDATE system_setting SET version=1 WHERE setting_key=?", keyRevision)
 		if err != nil {
+			log.Error("Unable to reset the system settings revision: %v", err)
 			return 0
 		}
 		return 1
@@ -75,9 +81,18 @@ func GetAllSettings(ctx context.Context) (revision int, res map[string]string, e
 	return revision, res, nil
 }
 
-func SetSettings(ctx context.Context, settings map[string]string) error {
-	_ = GetRevision(ctx) // prepare the "revision" key ahead
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func SetSettings(ctx context.Context, settings map[string]string) (err error) {
+	ctx, span := tracer.Start(ctx, "system_settings_set", trace.WithAttributes(attribute.Int("settings_requested", len(settings))))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	span.SetAttributes(attribute.Int("settings_revision_before", GetRevision(ctx))) // also prepares the "revision" key ahead
+	var updated, inserted int
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		e := db.GetEngine(ctx)
 		_, err := db.Exec(ctx, "UPDATE system_setting SET version=version+1 WHERE setting_key=?", keyRevision)
 		if err != nil {
@@ -93,10 +108,21 @@ func SetSettings(ctx context.Context, settings map[string]string) error {
 				if _, err = e.Insert(&Setting{SettingKey: k, SettingValue: v}); err != nil {
 					return err
 				}
+				inserted++
+			} else {
+				updated++
 			}
 		}
 		return nil
 	})
+	if err == nil {
+		span.SetAttributes(
+			attribute.Int("settings_updated", updated),
+			attribute.Int("settings_inserted", inserted),
+			attribute.Int("settings_revision_after", GetRevision(ctx)),
+		)
+	}
+	return err
 }
 
 type dbConfigCachedGetter struct {

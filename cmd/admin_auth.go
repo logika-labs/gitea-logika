@@ -15,6 +15,8 @@ import (
 	auth_service "gitea.dev/services/auth"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newAuthDeleteCommand() *cli.Command {
@@ -30,7 +32,7 @@ func newAuthListCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "list",
 		Usage:  "List auth sources",
-		Action: runListAuth,
+		Action: withCommandSpan(runListAuth),
 		Flags: []cli.Flag{
 			&cli.IntFlag{
 				Name:  "min-width",
@@ -86,13 +88,23 @@ func runListAuth(ctx context.Context, c *cli.Command) error {
 	for _, source := range authSources {
 		fmt.Fprintf(w, "%d\t%s\t%s\t%t\n", source.ID, source.Name, source.Type.String(), source.IsActive)
 	}
+	stored, countErr := db.GetEngine(ctx).Count(new(auth_model.Source))
+	if countErr != nil {
+		trace.SpanFromContext(ctx).RecordError(countErr)
+		stored = -1
+	}
+	setRowsListed(ctx, int64(len(authSources)), stored)
 	w.Flush()
 
 	return nil
 }
 
-func runDeleteAuth(ctx context.Context, c *cli.Command) error {
+func runDeleteAuth(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_auth_source_delete", trace.WithAttributes(attribute.Int64("auth_source_id", c.Int64("id"))))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
 	if !c.IsSet("id") {
+		outcome = "refused_missing_flags"
 		return errors.New("--id flag is missing")
 	}
 
@@ -102,8 +114,20 @@ func runDeleteAuth(ctx context.Context, c *cli.Command) error {
 
 	source, err := auth_model.GetSourceByID(ctx, c.Int64("id"))
 	if err != nil {
+		outcome = refusalOf(err)
 		return err
 	}
 
-	return auth_service.DeleteSource(ctx, source)
+	if err = auth_service.DeleteSource(ctx, source); err != nil {
+		if auth_model.IsErrSourceInUse(err) {
+			outcome = "refused_in_use"
+		}
+		return err
+	}
+	left, err := db.GetEngine(ctx).ID(source.ID).Count(&auth_model.Source{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("auth_source_rows_left", left))
+	return nil
 }

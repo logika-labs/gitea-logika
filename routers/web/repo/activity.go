@@ -11,6 +11,7 @@ import (
 	git_model "gitea.dev/models/git"
 	"gitea.dev/models/unit"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
@@ -20,6 +21,9 @@ const (
 
 // Activity render the page to show repository latest changes
 func Activity(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "activity", unit.TypeCode, unit.TypeIssues, unit.TypePullRequests, unit.TypeReleases)
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.activity")
 	ctx.Data["PageIsActivity"] = true
 
@@ -82,6 +86,9 @@ func Activity(ctx *context.Context) {
 
 // ActivityAuthors renders JSON with top commit authors for given time period over all branches
 func ActivityAuthors(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "activity_authors", unit.TypeCode)
+	defer span.End()
+
 	timeUntil := time.Now()
 	var timeFrom time.Time
 

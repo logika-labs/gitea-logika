@@ -17,6 +17,8 @@ import (
 	"gitea.dev/modules/setting"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func microcmdUserCreate() *cli.Command {
@@ -100,13 +102,26 @@ func microcmdUserCreate() *cli.Command {
 	}
 }
 
-func runCreateUser(ctx context.Context, c *cli.Command) error {
+func runCreateUser(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_user_create", trace.WithAttributes(
+		attribute.String("user_type_requested", c.String("user-type")),
+		attribute.Bool("user_is_admin_requested", c.Bool("admin")),
+		attribute.Bool("must_change_password_set", c.IsSet("must-change-password")),
+		attribute.Bool("must_change_password_requested", c.Bool("must-change-password")),
+		attribute.Bool("user_is_restricted_set", c.IsSet("restricted")),
+		attribute.Bool("user_is_restricted_requested", c.Bool("restricted")),
+		attribute.Bool("access_token_requested", c.IsSet("access-token")),
+	))
+	var outcome string
+	defer func() { endSpan(span, outcome, err) }()
+
 	// this command highly depends on the many setting options (create org, visibility, etc.), so it must have a full setting load first
 	// duplicate setting loading should be safe at the moment, but it should be refactored & improved in the future.
 	setting.LoadSettings()
 
 	userType, err := parseUserTypeFlag(c.String("user-type"))
 	if err != nil {
+		outcome = "refused_invalid_flags"
 		return err
 	}
 	if userType != user_model.UserTypeIndividual {
@@ -114,11 +129,13 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 		// It needs to clarify the "password" behavior for bot users in the future.
 		// At the moment, we do not allow setting password for bot users.
 		if c.IsSet("password") || c.IsSet("random-password") {
+			outcome = "refused_invalid_flags"
 			return errors.New("password can only be set for user accounts")
 		}
 	}
 
 	if c.IsSet("password") && c.IsSet("random-password") {
+		outcome = "refused_invalid_flags"
 		return errors.New("cannot set both -random-password and -password flags")
 	}
 
@@ -147,17 +164,21 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("random_password_length", int64(c.Int("random-password-length"))))
 		// codeql[disable-next-line=go/clear-text-logging]
 		cprintf(c, "generated random password is '%s'\n", password)
 	} else if userType == user_model.UserTypeIndividual {
+		outcome = "refused_invalid_flags"
 		return errors.New("must set either password or random-password flag")
 	}
+	span.SetAttributes(attribute.Int64("password_length", int64(len(password))))
 
 	isAdmin := c.Bool("admin")
 	// Only local, existing, regular users should be forced to update their password. Bot users for example are non-interactive
 	mustChangePassword := userType == user_model.UserTypeIndividual
 	if c.IsSet("must-change-password") {
 		if userType != user_model.UserTypeIndividual {
+			outcome = "refused_invalid_flags"
 			return errors.New("must-change-password flag can only be set for user accounts")
 		}
 		// if the flag is set, use the value provided by the user
@@ -168,6 +189,7 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 		if err != nil {
 			return fmt.Errorf("IsTableNotEmpty: %w", err)
 		}
+		span.SetAttributes(attribute.Bool("users_existed_before", hasUserRecord))
 		if !hasUserRecord {
 			// if this is the first one being created, don't force to change password (keep the old behavior)
 			mustChangePassword = false
@@ -204,17 +226,22 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 	if c.IsSet("access-token") {
 		accessTokenName = strings.TrimSpace(c.String("access-token-name"))
 		if accessTokenName == "" {
+			outcome = "refused_invalid_flags"
 			return errors.New("access-token-name cannot be empty")
 		}
 		var err error
 		accessTokenScope, err = auth_model.AccessTokenScope(c.String("access-token-scopes")).Normalize()
 		if err != nil {
+			outcome = "refused_invalid_token_scope"
 			return fmt.Errorf("invalid access token scope provided: %w", err)
 		}
+		span.SetAttributes(attribute.String("access_token_scope", string(accessTokenScope)))
 		if !accessTokenScope.HasPermissionScope() {
+			outcome = "refused_invalid_token_scope"
 			return errors.New("access token does not have any permission")
 		}
 	} else if c.IsSet("access-token-name") || c.IsSet("access-token-scopes") {
+		outcome = "refused_invalid_flags"
 		return errors.New("access-token-name and access-token-scopes flags are only valid when access-token flag is set")
 	}
 
@@ -222,8 +249,11 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 
 	// create the user
 	if err := user_model.CreateUser(ctx, u, &user_model.Meta{}, overwriteDefault); err != nil {
+		outcome = refusalOf(err)
 		return fmt.Errorf("CreateUser: %w", err)
 	}
+	span.SetAttributes(attribute.Int64("user_id", u.ID))
+	setStoredUser(ctx, span, u.ID)
 	cprintf(c, "New user '%s' has been successfully created!\n", username)
 
 	// create the access token
@@ -232,6 +262,7 @@ func runCreateUser(ctx context.Context, c *cli.Command) error {
 		if err := auth_model.NewAccessToken(ctx, t); err != nil {
 			return err
 		}
+		setStoredAccessToken(ctx, span, t.ID)
 		cprintf(c, "Access token was successfully created... %s\n", t.Token)
 	}
 	return nil

@@ -12,7 +12,13 @@ import (
 	"gitea.dev/modules/setting"
 	notify_service "gitea.dev/services/notify"
 	"gitea.dev/services/pubsub"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/websocket")
 
 type wsNotifier struct {
 	notify_service.NullNotifier
@@ -60,12 +66,26 @@ func makeEventMessage(eventType, targetSession string, eventData any) []byte {
 	return buf.Bytes()
 }
 
-func publishUserEvent(userID int64, build func() []byte) {
+func publishUserEvent(ctx context.Context, userID int64, eventType string, build func(ctx context.Context) []byte) {
+	ctx, span := tracer.Start(ctx, "ws_publish", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.String("ws_event_type", eventType),
+	))
+	outcome := "skipped_no_subscribers"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	topic := pubsub.UserTopic(userID)
 	if !pubsub.DefaultBroker.HasTopicSubscribers(topic) {
 		return
 	}
-	if event := build(); event != nil {
-		pubsub.DefaultBroker.Publish(topic, event)
+	event := build(ctx)
+	span.SetAttributes(attribute.Int64("ws_event_bytes", int64(len(event))))
+	if event == nil {
+		outcome = "skipped_empty"
+		return
 	}
+	pubsub.DefaultBroker.Publish(topic, event)
+	outcome = "published"
 }

@@ -16,13 +16,43 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/setting"
 	"gitea.dev/services/audit"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
+func logTeamReposAfter(ctx context.Context, span trace.Span, teamID int64) {
+	span.SetAttributes(
+		attribute.Int64("team_num_repos_after", readIntCol(ctx, "team", "num_repos", teamID)),
+		attribute.Int64("team_repos_counted_after", countRows(ctx, "team_repo", "team_id = ?", teamID)),
+	)
+}
+
 // TeamAddRepository adds new repository to team of organization.
-func TeamAddRepository(ctx context.Context, t *organization.Team, repo *repo_model.Repository) error {
+func TeamAddRepository(ctx context.Context, t *organization.Team, repo *repo_model.Repository) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_team_link", trace.WithAttributes(
+		attribute.Int64("team_id", t.ID),
+		attribute.Int64("org_id", t.OrgID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("owner_id", repo.OwnerID),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil && outcome == "failed" {
+			outcome = "done"
+		}
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int64("team_repo_rows_after", countRows(ctx, "team_repo", "team_id = ? AND repo_id = ?", t.ID, repo.ID)))
+		logTeamReposAfter(ctx, span, t.ID)
+		span.End()
+	}()
 	if repo.OwnerID != t.OrgID {
+		outcome = "refused_other_org"
 		return errors.New("repository does not belong to organization")
 	} else if organization.HasTeamRepo(ctx, t.OrgID, t.ID, repo.ID) {
+		outcome = "skipped_already_linked"
 		return nil
 	}
 
@@ -69,8 +99,24 @@ func addRepositoryToTeam(ctx context.Context, t *organization.Team, repo *repo_m
 
 // AddAllRepositoriesToTeam adds all repositories to the team.
 // If the team already has some repositories they will be left unchanged.
-func AddAllRepositoriesToTeam(ctx context.Context, t *organization.Team) error {
+func AddAllRepositoriesToTeam(ctx context.Context, t *organization.Team) (err error) {
+	ctx, span := tracer.Start(ctx, "team_repos_add_all", trace.WithAttributes(
+		attribute.Int64("team_id", t.ID),
+		attribute.Int64("org_id", t.OrgID),
+	))
 	added := make([]*repo_model.Repository, 0, 5)
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.Int("repos_added", len(added)),
+			attribute.Int64("org_repos_after", countRows(ctx, "repository", "owner_id = ?", t.OrgID)),
+			attribute.Int64("org_repos_unlinked_after", countRows(ctx, "repository", "owner_id = ? AND id NOT IN (SELECT repo_id FROM team_repo WHERE team_id = ?)", t.OrgID, t.ID)),
+		)
+		logTeamReposAfter(ctx, span, t.ID)
+		span.End()
+	}()
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		orgRepos, err := repo_model.GetOrgRepositories(ctx, t.OrgID)
 		if err != nil {
@@ -100,11 +146,24 @@ func AddAllRepositoriesToTeam(ctx context.Context, t *organization.Team) error {
 
 // RemoveAllRepositoriesFromTeam removes all repositories from team and recalculates access
 func RemoveAllRepositoriesFromTeam(ctx context.Context, t *organization.Team) (err error) {
+	ctx, span := tracer.Start(ctx, "team_repos_remove_all", trace.WithAttributes(
+		attribute.Int64("team_id", t.ID),
+		attribute.Int64("org_id", t.OrgID),
+		attribute.Bool("team_includes_all", t.IncludesAllRepositories),
+	))
+	var removed repo_model.RepositoryList
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.Int("repos_removed", len(removed)))
+		logTeamReposAfter(ctx, span, t.ID)
+		span.End()
+	}()
 	if t.IncludesAllRepositories {
 		return nil
 	}
 
-	var removed repo_model.RepositoryList
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		var err error
 		removed, err = repo_model.GetTeamRepositories(ctx, &repo_model.SearchTeamRepoOptions{TeamID: t.ID})
@@ -177,12 +236,32 @@ func removeAllRepositoriesFromTeam(ctx context.Context, t *organization.Team) (e
 
 // RemoveRepositoryFromTeam removes repository from team of organization.
 // If the team shall include all repositories the request is ignored.
-func RemoveRepositoryFromTeam(ctx context.Context, t *organization.Team, repoID int64) error {
+func RemoveRepositoryFromTeam(ctx context.Context, t *organization.Team, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_team_unlink", trace.WithAttributes(
+		attribute.Int64("team_id", t.ID),
+		attribute.Int64("org_id", t.OrgID),
+		attribute.Int64("repo_id", repoID),
+		attribute.Bool("team_includes_all", t.IncludesAllRepositories),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil && outcome == "failed" {
+			outcome = "done"
+		}
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int64("team_repo_rows_after", countRows(ctx, "team_repo", "team_id = ? AND repo_id = ?", t.ID, repoID)))
+		logTeamReposAfter(ctx, span, t.ID)
+		span.End()
+	}()
 	if !HasRepository(ctx, t, repoID) {
+		outcome = "skipped_not_linked"
 		return nil
 	}
 
 	if t.IncludesAllRepositories {
+		outcome = "skipped_includes_all"
 		return nil
 	}
 

@@ -20,7 +20,13 @@ import (
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
 	"github.com/jhillyerd/enmime/v2"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/mailer/incoming")
 
 func Init(ctx context.Context) error {
 	if !setting.IncomingEmail.Enabled {
@@ -196,7 +202,17 @@ loop:
 				return nil
 			}
 
-			err := func() error {
+			err := func() (err error) {
+				msgCtx, span := tracer.Start(ctx, "mail_incoming_handle", trace.WithNewRoot())
+				outcome := "failed"
+				defer func() {
+					span.SetAttributes(attribute.String("outcome", outcome))
+					if err != nil {
+						span.RecordError(err)
+						span.SetStatus(codes.Error, err.Error())
+					}
+					span.End()
+				}()
 				r := msg.GetBody(section)
 				if r == nil {
 					return errors.New("could not get body from message")
@@ -208,24 +224,29 @@ loop:
 				}
 
 				if isAutomaticReply(env) {
+					outcome = "skipped_auto_reply"
 					log.Debug("Skipping automatic email reply")
 					return nil
 				}
 
 				t := searchTokenInHeaders(env)
 				if t == "" {
+					outcome = "skipped_no_token"
 					log.Debug("Incoming email token not found in headers")
 					return nil
 				}
 
-				handlerType, user, payload, err := token.DecodeToken(ctx, t)
+				handlerType, user, payload, err := token.DecodeToken(msgCtx, t)
 				if err != nil {
 					if _, ok := err.(*token.ErrToken); ok {
+						outcome = "refused_invalid_token"
+						span.SetAttributes(attribute.String("mail_token_refusal", err.Error()))
 						log.Info("Invalid incoming email token: %v", err)
 						return nil
 					}
 					return err
 				}
+				span.SetAttributes(attribute.Int64("mail_handler_type", int64(handlerType)), attribute.Int64("actor_id", user.ID))
 
 				handler, ok := handlers[handlerType]
 				if !ok {
@@ -234,11 +255,12 @@ loop:
 
 				content := getContentFromMailReader(env)
 
-				if err := handler.Handle(ctx, content, user, payload); err != nil {
+				if err := handler.Handle(msgCtx, content, user, payload); err != nil {
 					return fmt.Errorf("could not handle message: %w", err)
 				}
 
 				handledSet.AddNum(msg.SeqNum)
+				outcome = "handled"
 
 				return nil
 			}()

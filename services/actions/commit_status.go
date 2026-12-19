@@ -24,26 +24,54 @@ import (
 	webhook_module "gitea.dev/modules/webhook"
 	pull_service "gitea.dev/services/pull"
 	commitstatus_service "gitea.dev/services/repository/commitstatus"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // CreateCommitStatusForRunJobs creates a commit status for the given job if it has a supported event and related commit.
 // It won't return an error failed, but will log it, because it's not critical.
 func CreateCommitStatusForRunJobs(ctx context.Context, run *actions_model.ActionRun, jobs ...*actions_model.ActionRunJob) {
+	ctx, span := tracer.Start(ctx, "actions_commit_status_sync", trace.WithAttributes(
+		attribute.Int64("run_id", run.ID),
+		attribute.Int64("repo_id", run.RepoID),
+		attribute.Int64("run_schedule_id", run.ScheduleID),
+		attribute.String("hook_event", string(run.Event)),
+		attribute.Int64("jobs_given", int64(len(jobs))),
+	))
+	outcome, written, failed, deferred := "failed", 0, 0, 0
+	var spanErr error
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("commit_statuses_written", int64(written)),
+			attribute.Int64("commit_statuses_failed", int64(failed)),
+			attribute.Int64("jobs_deferred", int64(deferred)),
+		)
+		if outcome == "done" && failed > 0 {
+			outcome = "partial"
+		}
+		finishSpan(span, spanErr, outcome)
+	}()
 	// don't create commit status for cron job
 	if run.ScheduleID != 0 {
+		outcome = "skipped_schedule_run"
 		return
 	}
 
 	event, commitID, err := getCommitStatusEventNameAndCommitID(run)
 	if err != nil {
 		log.Error("GetCommitStatusEventNameAndSHA: %v", err)
+		spanErr = err
+		return
 	}
 	if event == "" || commitID == "" {
+		outcome = "skipped_unsupported_event"
 		return // unsupported event, or no commit id, or error occurs, do nothing
 	}
 
 	if err = run.LoadAttributes(ctx); err != nil {
 		log.Error("run.LoadAttributes: %v", err)
+		spanErr = err
 		return
 	}
 
@@ -63,12 +91,18 @@ func CreateCommitStatusForRunJobs(ctx context.Context, run *actions_model.Action
 		// then. A placeholder that reached a final status (skipped by its `if:`, cancelled with the
 		// run, or failed to expand) never expands, so it keeps its own name and still deserves a status.
 		if job.IsMatrixDeferred && !job.Status.IsDone() {
+			deferred++
 			continue
 		}
 		if err = createCommitStatus(ctx, run.Repo, event, commitID, scopedPrefix, run, job, pendingFilter); err != nil {
 			log.Error("Failed to create commit status for job %d: %v", job.ID, err)
+			failed++
+			span.RecordError(err)
+			continue
 		}
+		written++
 	}
+	outcome = "done"
 }
 
 func GetRunsFromCommitStatuses(ctx context.Context, statuses []*git_model.CommitStatus) ([]*actions_model.ActionRun, error) {

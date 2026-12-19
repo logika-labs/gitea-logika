@@ -5,6 +5,7 @@ package issue
 
 import (
 	"context"
+	"errors"
 
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
@@ -13,6 +14,9 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func toBeRemovedAssignees(issue *issues_model.Issue, assignees []*user_model.User) (toBeRemovedAssignees []*user_model.User) {
@@ -98,6 +102,32 @@ func UpdateAssignees(ctx context.Context, issue *issues_model.Issue, oneAssignee
 	if oneAssignee != "" {
 		uniqueAssignees.Add(oneAssignee)
 	}
+	ctx, span := tracer.Start(ctx, "issue_assignees_replace", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int("assignees_requested", len(uniqueAssignees)),
+		attribute.Int64("assignees_before", countRows(ctx, "issue_assignees", "issue_id = ?", issue.ID)),
+	))
+	outcome := "failed"
+	var removedCount, addedCount int
+	defer func() {
+		switch {
+		case err == nil:
+			outcome = "done"
+			span.SetAttributes(attribute.Int64("assignees_after", countRows(ctx, "issue_assignees", "issue_id = ?", issue.ID)))
+		case user_model.IsErrUserNotExist(err):
+			outcome = "refused_user_missing"
+		case errors.Is(err, user_model.ErrBlockedUser):
+			outcome = "refused_blocked"
+		case repo_model.IsErrUserDoesNotHaveAccessToRepo(err):
+			outcome = "refused_cannot_assign"
+		default:
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int("assignees_removed", removedCount), attribute.Int("assignees_added", addedCount))
+		span.End()
+	}()
 
 	// Loop through all assignees to add them
 	allNewAssignees := make([]*user_model.User, 0, len(uniqueAssignees))
@@ -128,6 +158,7 @@ func UpdateAssignees(ctx context.Context, issue *issues_model.Issue, oneAssignee
 				return err
 			}
 			if removed {
+				removedCount++
 				assigneeRemoved[assignee.ID] = assignee
 				assigneeRemovedCommentMap[assignee.ID] = comment
 			}
@@ -142,6 +173,9 @@ func UpdateAssignees(ctx context.Context, issue *issues_model.Issue, oneAssignee
 			comment, err := AddAssigneeIfNotAssigned(ctx, issue, doer, assignee)
 			if err != nil {
 				return err
+			}
+			if comment != nil {
+				addedCount++
 			}
 			assigneeCommentMap[assignee.ID] = comment
 		}
@@ -174,6 +208,7 @@ func validateAssignee(ctx context.Context, issue *issues_model.Issue, doer, assi
 	if err != nil {
 		return err
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("assignee_can_be_assigned", valid))
 	if !valid {
 		return repo_model.ErrUserDoesNotHaveAccessToRepo{UserID: assignee.ID, RepoName: issue.Repo.Name}
 	}

@@ -11,10 +11,14 @@ import (
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // IssuePinOrUnpin pin or unpin a Issue
 func IssuePinOrUnpin(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "pin_toggle")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
@@ -23,6 +27,7 @@ func IssuePinOrUnpin(ctx *context.Context) {
 	// If we don't do this, it will crash when trying to add the pin event to the comment history
 	err := issue.LoadRepo(ctx)
 	if err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadRepo", err)
 		return
 	}
@@ -30,9 +35,11 @@ func IssuePinOrUnpin(ctx *context.Context) {
 	// PinOrUnpin pins or unpins a Issue
 	_, err = issues_model.GetIssuePin(ctx, issue)
 	if err != nil && !db.IsErrNotExist(err) {
+		span.Fail(err)
 		ctx.ServerError("GetIssuePin", err)
 		return
 	}
+	span.Span.SetAttributes(attribute.Bool("issue_was_pinned", err == nil))
 
 	if db.IsErrNotExist(err) {
 		err = issues_model.PinIssue(ctx, issue, ctx.Doer)
@@ -42,8 +49,10 @@ func IssuePinOrUnpin(ctx *context.Context) {
 
 	if err != nil {
 		if issues_model.IsErrIssueMaxPinReached(err) {
+			span.Refuse("max_pinned")
 			ctx.JSONError(ctx.Tr("repo.issues.max_pinned"))
 		} else {
+			span.Fail(err)
 			ctx.ServerError("Pin/Unpin failed", err)
 		}
 		return
@@ -54,21 +63,29 @@ func IssuePinOrUnpin(ctx *context.Context) {
 
 // IssueUnpin unpins a Issue
 func IssueUnpin(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "unpin")
+	defer span.End()
 	issue, err := issues_model.GetIssueByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
+		if !issues_model.IsErrIssueNotExist(err) {
+			span.Fail(err)
+		}
 		ctx.ServerError("GetIssueByIndex", err)
 		return
 	}
+	setIssueSpanAttrs(ctx, issue)
 
 	// If we don't do this, it will crash when trying to add the pin event to the comment history
 	err = issue.LoadRepo(ctx)
 	if err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadRepo", err)
 		return
 	}
 
 	err = issues_model.UnpinIssue(ctx, issue, ctx.Doer)
 	if err != nil {
+		span.Fail(err)
 		ctx.ServerError("UnpinIssue", err)
 		return
 	}
@@ -78,7 +95,10 @@ func IssueUnpin(ctx *context.Context) {
 
 // IssuePinMove moves a pinned Issue
 func IssuePinMove(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "pin_move")
+	defer span.End()
 	if ctx.Doer == nil {
+		span.Refuse("unauthenticated")
 		ctx.JSON(http.StatusForbidden, "Only signed in users are allowed to perform this action.")
 		return
 	}
@@ -90,17 +110,23 @@ func IssuePinMove(ctx *context.Context) {
 
 	form := &movePinIssueForm{}
 	if err := json.NewDecoder(ctx.Req.Body).Decode(&form); err != nil {
+		span.Refuse("invalid_body")
 		ctx.ServerError("Decode", err)
 		return
 	}
 
 	issue, err := issues_model.GetIssueByID(ctx, form.ID)
 	if err != nil {
+		if !issues_model.IsErrIssueNotExist(err) {
+			span.Fail(err)
+		}
 		ctx.ServerError("GetIssueByID", err)
 		return
 	}
+	setIssueSpanAttrs(ctx, issue)
 
 	if issue.RepoID != ctx.Repo.Repository.ID {
+		span.Refuse("issue_of_other_repo")
 		ctx.Status(http.StatusNotFound)
 		log.Error("Issue does not belong to this repository")
 		return
@@ -108,6 +134,7 @@ func IssuePinMove(ctx *context.Context) {
 
 	err = issues_model.MovePin(ctx, issue, form.Position)
 	if err != nil {
+		span.Fail(err)
 		ctx.ServerError("MovePin", err)
 		return
 	}

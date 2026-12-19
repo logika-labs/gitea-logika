@@ -5,6 +5,7 @@ package web
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	audit_model "gitea.dev/models/audit"
@@ -43,6 +44,7 @@ import (
 	"gitea.dev/routers/web/user"
 	user_setting "gitea.dev/routers/web/user/setting"
 	"gitea.dev/routers/web/user/setting/security"
+	"gitea.dev/routers/web/webop"
 	gitea_websocket "gitea.dev/routers/web/websocket"
 	auth_service "gitea.dev/services/auth"
 	"gitea.dev/services/context"
@@ -55,6 +57,8 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/klauspost/compress/gzhttp"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var GzipMinSize = 1400 // min size to compress for the body size of response
@@ -75,9 +79,16 @@ func optionsCorsHandler() func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodOptions {
+				_, span := tracer.Start(r.Context(), "web_cors_options", trace.WithAttributes(
+					attribute.Bool("cors_enabled", corsHandler != nil),
+					attribute.Bool("cors_request_method_present", r.Header.Get("Access-Control-Request-Method") != ""),
+				))
+				defer span.End()
 				if corsHandler != nil && r.Header.Get("Access-Control-Request-Method") != "" {
+					span.SetAttributes(attribute.String("outcome", "preflight_answered"))
 					corsHandler(next).ServeHTTP(w, r)
 				} else {
+					span.SetAttributes(attribute.String("outcome", "refused_not_preflight"))
 					// it should explicitly deny OPTIONS requests if CORS handler is not executed, to avoid the next GET/POST handler being incorrectly called by the OPTIONS request
 					w.WriteHeader(http.StatusMethodNotAllowed)
 				}
@@ -157,11 +168,28 @@ func newWebAuthMiddleware() *AuthMiddleware {
 			group.Add(&auth_service.SSPI{CreateSession: !isSessionless})
 		}
 
+		op := webop.StartWebOp(ctx, "web_request_auth",
+			attribute.Bool("auth_allow_basic", allowBasic),
+			attribute.Bool("auth_allow_oauth2", allowOAuth2),
+			attribute.Bool("auth_allow_deploy_token", allowDeployToken),
+			attribute.Bool("auth_reverse_proxy_enabled", setting.Service.EnableReverseProxyAuth),
+			attribute.Bool("auth_sspi_enabled", enableSSPI),
+		)
+		defer op.End()
 		ar, err := common.AuthShared(ctx.Base, ctx.Session, group)
+		authedMethod, _ := ctx.Data["AuthedMethod"].(string)
+		op.SetWebAttrs(attribute.String("auth_method", authedMethod))
 		if err != nil {
+			op.Outcome("refused_credentials") // AuthShared's request_auth span tells a bad credential from a failure
 			log.Error("Failed to verify user: %v", err)
 			ctx.HTTPError(http.StatusUnauthorized, "Failed to authenticate user")
 			return
+		}
+		if ar.Doer != nil {
+			op.SetWebAttrs(attribute.Int64("actor_id", ar.Doer.ID))
+			op.Outcome("signed_in")
+		} else {
+			op.Outcome("anonymous")
 		}
 		ctx.Doer = ar.Doer
 		ctx.IsSigned = ar.Doer != nil
@@ -179,20 +207,51 @@ func verifyAuthWithOptionsWeb(options *common.VerifyOptions) func(ctx *context.C
 	crossOriginProtection := http.NewCrossOriginProtection()
 
 	return func(ctx *context.Context) {
+		op := webop.StartWebOp(ctx, "web_access_check",
+			attribute.Bool("sign_in_required", options.SignInRequired),
+			attribute.Bool("sign_out_required", options.SignOutRequired),
+			attribute.Bool("admin_required", options.AdminRequired),
+			attribute.Bool("is_signed_in", ctx.IsSigned),
+			attribute.String("http_method", ctx.Req.Method),
+			attribute.String("sec_fetch_site", ctx.Req.Header.Get("Sec-Fetch-Site")),
+			attribute.Bool("cross_origin_protection_disabled", options.DisableCrossOriginProtection),
+			attribute.String("request_host", ctx.Req.Host),
+		)
+		defer op.End()
+		if origin := ctx.Req.Header.Get("Origin"); origin != "" {
+			originHost := "" // unparsable: the protection treats it as another origin
+			if u, err := url.Parse(origin); err == nil {
+				originHost = u.Host
+			}
+			op.SetWebAttrs(attribute.String("origin_host", originHost))
+		}
+		op.Outcome("allowed")
+		if ctx.Doer != nil {
+			op.SetWebAttrs(
+				attribute.Int64("actor_id", ctx.Doer.ID),
+				attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+				attribute.Bool("actor_is_active", ctx.Doer.IsActive),
+				attribute.Bool("actor_prohibit_login", ctx.Doer.ProhibitLogin),
+				attribute.Bool("actor_must_change_password", ctx.Doer.MustChangePassword),
+			)
+		}
 		// Check prohibit login users.
 		if ctx.IsSigned {
 			check := common.CheckSignedInUser(ctx.Doer, ctx.Session)
 			if check.NeedActivateAccount {
+				op.Outcome("refused_needs_activation")
 				ctx.Data["Title"] = ctx.Tr("auth.active_your_account")
 				ctx.HTML(http.StatusOK, "user/auth/activate")
 				return
 			} else if check.LoginIsProhibited {
+				op.Outcome("refused_login_prohibited")
 				log.Info("Failed authentication attempt for %s from %s", ctx.Doer.Name, ctx.RemoteAddr())
 				ctx.Data["Title"] = ctx.Tr("auth.prohibit_login")
 				ctx.HTML(http.StatusOK, "user/auth/prohibit_login")
 				return
 			} else if check.NeedChangePassword {
 				if ctx.Req.URL.Path != "/user/settings/change_password" {
+					op.Outcome("redirected_must_change_password")
 					if strings.HasPrefix(ctx.Req.UserAgent(), "git") {
 						ctx.HTTPError(http.StatusUnauthorized, ctx.Locale.TrString("auth.must_change_password"))
 						return
@@ -202,6 +261,7 @@ func verifyAuthWithOptionsWeb(options *common.VerifyOptions) func(ctx *context.C
 				}
 			} else if ctx.Req.URL.Path == "/user/settings/change_password" {
 				// make sure that the form cannot be accessed by users who don't need this
+				op.Outcome("redirected_no_password_change_needed")
 				ctx.Redirect(setting.AppSubURL + "/")
 				return
 			}
@@ -209,30 +269,35 @@ func verifyAuthWithOptionsWeb(options *common.VerifyOptions) func(ctx *context.C
 
 		// When a signed-in user visits a page that requires sign-out (e.g.: "/user/login"), redirect to home (or alternate location)
 		if options.SignOutRequired && ctx.IsSigned && ctx.Req.URL.RequestURI() != "/" {
+			op.Outcome("redirected_already_signed_in")
 			ctx.RedirectToCurrentSite(ctx.FormString("redirect_to"))
 			return
 		}
 
 		if !options.SignOutRequired && !options.DisableCrossOriginProtection {
 			if err := crossOriginProtection.Check(ctx.Req); err != nil {
+				op.Outcome("refused_cross_origin")
 				http.Error(ctx.Resp, err.Error(), http.StatusForbidden)
 				return
 			}
 		}
 
 		if options.SignInRequired && !ctx.IsSigned {
+			op.Outcome("redirected_sign_in_required")
 			ctx.Redirect(middleware.RedirectLinkUserLogin(ctx.Req))
 			return
 		}
 
 		// Redirect to log in page if auto-signin info is provided and has not signed in.
 		if !options.SignOutRequired && !ctx.IsSigned && ctx.GetSiteCookie(setting.CookieRememberName) != "" {
+			op.Outcome("redirected_remember_cookie_sign_in")
 			ctx.Redirect(middleware.RedirectLinkUserLogin(ctx.Req))
 			return
 		}
 
 		if options.AdminRequired {
 			if !ctx.Doer.IsAdmin {
+				op.Outcome("refused_not_admin")
 				ctx.HTTPError(http.StatusForbidden)
 				return
 			}
@@ -349,103 +414,57 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
 	crossOriginProtect := verifyAuthWithOptionsWeb(&common.VerifyOptions{DisableCrossOriginProtection: false})
 
 	openIDSignInEnabled := func(ctx *context.Context) {
-		if !setting.Service.EnableOpenIDSignIn {
-			ctx.HTTPError(http.StatusForbidden)
-			return
-		}
+		featureGate(ctx, "openid_signin", setting.Service.EnableOpenIDSignIn, http.StatusForbidden)
 	}
 
 	openIDSignUpEnabled := func(ctx *context.Context) {
-		if !setting.Service.EnableOpenIDSignUp {
-			ctx.HTTPError(http.StatusForbidden)
-			return
-		}
+		featureGate(ctx, "openid_signup", setting.Service.EnableOpenIDSignUp, http.StatusForbidden)
 	}
 
 	oauth2Enabled := func(ctx *context.Context) {
-		if !setting.OAuth2.Enabled {
-			ctx.HTTPError(http.StatusForbidden)
-			return
-		}
+		featureGate(ctx, "oauth2", setting.OAuth2.Enabled, http.StatusForbidden)
 	}
 
 	reqMilestonesDashboardPageEnabled := func(ctx *context.Context) {
-		if !setting.Service.ShowMilestonesDashboardPage {
-			ctx.HTTPError(http.StatusForbidden)
-			return
-		}
+		featureGate(ctx, "milestones_dashboard", setting.Service.ShowMilestonesDashboardPage, http.StatusForbidden)
 	}
 
 	// webhooksEnabled requires webhooks to be enabled by admin.
 	webhooksEnabled := func(ctx *context.Context) {
-		if setting.DisableWebhooks {
-			ctx.HTTPError(http.StatusForbidden)
-			return
-		}
+		featureGate(ctx, "webhooks", !setting.DisableWebhooks, http.StatusForbidden)
 	}
 
 	starsEnabled := func(ctx *context.Context) {
-		if setting.Repository.DisableStars {
-			ctx.HTTPError(http.StatusForbidden)
-			return
-		}
+		featureGate(ctx, "stars", !setting.Repository.DisableStars, http.StatusForbidden)
 	}
 
 	lfsServerEnabled := func(ctx *context.Context) {
-		if !setting.LFS.StartServer {
-			ctx.HTTPError(http.StatusNotFound)
-			return
-		}
+		featureGate(ctx, "lfs_server", setting.LFS.StartServer, http.StatusNotFound)
 	}
 
 	federationEnabled := func(ctx *context.Context) {
-		if !setting.Federation.Enabled {
-			ctx.HTTPError(http.StatusNotFound)
-			return
-		}
+		featureGate(ctx, "federation", setting.Federation.Enabled, http.StatusNotFound)
 	}
 
 	dlSourceEnabled := func(ctx *context.Context) {
-		if setting.Repository.DisableDownloadSourceArchives {
-			ctx.HTTPError(http.StatusNotFound)
-			return
-		}
+		featureGate(ctx, "source_archives", !setting.Repository.DisableDownloadSourceArchives, http.StatusNotFound)
 	}
 
 	sitemapEnabled := func(ctx *context.Context) {
-		if !setting.Other.EnableSitemap {
-			ctx.HTTPError(http.StatusNotFound)
-			return
-		}
+		featureGate(ctx, "sitemap", setting.Other.EnableSitemap, http.StatusNotFound)
 	}
 
 	packagesEnabled := func(ctx *context.Context) {
-		if !setting.Packages.Enabled {
-			ctx.HTTPError(http.StatusForbidden)
-			return
-		}
+		featureGate(ctx, "packages", setting.Packages.Enabled, http.StatusForbidden)
 	}
 
 	feedEnabled := func(ctx *context.Context) {
-		if !setting.Other.EnableFeed {
-			ctx.HTTPError(http.StatusNotFound)
-			return
-		}
+		featureGate(ctx, "feed", setting.Other.EnableFeed, http.StatusNotFound)
 	}
 
 	reqAnyRepoUnitAccess := func(unitType unit.Type, accessMode perm.AccessMode, ignoreGlobal bool) func(ctx *context.Context) {
 		return func(ctx *context.Context) {
-			// only check global disabled units when ignoreGlobal is false
-			if !ignoreGlobal && unitType.UnitGlobalDisabled() {
-				ctx.NotFound(nil)
-				return
-			}
-			if ctx.ContextUser.IsOrganization() {
-				if ctx.Org.Organization.AnyRepoUnitPermission(ctx, ctx.Doer, unitType) < accessMode {
-					ctx.NotFound(nil)
-					return
-				}
-			}
+			checkAnyRepoUnitAccess(ctx, unitType, accessMode, ignoreGlobal)
 		}
 	}
 
@@ -548,10 +567,7 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
 		m.Get("/users/sitemap-{idx}.xml", sitemapEnabled, explore.Users)
 		m.Get("/organizations", explore.Organizations)
 		m.Get("/code", func(ctx *context.Context) {
-			if unit.TypeCode.UnitGlobalDisabled() {
-				ctx.NotFound(nil)
-				return
-			}
+			featureGate(ctx, "code_unit", !unit.TypeCode.UnitGlobalDisabled(), http.StatusNotFound)
 		}, explore.Code)
 		m.Get("/topics/search", explore.TopicSearch)
 	}, optExploreSignIn)
@@ -937,29 +953,12 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
 
 	reqPackageAccess := func(accessMode perm.AccessMode) func(ctx *context.Context) {
 		return func(ctx *context.Context) {
-			if ctx.Package.AccessMode < accessMode && !ctx.IsUserSiteAdmin() {
-				ctx.NotFound(nil)
-			}
+			checkPackageAccess(ctx, accessMode)
 		}
 	}
 
-	individualPermsChecker := func(ctx *context.Context) {
-		// org permissions have been checked in context.OrgAssignment(), but individual permissions haven't been checked.
-		if ctx.ContextUser.IsIndividual() {
-			switch ctx.ContextUser.Visibility {
-			case structs.VisibleTypePrivate:
-				if ctx.Doer == nil || (ctx.ContextUser.ID != ctx.Doer.ID && !ctx.Doer.IsAdmin) {
-					ctx.NotFound(nil)
-					return
-				}
-			case structs.VisibleTypeLimited:
-				if ctx.Doer == nil {
-					ctx.NotFound(nil)
-					return
-				}
-			}
-		}
-	}
+	// org permissions have been checked in context.OrgAssignment(), but individual permissions haven't been checked.
+	individualPermsChecker := checkIndividualVisibility
 
 	m.Group("/org", func() {
 		m.Group("/{org}", func() {
@@ -1152,12 +1151,7 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
 
 					addProjectBoardRoutes(m)
 				})
-			}, reqSignIn, reqAnyRepoUnitAccess(unit.TypeProjects, perm.AccessModeWrite, true), func(ctx *context.Context) {
-				if ctx.ContextUser.IsIndividual() && ctx.ContextUser.ID != ctx.Doer.ID {
-					ctx.NotFound(nil)
-					return
-				}
-			})
+			}, reqSignIn, reqAnyRepoUnitAccess(unit.TypeProjects, perm.AccessModeWrite, true), checkIndividualProjectsOwner)
 		}, reqAnyRepoUnitAccess(unit.TypeProjects, perm.AccessModeRead, true), individualPermsChecker)
 
 		m.Group("", func() {

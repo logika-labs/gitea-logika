@@ -11,6 +11,7 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/webop"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/auth/source/oauth2"
@@ -18,18 +19,21 @@ import (
 	user_service "gitea.dev/services/user"
 
 	"github.com/markbates/goth"
+	"go.opentelemetry.io/otel/attribute"
 )
 
-func oauth2SignInSync(ctx *context.Context, authSourceID int64, u *user_model.User, gothUser goth.User) {
-	oauth2UpdateAvatarIfNeed(ctx, gothUser.AvatarURL, u)
+func oauth2SignInSync(ctx *context.Context, op *webop.Op, authSourceID int64, u *user_model.User, gothUser goth.User) {
+	op.SetWebAttrs(attribute.String("avatar_sync_result", oauth2UpdateAvatarIfNeed(ctx, gothUser.AvatarURL, u)))
 
 	authSource, err := auth.GetSourceByID(ctx, authSourceID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetSourceByID", err)
 		return
 	}
 	oauth2Source, _ := authSource.Cfg.(*oauth2.Source)
 	if !authSource.IsOAuth2() || oauth2Source == nil {
+		op.Fail(fmt.Errorf("source %d is not an OAuth2 source", authSourceID))
 		ctx.ServerError("oauth2SignInSync", fmt.Errorf("source %s is not an OAuth2 source", gothUser.Provider))
 		return
 	}
@@ -48,20 +52,27 @@ func oauth2SignInSync(ctx *context.Context, authSourceID int64, u *user_model.Us
 	if shouldUpdateFullName {
 		u.FullName = fullName
 		if err := user_model.UpdateUserCols(ctx, u, "full_name"); err != nil {
+			op.Error(err)
 			log.Error("Unable to sync OAuth2 user full name %s: %v", gothUser.Provider, err)
 		}
 	}
 
 	// sync user flags (admin/restricted)
 	isAdmin, isRestricted := getUserAdminAndRestrictedFromGroupClaims(oauth2Source, &gothUser)
+	op.SetWebAttrs(attribute.Bool("admin_group_configured", oauth2Source.AdminGroup != ""))
+	if oauth2Source.AdminGroup != "" {
+		op.SetWebAttrs(attribute.Bool("claims_admin_group", getClaimedGroups(oauth2Source, &gothUser).Contains(oauth2Source.AdminGroup)))
+	}
 	if isAdmin.Has() || isRestricted.Has() {
 		if err = user_service.UpdateUser(audit.WithDoer(ctx, user_model.NewAuthSourceUser()), u, &user_service.UpdateOptions{IsAdmin: isAdmin, IsRestricted: isRestricted}); err != nil {
+			op.Error(err)
 			log.Error("Unable to sync OAuth2 user admin or restricted status %s: %v", gothUser.Provider, err)
 		}
 	}
 
 	err = oauth2UpdateSSHPubIfNeed(ctx, authSource, &gothUser, u)
 	if err != nil {
+		op.Error(err)
 		log.Error("Unable to sync OAuth2 SSH public key %s: %v", gothUser.Provider, err)
 	}
 }

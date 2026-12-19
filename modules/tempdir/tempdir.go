@@ -4,13 +4,22 @@
 package tempdir
 
 import (
+	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
 
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/tempdir")
 
 type TempDir struct {
 	// base is the base directory for temporary files, it must exist before accessing and won't be created automatically.
@@ -82,6 +91,11 @@ func (td *TempDir) CreateTempFileRandom(elems ...string) (*os.File, func(), erro
 }
 
 func (td *TempDir) RemoveOutdated(d time.Duration) {
+	_, span := tracer.Start(context.Background(), "tempdir_cleanup", trace.WithAttributes(
+		attribute.Int64("tempdir_max_age_seconds", int64(d/time.Second)),
+	))
+	var removed, failed int64
+	var firstErr error
 	var remove func(path string)
 	remove = func(path string) {
 		entries, _ := os.ReadDir(path)
@@ -89,16 +103,45 @@ func (td *TempDir) RemoveOutdated(d time.Duration) {
 			full := filepath.Join(path, entry.Name())
 			if entry.IsDir() {
 				remove(full)
-				_ = os.Remove(full)
+				_ = os.Remove(full) // only empty directories go, a non-empty one is expected to stay
 				continue
 			}
 			info, err := entry.Info()
 			if err == nil && time.Since(info.ModTime()) > d {
-				_ = os.Remove(full)
+				if err = os.Remove(full); err == nil {
+					removed++
+				} else if !os.IsNotExist(err) {
+					failed++
+					firstErr = util.IfZero(firstErr, err)
+				}
 			}
 		}
 	}
 	remove(td.JoinPath(""))
+	span.SetAttributes(
+		attribute.Int64("tempdir_files_removed", removed),
+		attribute.Int64("tempdir_remove_failures", failed),
+		attribute.Int64("tempdir_outdated_left", countOutdated(td.JoinPath(""), d+time.Minute)), // the margin keeps files ageing past d during the cleanup out
+	)
+	if firstErr != nil {
+		span.RecordError(firstErr)
+		span.SetStatus(codes.Error, firstErr.Error())
+	}
+	span.End()
+}
+
+// countOutdated counts what the cleanup left behind by a walk of its own
+func countOutdated(root string, d time.Duration) (n int64) {
+	_ = filepath.WalkDir(root, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil //nolint:nilerr // an unreadable entry can't be counted, the cleanup's own error already shows it
+		}
+		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > d {
+			n++
+		}
+		return nil
+	})
+	return n
 }
 
 // New create a new TempDir instance, "base" must be an existing directory,

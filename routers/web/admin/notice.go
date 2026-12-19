@@ -13,7 +13,10 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -44,6 +47,12 @@ func Notices(ctx *context.Context) {
 
 // DeleteNotices delete the specific notices
 func DeleteNotices(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "delete_notices"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	strs := ctx.FormStrings("ids[]")
 	ids := make([]int64, 0, len(strs))
 	for i := range strs {
@@ -53,10 +62,13 @@ func DeleteNotices(ctx *context.Context) {
 		}
 	}
 
+	op.SetWebAttrs(attribute.Int64("notices_requested", int64(len(strs))), attribute.Int64("notices_valid_ids", int64(len(ids))))
 	if err := db.DeleteByIDs[system_model.Notice](ctx, ids...); err != nil {
+		op.Fail(err)
 		ctx.Flash.Error("DeleteNoticesByIDs: " + err.Error())
 		ctx.Status(http.StatusInternalServerError)
 	} else {
+		op.Outcome("done")
 		ctx.Flash.Success(ctx.Tr("admin.notices.delete_success"))
 		ctx.Status(http.StatusOK)
 	}
@@ -64,12 +76,21 @@ func DeleteNotices(ctx *context.Context) {
 
 // EmptyNotices delete all the notices
 func EmptyNotices(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "empty_notices"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	if err := system_model.DeleteNotices(ctx, 0, 0); err != nil {
+		op.Fail(err)
 		ctx.ServerError("DeleteNotices", err)
 		return
 	}
 
 	log.Trace("System notices deleted by admin (%s): [start: %d]", ctx.Doer.Name, 0)
+	op.SetWebAttrs(attribute.Int64("notices_left", system_model.CountNotices(ctx)))
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("admin.notices.delete_success"))
 	ctx.Redirect(setting.AppSubURL + "/-/admin/notices")
 }

@@ -24,7 +24,13 @@ import (
 	"gitea.dev/modules/util"
 
 	"github.com/klauspost/compress/gzhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/httplib")
 
 type ServeHeaderOptions struct {
 	ContentType   string // defaults to "application/octet-stream"
@@ -152,9 +158,39 @@ func ServeUserContentByReader(r *http.Request, w http.ResponseWriter, size int64
 	if opts.ContentLength != nil {
 		panic("do not set ContentLength, use size argument instead")
 	}
+	rangeHeader := r.Header.Get("Range")
+	cw := &countingWriter{ResponseWriter: w}
+	var err error
+	var rangeStart, rangeEnd int64 = -1, -1
+	outcome := "served"
+	_, span := tracer.Start(r.Context(), "serve_user_content", trace.WithAttributes(
+		attribute.String("serve_content_type_requested", opts.ContentType),
+		attribute.Int64("serve_size", size),
+		attribute.Bool("serve_range_requested", rangeHeader != ""),
+	))
+	defer func() {
+		header := w.Header()
+		span.SetAttributes(
+			attribute.String("serve_content_type", header.Get("Content-Type")),
+			attribute.String("serve_content_disposition", strings.SplitN(header.Get("Content-Disposition"), ";", 2)[0]),
+			attribute.String("serve_csp", header.Get("Content-Security-Policy")),
+			attribute.Bool("serve_nosniff", header.Get("X-Content-Type-Options") == "nosniff"),
+			attribute.Int64("serve_range_start", rangeStart),
+			attribute.Int64("serve_range_end", rangeEnd),
+			attribute.Int64("serve_bytes_written", cw.written),
+			attribute.String("outcome", outcome),
+		)
+		if outcome == "failed" {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	buf := make([]byte, mimeDetectionBufferLen)
 	n, err := util.ReadAtMost(reader, buf)
 	if err != nil {
+		outcome = "failed"
 		http.Error(w, "serve content: unable to pre-read", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
@@ -166,14 +202,12 @@ func ServeUserContentByReader(r *http.Request, w http.ResponseWriter, size int64
 	// reset the reader to the beginning
 	reader = io.MultiReader(bytes.NewReader(buf), reader)
 
-	rangeHeader := r.Header.Get("Range")
-
 	// if no size or no supported range, serve as 200 (complete response)
 	if size <= 0 || !strings.HasPrefix(rangeHeader, "bytes=") {
 		if size >= 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
-		_, _ = io.Copy(w, reader) // just like http.ServeContent, not necessary to handle the error
+		_, _ = io.Copy(cw, reader) // just like http.ServeContent, not necessary to handle the error
 		return
 	}
 
@@ -193,6 +227,7 @@ func ServeUserContentByReader(r *http.Request, w http.ResponseWriter, size int64
 		err = errors.New("invalid start range")
 	}
 	if err != nil {
+		outcome = "refused_range"
 		http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
@@ -208,28 +243,45 @@ func ServeUserContentByReader(r *http.Request, w http.ResponseWriter, size int64
 		err = errors.New("invalid end range")
 	}
 	if err != nil {
+		outcome = "refused_range"
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
+	rangeStart, rangeEnd = start, end
 	partialLength := end - start + 1
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
 	w.Header().Set("Content-Length", strconv.FormatInt(partialLength, 10))
 
 	if seeker, ok := reader.(io.Seeker); ok {
 		if _, err = seeker.Seek(start, io.SeekStart); err != nil {
+			outcome = "failed"
 			http.Error(w, "serve content: unable to seek", http.StatusInternalServerError)
 			return
 		}
 	} else {
 		if _, err = io.CopyN(io.Discard, reader, start); err != nil {
+			outcome = "failed"
 			http.Error(w, "serve content: unable to skip", http.StatusInternalServerError)
 			return
 		}
 	}
 
+	outcome = "served_partial"
 	w.WriteHeader(http.StatusPartialContent)
-	_, _ = io.CopyN(w, reader, partialLength) // just like http.ServeContent, not necessary to handle the error
+	_, _ = io.CopyN(cw, reader, partialLength) // just like http.ServeContent, not necessary to handle the error
+}
+
+// countingWriter counts the body bytes a user content response wrote
+type countingWriter struct {
+	http.ResponseWriter
+	written int64
+}
+
+func (c *countingWriter) Write(b []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(b)
+	c.written += int64(n)
+	return n, err
 }
 
 func ServeUserContentByFile(r *http.Request, w http.ResponseWriter, file fs.File, opts ServeHeaderOptions) {

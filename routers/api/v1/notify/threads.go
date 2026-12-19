@@ -10,9 +10,12 @@ import (
 	activities_model "gitea.dev/models/activities"
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/notifications"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetThread get notification by ID
@@ -37,6 +40,8 @@ func GetThread(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_notify_get_thread")
+	defer span.End()
 
 	n := getThread(ctx)
 	if n == nil {
@@ -78,6 +83,8 @@ func ReadThread(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_notify_read_thread")
+	defer span.End()
 
 	n := getThread(ctx)
 	if n == nil {
@@ -89,10 +96,16 @@ func ReadThread(ctx *context.APIContext) {
 		targetStatus = activities_model.NotificationStatusRead
 	}
 
+	span.LogAPIAttrs(attribute.String("notification_status_before", statusName(n.Status)), attribute.String("notification_to_status_given", toStatusGiven(ctx)))
 	notif, err := notifications.SetNotificationStatus(ctx, n.ID, ctx.Doer, targetStatus)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, err := activities_model.GetNotificationByID(ctx, n.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("notification_status_code_after", int64(stored.Status)))
 	}
 	if err = notif.LoadAttributes(ctx); err != nil && !issues_model.IsErrCommentNotExist(err) {
 		ctx.APIErrorInternal(err)
@@ -102,6 +115,8 @@ func ReadThread(ctx *context.APIContext) {
 }
 
 func getThread(ctx *context.APIContext) *activities_model.Notification {
+	span := utils.CurrentAPISpan(ctx)
+	span.LogAPIAttrs(attribute.Int64("notification_id", ctx.PathParamInt64("id")), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin))
 	n, err := activities_model.GetNotificationByID(ctx, ctx.PathParamInt64("id"))
 	if err != nil {
 		if db.IsErrNotExist(err) {
@@ -111,7 +126,9 @@ func getThread(ctx *context.APIContext) *activities_model.Notification {
 		}
 		return nil
 	}
+	span.LogAPIAttrs(attribute.Int64("notification_user_id", n.UserID))
 	if n.UserID != ctx.Doer.ID && !ctx.Doer.IsAdmin {
+		span.Outcome("refused_not_owner")
 		ctx.APIError(http.StatusForbidden, fmt.Sprintf("only user itself and admin are allowed to read/change this thread %d", n.ID))
 		return nil
 	}

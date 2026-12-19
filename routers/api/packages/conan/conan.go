@@ -27,6 +27,8 @@ import (
 	"gitea.dev/services/context"
 	notify_service "gitea.dev/services/notify"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -113,6 +115,7 @@ func getPackageReference(ctx *context.Context) *conan_module.PackageReference {
 
 // Ping reports the server capabilities
 func Ping(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	ctx.RespHeader().Add("X-Conan-Server-Capabilities", "revisions") // complex_search,checksum_deploy,matrix_params
 
 	ctx.Status(http.StatusOK)
@@ -120,6 +123,7 @@ func Ping(ctx *context.Context) {
 
 // Authenticate creates an authentication token for the user
 func Authenticate(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_token_issue", packages_model.TypeConan).End()
 	if ctx.Doer == nil {
 		apiError(ctx, http.StatusBadRequest, nil)
 		return
@@ -138,6 +142,7 @@ func Authenticate(ctx *context.Context) {
 		return
 	}
 
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_token_user_id", ctx.Doer.ID), attribute.String("token_scope", string(packageScope)))
 	token, err := packages_service.CreateAuthorizationToken(ctx.Doer, packageScope)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -149,6 +154,7 @@ func Authenticate(ctx *context.Context) {
 
 // CheckCredentials tests if the provided authentication token is valid
 func CheckCredentials(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	if ctx.Doer == nil {
 		ctx.Status(http.StatusUnauthorized)
 		return
@@ -172,6 +178,7 @@ func CheckCredentials(ctx *context.Context) {
 
 // RecipeSnapshot displays the recipe files with their md5 hash
 func RecipeSnapshot(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	serveSnapshot(ctx, rref.AsKey())
@@ -179,6 +186,7 @@ func RecipeSnapshot(ctx *context.Context) {
 
 // RecipeSnapshot displays the package files with their md5 hash
 func PackageSnapshot(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	serveSnapshot(ctx, pref.AsKey())
@@ -205,6 +213,7 @@ func serveSnapshot(ctx *context.Context, fileKey string) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, 0, pv.ID, fileKey, "", len(pfs))
 	if len(pfs) == 0 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return
@@ -225,6 +234,7 @@ func serveSnapshot(ctx *context.Context, fileKey string) {
 
 // RecipeDownloadURLs displays the recipe files with their download url
 func RecipeDownloadURLs(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	serveDownloadURLs(
@@ -236,6 +246,7 @@ func RecipeDownloadURLs(ctx *context.Context) {
 
 // PackageDownloadURLs displays the package files with their download url
 func PackageDownloadURLs(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	serveDownloadURLs(
@@ -266,6 +277,7 @@ func serveDownloadURLs(ctx *context.Context, fileKey, downloadURL string) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, 0, pv.ID, fileKey, "", len(pfs))
 
 	if len(pfs) == 0 {
 		apiError(ctx, http.StatusNotFound, nil)
@@ -282,6 +294,7 @@ func serveDownloadURLs(ctx *context.Context, fileKey, downloadURL string) {
 
 // RecipeUploadURLs displays the upload urls for the provided recipe files
 func RecipeUploadURLs(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	serveUploadURLs(
@@ -293,6 +306,7 @@ func RecipeUploadURLs(ctx *context.Context) {
 
 // PackageUploadURLs displays the upload urls for the provided package files
 func PackageUploadURLs(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	serveUploadURLs(
@@ -323,6 +337,7 @@ func serveUploadURLs(ctx *context.Context, fileFilter container.Set[string], upl
 
 // UploadRecipeFile handles the upload of a recipe file
 func UploadRecipeFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	uploadFile(ctx, recipeFileList, rref.AsKey())
@@ -330,6 +345,7 @@ func UploadRecipeFile(ctx *context.Context) {
 
 // UploadPackageFile handles the upload of a package file
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	uploadFile(ctx, packageFileList, pref.AsKey())
@@ -360,6 +376,7 @@ func uploadFile(ctx *context.Context, fileFilter container.Set[string], fileKey 
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	isConanfileFile := filename == conanfileFile
 	isConaninfoFile := filename == conaninfoFile
@@ -462,6 +479,7 @@ func uploadFile(ctx *context.Context, fileFilter container.Set[string], fileKey 
 
 // DownloadRecipeFile serves the content of the requested recipe file
 func DownloadRecipeFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	downloadFile(ctx, recipeFileList, rref.AsKey())
@@ -469,6 +487,7 @@ func DownloadRecipeFile(ctx *context.Context) {
 
 // DownloadPackageFile serves the content of the requested package file
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	downloadFile(ctx, packageFileList, pref.AsKey())
@@ -507,6 +526,7 @@ func downloadFile(ctx *context.Context, fileFilter container.Set[string], fileKe
 
 // DeleteRecipeV1 deletes the requested recipe(s)
 func DeleteRecipeV1(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	if err := deleteRecipeOrPackage(ctx, rref, true, nil, false); err != nil {
@@ -522,6 +542,7 @@ func DeleteRecipeV1(ctx *context.Context) {
 
 // DeleteRecipeV2 deletes the requested recipe(s) respecting its revisions
 func DeleteRecipeV2(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	if err := deleteRecipeOrPackage(ctx, rref, rref.Revision == "", nil, false); err != nil {
@@ -537,6 +558,7 @@ func DeleteRecipeV2(ctx *context.Context) {
 
 // DeletePackageV1 deletes the requested package(s)
 func DeletePackageV1(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	type PackageReferences struct {
@@ -586,6 +608,7 @@ func DeletePackageV1(ctx *context.Context) {
 
 // DeletePackageV2 deletes the requested package(s) respecting its revisions
 func DeletePackageV2(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 	pref := getPackageReference(ctx)
 
@@ -630,6 +653,7 @@ func DeletePackageV2(ctx *context.Context) {
 
 func deleteRecipeOrPackage(apictx *context.Context, rref *conan_module.RecipeReference, ignoreRecipeRevision bool, pref *conan_module.PackageReference, ignorePackageRevision bool) error {
 	var pd *packages_model.PackageDescriptor
+	var deleted []*packages_model.PackageFile
 	versionDeleted := false
 
 	err := db.WithTx(apictx, func(ctx std_ctx.Context) error {
@@ -664,6 +688,7 @@ func deleteRecipeOrPackage(apictx *context.Context, rref *conan_module.RecipeRef
 		if err != nil {
 			return err
 		}
+		helper.LogPackageLookup(apictx, 0, pv.ID, fmt.Sprint(filter), "", len(pfs))
 		if len(pfs) == 0 {
 			return conan_model.ErrPackageReferenceNotExist
 		}
@@ -673,6 +698,7 @@ func deleteRecipeOrPackage(apictx *context.Context, rref *conan_module.RecipeRef
 				return err
 			}
 		}
+		deleted = pfs
 		has, err := packages_model.HasVersionFileReferences(ctx, pv.ID)
 		if err != nil {
 			return err
@@ -687,6 +713,7 @@ func deleteRecipeOrPackage(apictx *context.Context, rref *conan_module.RecipeRef
 	if err != nil {
 		return err
 	}
+	helper.LogFilesDeleted(apictx, len(deleted), deleted)
 
 	if versionDeleted {
 		notify_service.PackageDelete(apictx, apictx.Doer, pd)
@@ -697,6 +724,7 @@ func deleteRecipeOrPackage(apictx *context.Context, rref *conan_module.RecipeRef
 
 // ListRecipeRevisions gets a list of all recipe revisions
 func ListRecipeRevisions(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	revisions, err := conan_model.GetRecipeRevisions(ctx, ctx.Package.Owner.ID, rref)
@@ -710,6 +738,7 @@ func ListRecipeRevisions(ctx *context.Context) {
 
 // ListPackageRevisions gets a list of all package revisions
 func ListPackageRevisions(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	revisions, err := conan_model.GetPackageRevisions(ctx, ctx.Package.Owner.ID, pref)
@@ -746,6 +775,7 @@ func listRevisions(ctx *context.Context, revisions []*conan_model.PropertyValue)
 
 // LatestRecipeRevision gets the latest recipe revision
 func LatestRecipeRevision(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	revision, err := conan_model.GetLastRecipeRevision(ctx, ctx.Package.Owner.ID, rref)
@@ -763,6 +793,7 @@ func LatestRecipeRevision(ctx *context.Context) {
 
 // LatestPackageRevision gets the latest package revision
 func LatestPackageRevision(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	revision, err := conan_model.GetLastPackageRevision(ctx, ctx.Package.Owner.ID, pref)
@@ -780,6 +811,7 @@ func LatestPackageRevision(ctx *context.Context) {
 
 // ListRecipeRevisionFiles gets a list of all recipe revision files
 func ListRecipeRevisionFiles(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	rref := getRecipeReference(ctx)
 
 	listRevisionFiles(ctx, rref.AsKey())
@@ -787,6 +819,7 @@ func ListRecipeRevisionFiles(ctx *context.Context) {
 
 // ListPackageRevisionFiles gets a list of all package revision files
 func ListPackageRevisionFiles(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeConan).End()
 	pref := getPackageReference(ctx)
 
 	listRevisionFiles(ctx, pref.AsKey())
@@ -813,6 +846,7 @@ func listRevisionFiles(ctx *context.Context, fileKey string) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, 0, pv.ID, fileKey, "", len(pfs))
 	if len(pfs) == 0 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return

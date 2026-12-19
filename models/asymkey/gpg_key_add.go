@@ -11,6 +11,9 @@ import (
 	"gitea.dev/modules/log"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"xorm.io/builder"
 )
 
 //   __________________  ________   ____  __.
@@ -66,11 +69,33 @@ func addGPGSubKey(ctx context.Context, key *GPGKey) (err error) {
 }
 
 // AddGPGKey adds new public key to database.
-func AddGPGKey(ctx context.Context, ownerID int64, content, token, signature string) ([]*GPGKey, error) {
+func AddGPGKey(ctx context.Context, ownerID int64, content, token, signature string) (added []*GPGKey, err error) {
+	ctx, span := tracer.Start(ctx, "gpg_key_add", trace.WithAttributes(
+		attribute.Int64("user_id", ownerID),
+		attribute.Int("signature_length", len(signature)),
+	))
+	defer func() {
+		if err == nil {
+			ids := make([]int64, 0, len(added))
+			for _, k := range added {
+				ids = append(ids, k.ID)
+			}
+			var owners, verified int64
+			owners, _ = db.GetEngine(ctx).In("id", ids).And("owner_id = ?", ownerID).Count(new(GPGKey))
+			verified, _ = db.GetEngine(ctx).In("id", ids).And(builder.Eq{"verified": true}).Count(new(GPGKey))
+			span.SetAttributes(
+				attribute.Int("gpg_keys_added", len(added)),
+				attribute.Int64("gpg_keys_owned_after", owners),
+				attribute.Int64("gpg_keys_verified_after", verified),
+			)
+		}
+		endOutcome(span, keyOutcome(err, "added"), err)
+	}()
 	ekeys, err := CheckArmoredGPGKeyString(content)
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int("gpg_keys_offered", len(ekeys)))
 
 	return db.WithTx2(ctx, func(ctx context.Context) ([]*GPGKey, error) {
 		keys := make([]*GPGKey, 0, len(ekeys))

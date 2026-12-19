@@ -12,6 +12,8 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // NewAvailable check if unread notifications exist
@@ -22,12 +24,15 @@ func NewAvailable(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/NotificationCount"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "notify.NewAvailable"))
+	defer span.End()
 
 	total, err := db.Count[activities_model.Notification](ctx, activities_model.FindNotificationOptions{
 		UserID: ctx.Doer.ID,
 		Status: []activities_model.NotificationStatus{activities_model.NotificationStatusUnread},
 	})
 	if err != nil {
+		span.Fail(err) // a failed count, answered as if the request were invalid
 		ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		return
 	}

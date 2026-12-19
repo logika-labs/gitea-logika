@@ -21,6 +21,8 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/services/actions"
 	"gitea.dev/services/oauth2_provider"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 var _ Method = &OAuth2{}
@@ -28,6 +30,10 @@ var _ Method = &OAuth2{}
 // GetOAuthAccessTokenScopeAndUserID returns access token scope, user id and the
 // grant the token was issued for.
 func GetOAuthAccessTokenScopeAndUserID(ctx context.Context, accessToken string) (_ auth_model.AccessTokenScope, userID, grantID int64) {
+	return getOAuthAccessTokenScopeAndUserID(ctx, nil, accessToken)
+}
+
+func getOAuthAccessTokenScopeAndUserID(ctx context.Context, store DataStore, accessToken string) (_ auth_model.AccessTokenScope, userID, grantID int64) {
 	var accessTokenScope auth_model.AccessTokenScope
 	if !setting.OAuth2.Enabled {
 		return accessTokenScope, 0, 0
@@ -41,16 +47,35 @@ func GetOAuthAccessTokenScopeAndUserID(ctx context.Context, accessToken string) 
 	token, err := oauth2_provider.ParseToken(accessToken, oauth2_provider.DefaultSigningKey)
 	if err != nil {
 		log.Trace("oauth2.ParseToken: %v", err)
+		noteAuth(store, attribute.String("auth_refusal", "oauth2_token_unparsable"))
 		return accessTokenScope, 0, 0
 	}
+	tokenAttrs := []attribute.KeyValue{
+		attribute.Int64("oauth2_grant_id", token.GrantID),
+		attribute.Int64("oauth2_token_kind", int64(token.Kind)),
+	}
+	if token.ExpiresAt != nil {
+		tokenAttrs = append(tokenAttrs, attribute.Int64("oauth2_token_expires_unix", token.ExpiresAt.Unix()))
+	}
+	if token.IssuedAt != nil {
+		tokenAttrs = append(tokenAttrs, attribute.Int64("oauth2_token_issued_unix", token.IssuedAt.Unix()))
+	}
+	noteAuth(store, tokenAttrs...)
 	var grant *auth_model.OAuth2Grant
 	if grant, err = auth_model.GetOAuth2GrantByID(ctx, token.GrantID); err != nil || grant == nil {
+		if err != nil {
+			log.Error("GetOAuth2GrantByID: %v", err)
+		}
+		noteAuth(store, attribute.String("auth_refusal", "oauth2_grant_not_found"))
 		return accessTokenScope, 0, 0
 	}
+	noteAuth(store, attribute.Int64("oauth2_grant_user_id", grant.UserID))
 	if token.Kind != oauth2_provider.KindAccessToken {
+		noteAuth(store, attribute.String("auth_refusal", "oauth2_token_not_access_kind"))
 		return accessTokenScope, 0, 0
 	}
 	if token.ExpiresAt.Before(time.Now()) || token.IssuedAt.After(time.Now()) {
+		noteAuth(store, attribute.String("auth_refusal", "oauth2_token_expired"))
 		return accessTokenScope, 0, 0
 	}
 	accessTokenScope = oauth2_provider.GrantAdditionalScopes(grant.Scope)
@@ -59,11 +84,20 @@ func GetOAuthAccessTokenScopeAndUserID(ctx context.Context, accessToken string) 
 
 // CheckTaskIsRunning verifies that the TaskID corresponds to a running task
 func CheckTaskIsRunning(ctx context.Context, taskID int64) bool {
+	return checkTaskIsRunning(ctx, nil, taskID)
+}
+
+func checkTaskIsRunning(ctx context.Context, store DataStore, taskID int64) bool {
 	// Verify the task exists
 	task, err := actions_model.GetTaskByID(ctx, taskID)
 	if err != nil {
+		if !errors.Is(err, util.ErrNotExist) {
+			log.Error("GetTaskByID: %v", err)
+		}
+		noteAuth(store, attribute.String("auth_refusal", "action_task_not_found"))
 		return false
 	}
+	noteAuth(store, attribute.Int64("action_task_id", task.ID), attribute.String("action_task_status", task.Status.String()))
 
 	// Verify that it's running
 	return task.Status == actions_model.StatusRunning
@@ -113,19 +147,24 @@ func (o *OAuth2) userFromToken(ctx context.Context, tokenSHA string, store DataS
 	if strings.Contains(tokenSHA, ".") {
 		// First attempt to decode an actions JWT, returning the actions user
 		if taskID, err := actions.TokenToTaskID(tokenSHA); err == nil {
-			if CheckTaskIsRunning(ctx, taskID) {
+			if checkTaskIsRunning(ctx, store, taskID) {
+				noteAuth(store, attribute.String("credential_kind", "action_task"))
 				return user_model.NewActionsUserWithTaskID(taskID), nil
 			}
 		}
 
 		// Otherwise, check if this is an OAuth access token
-		accessTokenScope, uid, grantID := GetOAuthAccessTokenScopeAndUserID(ctx, tokenSHA)
+		accessTokenScope, uid, grantID := getOAuthAccessTokenScopeAndUserID(ctx, store, tokenSHA)
 		user, err := user_model.GetUserByID(ctx, uid)
 		if err != nil || !user.IsIndividual() {
+			if err == nil {
+				noteAuth(store, attribute.String("auth_refusal", "user_not_individual"))
+			}
 			return nil, err
 		}
 		store.GetData()["ApiTokenScope"] = accessTokenScope
 		setAuthCredential(store, credentialOAuth2Grant, grantID)
+		noteAuth(store, attribute.String("credential_kind", "oauth2_grant"))
 		return user, nil
 	}
 	t, err := auth_model.GetAccessTokenBySHA(ctx, tokenSHA)
@@ -134,8 +173,11 @@ func (o *OAuth2) userFromToken(ctx context.Context, tokenSHA string, store DataS
 			// check task token
 			if task, err := actions_model.GetRunningTaskByToken(ctx, tokenSHA); err == nil {
 				log.Trace("Basic Authorization: Valid AccessToken for task[%d]", task.ID)
+				noteAuth(store, attribute.String("credential_kind", "action_task"),
+					attribute.Int64("action_task_id", task.ID), attribute.String("action_task_status", task.Status.String()))
 				return user_model.NewActionsUserWithTaskID(task.ID), nil
 			}
+			noteAuth(store, attribute.String("auth_refusal", "token_not_found"))
 		}
 		return nil, err
 	}
@@ -146,6 +188,7 @@ func (o *OAuth2) userFromToken(ctx context.Context, tokenSHA string, store DataS
 	}
 	store.GetData()["ApiTokenScope"] = t.Scope
 	setAuthCredential(store, credentialAccessToken, t.ID)
+	noteAuth(store, attribute.String("credential_kind", "access_token"), attribute.Int64("token_owner_id", t.UID))
 	return user_model.GetUserByID(ctx, t.UID)
 }
 

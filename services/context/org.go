@@ -15,6 +15,10 @@ import (
 	"gitea.dev/modules/markup/markdown"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Organization contains organization context
@@ -72,12 +76,25 @@ type OrgAssignmentOptions struct {
 func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 	return func(ctx *Context) {
 		opts := orgAssignmentOpts // it must be a copy, because the values will be changed
+		_, span := tracer.Start(ctx, "org_assignment", trace.WithAttributes(append(actorAttrs(ctx.Doer),
+			attribute.Bool("require_member", opts.RequireMember),
+			attribute.Bool("require_owner", opts.RequireOwner),
+			attribute.Bool("require_team_member", opts.RequireTeamMember),
+		)...))
+		outcome := "assigned"
+		defer func() {
+			if ctx.Written() && outcome == "assigned" {
+				outcome = "responded"
+			}
+			endSpanByStatus(span, ctx.Base, outcome)
+		}()
 		var err error
 		if ctx.ContextUser == nil {
 			// if Organization is not defined, get it from params
 			if ctx.Org.Organization == nil {
 				GetOrganizationByParams(ctx)
 				if ctx.Written() {
+					outcome = "not_found_org"
 					return
 				}
 			}
@@ -85,14 +102,20 @@ func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 			ctx.Org.Organization = (*organization.Organization)(ctx.ContextUser)
 		} else {
 			// ContextUser is an individual User
+			outcome = "skipped_individual"
 			return
 		}
 
 		org := ctx.Org.Organization
+		span.SetAttributes(
+			attribute.Int64("org_id", org.ID),
+			attribute.String("org_visibility", org.Visibility.String()),
+		)
 
 		// Handle Visibility
 		if org.Visibility != structs.VisibleTypePublic && !ctx.IsSigned {
 			// We must be signed in to see limited or private organizations
+			outcome = "refused_not_signed_in"
 			ctx.NotFound(err)
 			return
 		}
@@ -118,6 +141,7 @@ func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 				ctx.ServerError("IsOwnedBy", err)
 				return
 			}
+			span.SetAttributes(attribute.Bool("org_owner_found", ctx.Org.IsOwner))
 
 			if ctx.Org.IsOwner {
 				ctx.Org.IsMember = true
@@ -129,6 +153,7 @@ func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 					ctx.ServerError("IsOrgMember", err)
 					return
 				}
+				span.SetAttributes(attribute.Bool("org_member_found", ctx.Org.IsMember))
 				if ctx.Org.IsMember {
 					ctx.Org.CanCreateOrgRepo, err = org.CanCreateOrgRepo(ctx, ctx.Doer.ID)
 					if err != nil {
@@ -141,7 +166,9 @@ func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 			// Fake data.
 			ctx.Data["SignedUser"] = &user_model.User{}
 		}
+		span.SetAttributes(attribute.Bool("require_member_effective", opts.RequireMember))
 		if (opts.RequireMember && !ctx.Org.IsMember) || (opts.RequireOwner && !ctx.Org.IsOwner) {
+			outcome = util.Iif(opts.RequireMember && !ctx.Org.IsMember, "refused_not_member", "refused_not_owner")
 			ctx.NotFound(err)
 			return
 		}
@@ -214,9 +241,11 @@ func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 			}
 
 			if !teamExists {
+				outcome = "not_found_team"
 				ctx.NotFound(err)
 				return
 			}
+			span.SetAttributes(attribute.Int64("team_id", ctx.Org.Team.ID))
 
 			// Membership in a visible team is not implied by its presence in
 			// ctx.Org.Teams; admins/org owners keep the privileged flag set
@@ -227,9 +256,11 @@ func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 					ctx.ServerError("IsTeamMember", err)
 					return
 				}
+				span.SetAttributes(attribute.Bool("team_member_found", ctx.Org.IsTeamMember))
 			}
 			ctx.Data["IsTeamMember"] = ctx.Org.IsTeamMember
 			if opts.RequireTeamMember && !ctx.Org.IsTeamMember {
+				outcome = "refused_not_team_member"
 				ctx.NotFound(err)
 				return
 			}
@@ -253,7 +284,16 @@ func OrgAssignment(orgAssignmentOpts OrgAssignmentOptions) func(ctx *Context) {
 }
 
 // UserShouldSeeAllOrgTeams tells if a user has permission to view all teams in the org.
-func UserShouldSeeAllOrgTeams(ctx *Context) (bool, error) {
+func UserShouldSeeAllOrgTeams(ctx *Context) (all bool, err error) {
+	_, span := tracer.Start(ctx, "org_teams_visibility", trace.WithAttributes(append(actorAttrs(ctx.Doer),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Bool("org_member_found", ctx.Org.IsMember),
+		attribute.Bool("org_owner_found", ctx.Org.IsOwner),
+	)...))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(err != nil, "failed", util.Iif(all, "all_teams", "visible_teams_only"))))
+		endSpan(span, err)
+	}()
 	if !ctx.Org.IsMember {
 		return false, nil
 	}
@@ -266,5 +306,16 @@ func UserShouldSeeAllOrgTeams(ctx *Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	var maxMode, allReposMaxMode perm.AccessMode
+	for _, t := range teams {
+		maxMode = max(maxMode, t.AccessMode)
+		if t.IncludesAllRepositories {
+			allReposMaxMode = max(allReposMaxMode, t.AccessMode)
+		}
+	}
+	span.SetAttributes(
+		attribute.Int64("actor_org_team_max_access_mode", int64(maxMode)),
+		attribute.Int64("actor_org_all_repos_team_max_access_mode", int64(allReposMaxMode)),
+	)
 	return teams.HasAllRepoAdminAccess(), nil
 }

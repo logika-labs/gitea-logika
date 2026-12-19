@@ -4,6 +4,7 @@
 package unit
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,7 +15,14 @@ import (
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
+
+var tracer = otel.Tracer("gitea.dev/models/unit")
 
 // Type is Unit's Type
 type Type int
@@ -155,14 +163,48 @@ func validateDefaultRepoUnits(defaultUnits, settingDefaultUnits []Type) []Type {
 }
 
 // LoadUnitConfig load units from settings
-func LoadUnitConfig() error {
-	disabledRepoUnits, invalidKeys := FindUnitTypes(setting.Repository.DisabledRepoUnits...)
+func LoadUnitConfig() (err error) {
+	_, span := tracer.Start(context.Background(), "repo_units_config_load")
+	keysConfigured, keysInvalid := 0, 0
+	findUnitTypes := func(nameKeys ...string) ([]Type, []string) {
+		res, invalid := FindUnitTypes(nameKeys...)
+		keysConfigured += len(nameKeys)
+		keysInvalid += len(invalid)
+		return res, invalid
+	}
+	defer func() {
+		defaultLists := [][]Type{DefaultRepoUnits, DefaultForkRepoUnits, DefaultMirrorRepoUnits, DefaultTemplateRepoUnits}
+		minDefaults, forbidden := len(DefaultRepoUnits), 0
+		for _, units := range defaultLists {
+			minDefaults = min(minDefaults, len(units))
+			for _, u := range units {
+				if slices.Contains(DisabledRepoUnitsGet(), u) || slices.Contains(NotAllowedDefaultRepoUnits, u) {
+					forbidden++
+				}
+			}
+		}
+		span.SetAttributes(
+			attribute.Int("repo_units_keys_configured", keysConfigured),
+			attribute.Int("repo_units_keys_invalid", keysInvalid),
+			attribute.Int("repo_units_disabled", len(DisabledRepoUnitsGet())),
+			attribute.Int("repo_units_default_min", minDefaults),
+			attribute.Int("repo_units_default_forbidden", forbidden),
+			attribute.String("outcome", util.Iif(err == nil, "loaded", "refused_no_default_units")),
+		)
+		if err != nil { // the server does not start
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
+	disabledRepoUnits, invalidKeys := findUnitTypes(setting.Repository.DisabledRepoUnits...)
 	if len(invalidKeys) > 0 {
 		log.Warn("Invalid keys in disabled repo units: %s", strings.Join(invalidKeys, ", "))
 	}
 	DisabledRepoUnitsSet(disabledRepoUnits)
 
-	setDefaultRepoUnits, invalidKeys := FindUnitTypes(setting.Repository.DefaultRepoUnits...)
+	setDefaultRepoUnits, invalidKeys := findUnitTypes(setting.Repository.DefaultRepoUnits...)
 	if len(invalidKeys) > 0 {
 		log.Warn("Invalid keys in default repo units: %s", strings.Join(invalidKeys, ", "))
 	}
@@ -171,7 +213,7 @@ func LoadUnitConfig() error {
 		return errors.New("no default repository units found")
 	}
 	// default fork repo units
-	setDefaultForkRepoUnits, invalidKeys := FindUnitTypes(setting.Repository.DefaultForkRepoUnits...)
+	setDefaultForkRepoUnits, invalidKeys := findUnitTypes(setting.Repository.DefaultForkRepoUnits...)
 	if len(invalidKeys) > 0 {
 		log.Warn("Invalid keys in default fork repo units: %s", strings.Join(invalidKeys, ", "))
 	}
@@ -180,7 +222,7 @@ func LoadUnitConfig() error {
 		return errors.New("no default fork repository units found")
 	}
 	// default mirror repo units
-	setDefaultMirrorRepoUnits, invalidKeys := FindUnitTypes(setting.Repository.DefaultMirrorRepoUnits...)
+	setDefaultMirrorRepoUnits, invalidKeys := findUnitTypes(setting.Repository.DefaultMirrorRepoUnits...)
 	if len(invalidKeys) > 0 {
 		log.Warn("Invalid keys in default mirror repo units: %s", strings.Join(invalidKeys, ", "))
 	}
@@ -189,7 +231,7 @@ func LoadUnitConfig() error {
 		return errors.New("no default mirror repository units found")
 	}
 	// default template repo units
-	setDefaultTemplateRepoUnits, invalidKeys := FindUnitTypes(setting.Repository.DefaultTemplateRepoUnits...)
+	setDefaultTemplateRepoUnits, invalidKeys := findUnitTypes(setting.Repository.DefaultTemplateRepoUnits...)
 	if len(invalidKeys) > 0 {
 		log.Warn("Invalid keys in default template repo units: %s", strings.Join(invalidKeys, ", "))
 	}

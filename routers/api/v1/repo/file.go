@@ -6,6 +6,7 @@ package repo
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	git_model "gitea.dev/models/git"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/httpcache"
 	"gitea.dev/modules/httplib"
@@ -30,6 +32,8 @@ import (
 	"gitea.dev/services/context"
 	pull_service "gitea.dev/services/pull"
 	files_service "gitea.dev/services/repository/files"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const giteaObjectTypeHeader = "X-Gitea-Object-Type"
@@ -69,6 +73,8 @@ func GetRawFile(ctx *context.APIContext) {
 	//       type: file
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_contents_read", attribute.String("api_operation", "repo.GetRawFile"), attribute.Bool("repo_is_empty", ctx.Repo.Repository.IsEmpty))
+	defer span.End()
 
 	if ctx.Repo.Repository.IsEmpty {
 		ctx.APIErrorNotFound()
@@ -122,6 +128,8 @@ func GetRawFileOrLFS(ctx *context.APIContext) {
 	//       type: file
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_contents_read", attribute.String("api_operation", "repo.GetRawFileOrLFS"), attribute.Bool("repo_is_empty", ctx.Repo.Repository.IsEmpty))
+	defer span.End()
 
 	if ctx.Repo.Repository.IsEmpty {
 		ctx.APIErrorNotFound()
@@ -202,15 +210,18 @@ func GetRawFileOrLFS(ctx *context.APIContext) {
 }
 
 func getBlobForEntry(ctx *context.APIContext) (blob *git.Blob, entry *git.TreeEntry, lastModified *time.Time) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.String("ref_commit_sha", ctx.Repo.Commit.ID.String()))
 	entry, err := ctx.Repo.Commit.GetTreeEntryByPath(ctx, ctx.Repo.GitRepo, ctx.Repo.TreePath)
 	if err != nil {
 		if git.IsErrNotExist(err) {
+			utils.LogCurrentAPIAttrs(ctx, attribute.String("contents_entry_kind", "missing"))
 			ctx.APIErrorNotFound()
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return nil, nil, nil
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.String("contents_entry_kind", string(files_service.GetObjectTypeFromTreeEntry(entry))))
 
 	if entry.IsDir() || entry.IsSubModule() {
 		ctx.APIErrorNotFound()
@@ -262,6 +273,9 @@ func GetArchive(ctx *context.APIContext) {
 	//     description: success
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_archive_download", attribute.String("api_operation", "repo.GetArchive"))
+	defer span.End()
+
 	serveRepoArchive(ctx, ctx.PathParam("*"), ctx.FormStrings("path"))
 }
 
@@ -298,6 +312,8 @@ func GetEditorconfig(ctx *context.APIContext) {
 	//     description: success
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetEditorconfig"))
+	defer span.End()
 
 	ec, _, err := ctx.Repo.GetEditorconfig(ctx)
 	if err != nil {
@@ -326,9 +342,108 @@ func ReqChangeRepoFileOptionsAndCheck(ctx *context.APIContext) {
 	commonOpts := web.GetForm[api.FileOptionsInterface](ctx).GetFileOptions()
 	commonOpts.BranchName = util.IfZero(commonOpts.BranchName, ctx.Repo.Repository.DefaultBranch)
 	commonOpts.NewBranchName = util.IfZero(commonOpts.NewBranchName, commonOpts.BranchName)
-	if !ctx.Repo.CanWriteToBranch(ctx, ctx.Doer, commonOpts.NewBranchName) && !ctx.IsUserSiteAdmin() {
+	canWrite := ctx.Repo.CanWriteToBranch(ctx, ctx.Doer, commonOpts.NewBranchName)
+	outcome := "allowed"
+	if !canWrite && !ctx.IsUserSiteAdmin() {
+		outcome = "refused_branch_not_writable"
+	}
+	utils.LogAPIDecision(ctx, "api_branch_write_check", outcome,
+		attribute.Int64("repo_id", ctx.Repo.Repository.ID),
+		attribute.Int("unit_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeCode))),
+		attribute.Bool("actor_is_admin", ctx.IsUserSiteAdmin()),
+		attribute.Bool("branch_writable", canWrite),
+		attribute.Bool("new_branch_requested", commonOpts.NewBranchName != commonOpts.BranchName),
+	)
+	if outcome != "allowed" {
 		ctx.APIError(http.StatusForbidden, "user should have a permission to write to the target branch")
 	}
+}
+
+func logFilesChanged(ctx *context.APIContext, opts *files_service.ChangeRepoFilesOptions, resp *api.FilesResponse) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int("files_requested", len(opts.Files)))
+	if resp == nil {
+		return
+	}
+	sha := ""
+	if resp.Commit != nil {
+		sha = resp.Commit.SHA
+	}
+	utils.LogCurrentAPIAttrs(ctx,
+		attribute.String("commit_sha_created", sha),
+		attribute.Int("files_in_response", len(resp.Files)),
+	)
+	if sha != "" {
+		logFilesAfter(ctx, opts.Files, sha)
+	}
+}
+
+// logFileSHABefore logs the blob SHA the request names beside the one at the path on the branch before the change, empty when absent.
+func logFileSHABefore(ctx *context.APIContext, branch, treePath, requested string) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.String("file_sha_requested", requested))
+	if ctx.Repo.GitRepo == nil {
+		return // an empty repository has no file to compare with
+	}
+	commit, err := ctx.Repo.GitRepo.GetBranchCommit(ctx, cmp.Or(branch, ctx.Repo.Repository.DefaultBranch))
+	if err != nil {
+		return // the files service refuses an unknown branch
+	}
+	before := ""
+	if entry, err := commit.GetTreeEntryByPath(ctx, ctx.Repo.GitRepo, treePath); err == nil {
+		before = entry.ID.String()
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.String("file_sha_before", before))
+}
+
+// logFilesAfter reads each changed path back from the commit the change created.
+func logFilesAfter(ctx *context.APIContext, files []*files_service.ChangeRepoFile, commitSHA string) {
+	gitRepo, err := git.RepositoryFromRequestContextOrOpen(ctx, ctx.Repo.Repository) // an empty repository has none open yet
+	if err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	commit, err := gitRepo.GetCommit(ctx, commitSHA)
+	if err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	entryAt := func(path string) (*git.TreeEntry, bool) {
+		entry, err := commit.GetTreeEntryByPath(ctx, gitRepo, path)
+		if err != nil && !git.IsErrNotExist(err) {
+			utils.CurrentAPISpan(ctx).Fail(err)
+		}
+		return entry, err == nil
+	}
+	var missing, left, sizeMismatch int
+	for _, f := range files {
+		entry, exists := entryAt(f.TreePath)
+		if f.Operation == "delete" {
+			if exists {
+				left++
+			}
+			continue
+		}
+		if !exists {
+			missing++
+			continue
+		}
+		if f.FromTreePath != "" && f.FromTreePath != f.TreePath {
+			if _, fromExists := entryAt(f.FromTreePath); fromExists {
+				left++
+			}
+		}
+		r, ok := f.ContentReader.(*bytes.Reader)
+		if !ok || entry.Blob(gitRepo).Size(ctx) == r.Size() {
+			continue
+		}
+		if buf, err := entry.Blob(gitRepo).GetBlobBytes(ctx, lfs.MetaFileMaxSize); err == nil {
+			if p, _ := lfs.ReadPointerFromBuffer(buf); p.IsValid() && p.Size == r.Size() {
+				continue
+			}
+		}
+		sizeMismatch++
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int("files_missing_after", missing), attribute.Int("files_left_after", left),
+		attribute.Int("files_size_mismatch_after", sizeMismatch))
 }
 
 // getAPIChangeRepoFileOptions requires ReqChangeRepoFileOptionsAndCheck to have run, it fills in the branch defaults
@@ -399,6 +514,9 @@ func ChangeFiles(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_change_files")
+	defer span.End()
+
 	apiOpts, opts := getAPIChangeRepoFileOptions[*api.ChangeFilesOptions](ctx)
 	if ctx.Written() {
 		return
@@ -426,8 +544,10 @@ func ChangeFiles(ctx *context.APIContext) {
 	}
 
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
+		logFilesChanged(ctx, opts, nil)
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		logFilesChanged(ctx, opts, filesResponse)
 		ctx.JSON(http.StatusCreated, filesResponse)
 	}
 }
@@ -473,6 +593,8 @@ func CreateFile(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_file")
+	defer span.End()
 
 	apiOpts, opts := getAPIChangeRepoFileOptions[*api.CreateFileOptions](ctx)
 	if ctx.Written() {
@@ -494,8 +616,10 @@ func CreateFile(ctx *context.APIContext) {
 	}
 
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
+		logFilesChanged(ctx, opts, nil)
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		logFilesChanged(ctx, opts, filesResponse)
 		fileResponse := files_service.GetFileResponseFromFilesResponse(filesResponse, 0)
 		ctx.JSON(http.StatusCreated, fileResponse)
 	}
@@ -544,6 +668,8 @@ func UpdateFile(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_update_file")
+	defer span.End()
 
 	apiOpts, opts := getAPIChangeRepoFileOptions[*api.UpdateFileOptions](ctx)
 	if ctx.Written() {
@@ -555,6 +681,7 @@ func UpdateFile(ctx *context.APIContext) {
 		return
 	}
 	willCreate := apiOpts.SHA == ""
+	logFileSHABefore(ctx, opts.OldBranch, cmp.Or(apiOpts.FromPath, ctx.PathParam("*")), apiOpts.SHA)
 	opts.Files = append(opts.Files, &files_service.ChangeRepoFile{
 		Operation:     util.Iif(willCreate, "create", "update"),
 		ContentReader: contentReader,
@@ -567,14 +694,17 @@ func UpdateFile(ctx *context.APIContext) {
 	}
 
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
+		logFilesChanged(ctx, opts, nil)
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		logFilesChanged(ctx, opts, filesResponse)
 		fileResponse := files_service.GetFileResponseFromFilesResponse(filesResponse, 0)
 		ctx.JSON(util.Iif(willCreate, http.StatusCreated, http.StatusOK), fileResponse)
 	}
 }
 
 func handleChangeRepoFilesError(ctx *context.APIContext, err error) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.String("file_change_error_type", fmt.Sprintf("%T", err)))
 	if errPushRejected, ok := err.(*git.ErrPushRejected); ok {
 		ctx.APIError(http.StatusForbidden, errPushRejected.Message)
 		return
@@ -669,12 +799,15 @@ func DeleteFile(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_file")
+	defer span.End()
 
 	apiOpts, opts := getAPIChangeRepoFileOptions[*api.DeleteFileOptions](ctx)
 	if ctx.Written() {
 		return
 	}
 
+	logFileSHABefore(ctx, opts.OldBranch, ctx.PathParam("*"), apiOpts.SHA)
 	opts.Files = append(opts.Files, &files_service.ChangeRepoFile{
 		Operation: "delete",
 		SHA:       apiOpts.SHA,
@@ -685,8 +818,10 @@ func DeleteFile(ctx *context.APIContext) {
 	}
 
 	if filesResponse, err := files_service.ChangeRepoFiles(ctx, ctx.Repo.Repository, ctx.Doer, opts); err != nil {
+		logFilesChanged(ctx, opts, nil)
 		handleChangeRepoFilesError(ctx, err)
 	} else {
+		logFilesChanged(ctx, opts, filesResponse)
 		fileResponse := files_service.GetFileResponseFromFilesResponse(filesResponse, 0)
 		ctx.JSON(http.StatusOK, fileResponse) // FIXME on APIv2: return http.StatusNoContent
 	}
@@ -745,6 +880,8 @@ func GetContentsExt(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ContentsExtResponse"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_contents_read", attribute.String("api_operation", "repo.GetContentsExt"))
+	defer span.End()
 
 	if treePath := ctx.PathParam("*"); treePath == "." || treePath == "/" {
 		ctx.SetPathParam("*", "") // workaround for swagger, it requires path parameter to be "required", but we need to list root directory
@@ -804,6 +941,9 @@ func GetContents(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ContentsResponse"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_contents_read", attribute.String("api_operation", "repo.GetContents"))
+	defer span.End()
+
 	ret := getRepoContents(ctx, files_service.GetContentsOrListOptions{
 		TreePath:                 ctx.PathParam("*"),
 		IncludeSingleFileContent: true,
@@ -816,7 +956,7 @@ func GetContents(ctx *context.APIContext) {
 }
 
 func getRepoContents(ctx *context.APIContext, opts files_service.GetContentsOrListOptions) *api.ContentsExtResponse {
-	refCommit := resolveRefCommit(ctx, ctx.FormTrim("ref"))
+	refCommit := resolveContentsRef(ctx)
 	if ctx.Written() {
 		return nil
 	}
@@ -826,6 +966,22 @@ func getRepoContents(ctx *context.APIContext, opts files_service.GetContentsOrLi
 		return nil
 	}
 	return &ret
+}
+
+// resolveContentsRef resolves the ref a contents read asks for, logging it beside the commit it resolved to and the default branch's.
+func resolveContentsRef(ctx *context.APIContext) *utils.RefCommit {
+	ref := ctx.FormTrim("ref")
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("ref_input_length", int64(len(ref))))
+	if ref == "" {
+		if sha, err := git.GetBranchCommitID(ctx, ctx.Repo.Repository, ctx.Repo.Repository.DefaultBranch); err == nil {
+			utils.LogCurrentAPIAttrs(ctx, attribute.String("default_branch_sha", sha))
+		}
+	}
+	refCommit := resolveRefCommit(ctx, ref)
+	if refCommit != nil {
+		utils.LogCurrentAPIAttrs(ctx, attribute.String("ref_commit_sha", refCommit.CommitID))
+	}
+	return refCommit
 }
 
 func GetContentsList(ctx *context.APIContext) {
@@ -856,6 +1012,8 @@ func GetContentsList(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ContentsListResponse"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetContentsList"))
+	defer span.End()
 
 	// same as GetContents(), this function is here because swagger fails if path is empty in GetContents() interface
 	GetContents(ctx)
@@ -894,6 +1052,8 @@ func GetFileContentsGet(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ContentsListResponse"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_contents_read", attribute.String("api_operation", "repo.GetFileContentsGet"))
+	defer span.End()
 
 	// The POST method requires "write" permission, so we also support this "GET" method
 	opts := &api.GetFilesOptions{}
@@ -941,6 +1101,8 @@ func GetFileContentsPost(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ContentsListResponse"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_contents_read", attribute.String("api_operation", "repo.GetFileContentsPost"))
+	defer span.End()
 
 	// This is actually a "read" request, but we need to accept a "files" list, then POST method seems easy to use.
 	// But the permission system requires that the caller must have "write" permission to use POST method.
@@ -949,10 +1111,19 @@ func GetFileContentsPost(ctx *context.APIContext) {
 }
 
 func handleGetFileContents(ctx *context.APIContext, opts *api.GetFilesOptions) {
-	refCommit := resolveRefCommit(ctx, ctx.FormTrim("ref"))
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int("contents_paths_requested", len(opts.Files)))
+	refCommit := resolveContentsRef(ctx)
 	if ctx.Written() {
 		return
 	}
 	filesResponse := files_service.GetContentsListFromTreePaths(ctx, ctx.Repo.Repository, ctx.Repo.GitRepo, refCommit, opts.Files)
+	var respBytes int
+	for _, f := range filesResponse {
+		if f != nil && f.Content != nil {
+			respBytes += len(*f.Content)
+		}
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int("contents_paths_in_response", len(filesResponse)), attribute.Int("contents_response_bytes", respBytes),
+		attribute.Int("list_default_page_size", setting.API.DefaultPagingNum), attribute.Int64("contents_max_response_bytes", setting.API.DefaultMaxResponseSize))
 	ctx.JSON(http.StatusOK, util.SliceNilAsEmpty(filesResponse))
 }

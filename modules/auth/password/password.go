@@ -12,9 +12,15 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/translation"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -83,7 +89,23 @@ func setupComplexity(values []string) {
 }
 
 // IsComplexEnough return True if password meets complexity settings
-func IsComplexEnough(pwd string) bool {
+func IsComplexEnough(pwd string) (complexEnough bool) {
+	_, span := tracer.Start(context.Background(), "password_complexity_check", trace.WithAttributes(
+		attribute.Int64("password_length", int64(utf8.RuneCountInString(pwd))),
+		attribute.StringSlice("password_complexity_required", setting.PasswordComplexity),
+		attribute.Bool("password_has_lower", strings.IndexFunc(pwd, func(r rune) bool { return r >= 'a' && r <= 'z' }) >= 0),
+		attribute.Bool("password_has_upper", strings.IndexFunc(pwd, func(r rune) bool { return r >= 'A' && r <= 'Z' }) >= 0),
+		attribute.Bool("password_has_digit", strings.IndexFunc(pwd, func(r rune) bool { return r >= '0' && r <= '9' }) >= 0),
+		attribute.Bool("password_has_special", strings.IndexFunc(pwd, func(r rune) bool { return r < 128 && (unicode.IsPunct(r) || unicode.IsSymbol(r) || r == ' ') }) >= 0),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(complexEnough, "accepted", "refused")))
+		span.End()
+	}()
+	return isComplexEnough(pwd)
+}
+
+func isComplexEnough(pwd string) bool {
 	NewComplexity()
 	if len(validChars) > 0 {
 		for _, req := range requiredList {

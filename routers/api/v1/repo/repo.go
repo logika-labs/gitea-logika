@@ -16,6 +16,7 @@ import (
 	activities_model "gitea.dev/models/activities"
 	audit_model "gitea.dev/models/audit"
 	"gitea.dev/models/db"
+	git_model "gitea.dev/models/git"
 	"gitea.dev/models/organization"
 	"gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
@@ -42,6 +43,8 @@ import (
 	"gitea.dev/services/migrations"
 	mirror_service "gitea.dev/services/mirror"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Search repositories via options
@@ -133,6 +136,8 @@ func Search(ctx *context.APIContext) {
 	//     "$ref": "#/responses/SearchResults"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_search")
+	defer span.End()
 
 	private := ctx.IsSigned && (ctx.FormString("private") == "" || ctx.FormBool("private"))
 
@@ -174,6 +179,8 @@ func Search(ctx *context.APIContext) {
 		opts.Collaborate = optional.Some(true)
 	case "":
 	default:
+		span.LogAPIAttrs(attribute.String("repo_search_mode", mode))
+		span.Outcome("refused_invalid_mode")
 		ctx.APIError(http.StatusUnprocessableEntity, "invalid search mode")
 		return
 	}
@@ -191,9 +198,16 @@ func Search(ctx *context.APIContext) {
 		return
 	}
 	opts.OrderBy = orderBy
+	span.LogAPIAttrs(attribute.Int("search_keyword_length", len(opts.Keyword)), attribute.Int64("search_owner_id", opts.OwnerID),
+		attribute.Int64("team_id", opts.TeamID), attribute.Int64("search_starred_by_id", opts.StarredByID), attribute.String("repo_search_mode", mode),
+		attribute.Bool("search_private_included", opts.Private), attribute.Bool("token_public_only", ctx.PublicOnly),
+		attribute.String("search_collaborate", optionalBoolString(opts.Collaborate)), attribute.String("search_archived", optionalBoolString(opts.Archived)),
+		attribute.String("search_is_private", optionalBoolString(opts.IsPrivate)), attribute.String("search_template", optionalBoolString(opts.Template)),
+		attribute.Int("list_page", opts.Page), attribute.Int("list_page_size", opts.PageSize))
 
 	repos, count, err := repo_model.SearchRepository(ctx, opts)
 	if err != nil {
+		span.Fail(err)
 		ctx.JSON(http.StatusInternalServerError, api.SearchError{
 			OK:    false,
 			Error: err.Error(),
@@ -201,9 +215,11 @@ func Search(ctx *context.APIContext) {
 		return
 	}
 
+	var privateReturned, forksReturned, mirrorsReturned, archivedReturned, templatesReturned, noAccessReturned, ownerNotPublicReturned, otherOwnerReturned int
 	results := make([]*api.Repository, len(repos))
 	for i, repo := range repos {
 		if err = repo.LoadOwner(ctx); err != nil {
+			span.Fail(err)
 			ctx.JSON(http.StatusInternalServerError, api.SearchError{
 				OK:    false,
 				Error: err.Error(),
@@ -212,13 +228,27 @@ func Search(ctx *context.APIContext) {
 		}
 		permission, err := access_model.GetDoerRepoPermission(ctx, repo, ctx.Doer)
 		if err != nil {
+			span.Fail(err)
 			ctx.JSON(http.StatusInternalServerError, api.SearchError{
 				OK:    false,
 				Error: err.Error(),
 			})
 		}
+		privateReturned += util.Iif(repo.IsPrivate, 1, 0)
+		forksReturned += util.Iif(repo.IsFork, 1, 0)
+		mirrorsReturned += util.Iif(repo.IsMirror, 1, 0)
+		archivedReturned += util.Iif(repo.IsArchived, 1, 0)
+		templatesReturned += util.Iif(repo.IsTemplate, 1, 0)
+		noAccessReturned += util.Iif(permission.HasAnyUnitAccessOrPublicAccess(), 0, 1)
+		ownerNotPublicReturned += util.Iif(repo.Owner.Visibility.IsPublic(), 0, 1)
+		otherOwnerReturned += util.Iif(opts.OwnerID > 0 && repo.OwnerID != opts.OwnerID, 1, 0)
 		results[i] = convert.ToRepo(ctx, repo, permission)
 	}
+	span.LogAPIAttrs(attribute.Int("repos_returned", len(repos)), attribute.Int64("repos_total", count),
+		attribute.Int("repos_private_returned", privateReturned), attribute.Int("repos_fork_returned", forksReturned),
+		attribute.Int("repos_mirror_returned", mirrorsReturned), attribute.Int("repos_archived_returned", archivedReturned),
+		attribute.Int("repos_template_returned", templatesReturned), attribute.Int("repos_no_access_returned", noAccessReturned),
+		attribute.Int("repos_owner_not_public_returned", ownerNotPublicReturned), attribute.Int("repos_other_owner_returned", otherOwnerReturned))
 	ctx.SetLinkHeader(count, opts.PageSize)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, api.SearchResults{
@@ -234,7 +264,11 @@ func CreateUserRepo(ctx *context.APIContext, owner *user_model.User, opt api.Cre
 	}
 
 	// If the readme template does not exist, a 400 will be returned.
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("owner_id", owner.ID), attribute.Bool("repo_private_requested", opt.Private),
+		attribute.Bool("force_private", setting.Repository.ForcePrivate), attribute.String("repo_name_requested", opt.Name),
+		attribute.Bool("repo_template_requested", opt.Template))
 	if opt.AutoInit && len(opt.Readme) > 0 && !slices.Contains(repo_module.Readmes, opt.Readme) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_unknown_readme")
 		ctx.APIError(http.StatusBadRequest, fmt.Sprintf("readme template does not exist, available templates: %v", repo_module.Readmes))
 		return
 	}
@@ -263,6 +297,11 @@ func CreateUserRepo(ctx *context.APIContext, owner *user_model.User, opt api.Cre
 	if err != nil {
 		ctx.APIErrorInternal(err)
 	}
+	if repo != nil {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("repo_id", repo.ID), attribute.Int64("repo_owner_id_after", repo.OwnerID),
+			attribute.Bool("repo_private_after", repo.IsPrivate), attribute.String("repo_name_after", repo.Name),
+			attribute.Bool("repo_template_after", repo.IsTemplate))
+	}
 
 	ctx.JSON(http.StatusCreated, convert.ToRepo(ctx, repo, access_model.Permission{AccessMode: perm.AccessModeOwner}))
 }
@@ -290,6 +329,9 @@ func Create(ctx *context.APIContext) {
 	//     description: The repository with the same name already exists.
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_create")
+	defer span.End()
+
 	opt := web.GetForm[*api.CreateRepoOption](ctx)
 	if ctx.Doer.IsOrganization() {
 		// Shouldn't reach this condition, but just in case.
@@ -334,6 +376,9 @@ func Generate(ctx *context.APIContext) {
 	//     description: The repository with the same name already exists.
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_generate")
+	defer span.End()
+
 	form := web.GetForm[*api.GenerateRepoOption](ctx)
 
 	if !ctx.Repo.Repository.IsTemplate {
@@ -365,6 +410,8 @@ func Generate(ctx *context.APIContext) {
 		return
 	}
 
+	span.LogAPIAttrs(attribute.Bool("repo_private_requested", form.Private), attribute.Bool("force_private", setting.Repository.ForcePrivate),
+		attribute.Int64("template_repo_id", ctx.Repo.Repository.ID), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin))
 	ctxUser := ctx.Doer
 	var err error
 	if form.Owner != ctxUser.Name {
@@ -381,6 +428,7 @@ func Generate(ctx *context.APIContext) {
 			return
 		}
 
+		span.LogAPIAttrs(attribute.Bool("owner_is_org", ctxUser.IsOrganization()))
 		if !ctx.Doer.IsAdmin && !ctxUser.IsOrganization() {
 			ctx.APIError(http.StatusForbidden, "Only admin can generate repository for other user.")
 			return
@@ -391,7 +439,9 @@ func Generate(ctx *context.APIContext) {
 			if err != nil {
 				ctx.APIErrorInternal(err)
 				return
-			} else if !canCreate {
+			}
+			span.LogAPIAttrs(attribute.Bool("can_create_org_repo", canCreate))
+			if !canCreate {
 				ctx.APIError(http.StatusForbidden, "Given user is not allowed to create repository in organization.")
 				return
 			}
@@ -411,6 +461,7 @@ func Generate(ctx *context.APIContext) {
 		return
 	}
 	log.Trace("Repository generated [%d]: %s/%s", repo.ID, ctxUser.Name, repo.Name)
+	span.LogAPIAttrs(attribute.Int64("owner_id", ctxUser.ID), attribute.Int64("repo_owner_id_after", repo.OwnerID), attribute.Bool("repo_private_after", repo.IsPrivate))
 
 	ctx.JSON(http.StatusCreated, convert.ToRepo(ctx, repo, access_model.Permission{AccessMode: perm.AccessModeOwner}))
 }
@@ -444,6 +495,8 @@ func CreateOrgRepoDeprecated(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_create_org_repo_deprecated")
+	defer span.End()
 
 	CreateOrgRepo(ctx)
 }
@@ -476,12 +529,16 @@ func CreateOrgRepo(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_repo_create_org_repo")
+	defer span.End()
+
 	opt := web.GetForm[*api.CreateRepoOption](ctx)
 	orgName := ctx.PathParam("org")
 	org := prepareDoerCreateRepoInOrg(ctx, orgName)
 	if ctx.Written() {
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("org_id", org.ID))
 	CreateUserRepo(ctx, org.AsUser(), *opt)
 }
 
@@ -508,6 +565,8 @@ func Get(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Repository"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.Get"))
+	defer span.End()
 
 	if err := ctx.Repo.Repository.LoadAttributes(ctx); err != nil {
 		ctx.APIErrorInternal(err)
@@ -536,6 +595,8 @@ func GetByID(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Repository"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetByID"))
+	defer span.End()
 
 	repo, err := repo_model.GetRepositoryByID(ctx, ctx.PathParamInt64("id"))
 	if err != nil {
@@ -594,8 +655,43 @@ func Edit(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_edit")
+	defer span.End()
 
 	opts := *web.GetForm[*api.EditRepoOption](ctx)
+	before := ctx.Repo.Repository
+	span.LogAPIAttrs(attribute.Bool("repo_private_before", before.IsPrivate), attribute.Bool("repo_archived_before", before.IsArchived),
+		attribute.String("default_branch_before", before.DefaultBranch), attribute.Bool("repo_template_before", before.IsTemplate))
+	if opts.Private != nil {
+		span.LogAPIAttrs(attribute.Bool("repo_private_requested", *opts.Private))
+	}
+	if opts.Archived != nil {
+		span.LogAPIAttrs(attribute.Bool("repo_archived_requested", *opts.Archived))
+	}
+	if opts.DefaultBranch != nil {
+		span.LogAPIAttrs(attribute.String("default_branch_requested", *opts.DefaultBranch))
+	}
+	if opts.Template != nil {
+		span.LogAPIAttrs(attribute.Bool("repo_template_requested", *opts.Template))
+	}
+	span.LogAPIAttrs(attribute.Bool("repo_is_empty", before.IsEmpty), attribute.Bool("repo_is_mirror", before.IsMirror),
+		attribute.Bool("repo_is_fork", before.IsFork), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64Slice("repo_units_requested_on", requestedUnits(opts, true)), attribute.Int64Slice("repo_units_requested_off", requestedUnits(opts, false)),
+		attribute.Int64Slice("units_global_disabled", globallyDisabledUnits()))
+	if opts.DefaultBranch != nil {
+		exists, err := git_model.IsBranchExist(ctx, before.ID, *opts.DefaultBranch)
+		if err != nil {
+			span.Fail(err)
+		}
+		span.LogAPIAttrs(attribute.Bool("default_branch_requested_exists", exists))
+	}
+	if opts.MirrorInterval != nil {
+		span.LogAPIAttrs(attribute.String("mirror_interval_requested", *opts.MirrorInterval),
+			attribute.Int64("mirror_min_interval_seconds", int64(setting.Mirror.MinInterval.Seconds())))
+	}
+	if opts.EnablePrune != nil {
+		span.LogAPIAttrs(attribute.Bool("mirror_prune_requested", *opts.EnablePrune))
+	}
 
 	if err := updateBasicProperties(ctx, opts); err != nil {
 		return
@@ -627,6 +723,25 @@ func Edit(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("repo_private_after", repo.IsPrivate), attribute.Bool("repo_archived_after", repo.IsArchived),
+		attribute.String("default_branch_after", repo.DefaultBranch), attribute.Bool("repo_template_after", repo.IsTemplate),
+		attribute.Bool("force_private", setting.Repository.ForcePrivate))
+	if err := repo.LoadUnits(ctx); err != nil {
+		span.Fail(err)
+	} else {
+		unitsAfter := make([]int64, 0, len(repo.Units))
+		for _, u := range repo.Units {
+			unitsAfter = append(unitsAfter, int64(u.Type))
+		}
+		span.LogAPIAttrs(attribute.Int64Slice("repo_unit_types_after", unitsAfter))
+	}
+	if repo.IsMirror {
+		if m, err := repo_model.GetMirrorByRepoID(ctx, repo.ID); err != nil {
+			span.Fail(err)
+		} else {
+			span.LogAPIAttrs(attribute.Int64("mirror_interval_seconds", int64(m.Interval.Seconds())), attribute.Bool("mirror_prune", m.EnablePrune))
+		}
+	}
 
 	ctx.JSON(http.StatusOK, convert.ToRepo(ctx, repo, ctx.Repo.Permission))
 }
@@ -650,6 +765,7 @@ func updateBasicProperties(ctx *context.APIContext, opts api.EditRepoOption) err
 			case db.IsErrNamePatternNotAllowed(err):
 				ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			default:
+				utils.CurrentAPISpan(ctx).Fail(err)
 				ctx.APIError(http.StatusUnprocessableEntity, fmt.Sprintf("ChangeRepositoryName: %v", err))
 			}
 			return err
@@ -678,11 +794,13 @@ func updateBasicProperties(ctx *context.APIContext, opts api.EditRepoOption) err
 				return err
 			}
 			*opts.Private = repo.BaseRepo.IsPrivate
+			utils.CurrentAPISpan(ctx).LogAPIAttrs(attribute.Bool("fork_parent_private", repo.BaseRepo.IsPrivate))
 		}
 
 		visibilityChanged = repo.IsPrivate != *opts.Private
 		// when ForcePrivate enabled, you could change public repo to private, but only admin users can change private to public
 		if visibilityChanged && setting.Repository.ForcePrivate && !*opts.Private && !ctx.Doer.IsAdmin {
+			utils.CurrentAPISpan(ctx).Outcome("refused_force_private")
 			err := errors.New("cannot change private repository to public")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return err
@@ -981,6 +1099,7 @@ func updateRepoArchivedState(ctx *context.APIContext, opts api.EditRepoOption) e
 	// archive / un-archive
 	if opts.Archived != nil {
 		if repo.IsMirror {
+			utils.CurrentAPISpan(ctx).Outcome("refused_mirror_archive")
 			err := errors.New("repo is a mirror, cannot archive/un-archive")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return err
@@ -1040,13 +1159,16 @@ func updateMirror(ctx *context.APIContext, opts api.EditRepoOption) error {
 		// MirrorInterval should be a duration
 		interval, err := time.ParseDuration(*opts.MirrorInterval)
 		if err != nil {
+			utils.CurrentAPISpan(ctx).Outcome("refused_mirror_interval_invalid")
 			log.Error("Wrong format for MirrorInternal Sent: %s", err)
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return err
 		}
+		utils.CurrentAPISpan(ctx).LogAPIAttrs(attribute.Int64("mirror_interval_requested_seconds", int64(interval.Seconds())))
 
 		// Ensure the provided duration is not too short
 		if interval != 0 && interval < setting.Mirror.MinInterval {
+			utils.CurrentAPISpan(ctx).Outcome("refused_mirror_interval_too_short")
 			err := fmt.Errorf("invalid mirror interval: %s is below minimum interval: %s", interval, setting.Mirror.MinInterval)
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return err
@@ -1117,6 +1239,7 @@ func updateMirror(ctx *context.APIContext, opts api.EditRepoOption) error {
 
 	// finally update the mirror in the DB
 	if err := repo_model.UpdateMirror(ctx, mirror); err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
 		log.Error("Failed to Set Mirror Interval: %s", err)
 		ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		return err
@@ -1150,6 +1273,9 @@ func Delete(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete")
+	defer span.End()
+	span.LogAPIAttrs(attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)))
 
 	owner := ctx.Repo.Owner
 	repo := ctx.Repo.Repository
@@ -1162,6 +1288,11 @@ func Delete(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	exists, err := repo_model.IsRepositoryModelExist(ctx, owner, repo.Name)
+	if err != nil {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Bool("repo_exists_after", exists))
 
 	log.Trace("Repository deleted: %s/%s", owner.Name, repo.Name)
 	ctx.Status(http.StatusNoContent)
@@ -1190,6 +1321,9 @@ func GetIssueTemplates(ctx *context.APIContext) {
 	//     "$ref": "#/responses/IssueTemplates"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetIssueTemplates"))
+	defer span.End()
+
 	ret := issue.ParseTemplatesFromDefaultBranch(ctx, ctx.Repo.Repository, ctx.Repo.GitRepo)
 	if cnt := len(ret.TemplateErrors); cnt != 0 {
 		ctx.Resp.Header().Add("X-Gitea-Warning", "error occurs when parsing issue template: count="+strconv.Itoa(cnt))
@@ -1220,6 +1354,9 @@ func GetIssueConfig(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepoIssueConfig"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetIssueConfig"))
+	defer span.End()
+
 	issueConfig, _ := issue.GetTemplateConfigFromDefaultBranch(ctx, ctx.Repo.Repository, ctx.Repo.GitRepo)
 	ctx.JSON(http.StatusOK, issueConfig)
 }
@@ -1247,6 +1384,9 @@ func ValidateIssueConfig(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepoIssueConfigValidation"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ValidateIssueConfig"))
+	defer span.End()
+
 	_, err := issue.GetTemplateConfigFromDefaultBranch(ctx, ctx.Repo.Repository, ctx.Repo.GitRepo)
 
 	if err == nil {
@@ -1291,6 +1431,8 @@ func ListRepoActivityFeeds(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ActivityFeedsList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListRepoActivityFeeds"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -1311,4 +1453,39 @@ func ListRepoActivityFeeds(ctx *context.APIContext) {
 	ctx.SetTotalCountHeader(count)
 
 	ctx.JSON(http.StatusOK, convert.ToActivities(ctx, feeds, ctx.Doer))
+}
+
+func optionalBoolString(o optional.Option[bool]) string {
+	if !o.Has() {
+		return ""
+	}
+	return strconv.FormatBool(o.Value())
+}
+
+func requestedUnits(opts api.EditRepoOption, on bool) []int64 {
+	var types []int64
+	add := func(flag *bool, tp unit_model.Type) {
+		if flag != nil && *flag == on {
+			types = append(types, int64(tp))
+		}
+	}
+	add(opts.HasCode, unit_model.TypeCode)
+	add(opts.HasIssues, unit_model.TypeIssues)
+	add(opts.HasPullRequests, unit_model.TypePullRequests)
+	add(opts.HasReleases, unit_model.TypeReleases)
+	add(opts.HasWiki, unit_model.TypeWiki)
+	add(opts.HasProjects, unit_model.TypeProjects)
+	add(opts.HasPackages, unit_model.TypePackages)
+	add(opts.HasActions, unit_model.TypeActions)
+	return types
+}
+
+func globallyDisabledUnits() []int64 {
+	var types []int64
+	for _, tp := range unit_model.AllRepoUnitTypes {
+		if tp.UnitGlobalDisabled() {
+			types = append(types, int64(tp))
+		}
+	}
+	return types
 }

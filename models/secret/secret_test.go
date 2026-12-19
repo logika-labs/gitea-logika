@@ -8,6 +8,7 @@ import (
 
 	actions_model "gitea.dev/models/actions"
 	"gitea.dev/models/db"
+	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unittest"
 
 	"github.com/stretchr/testify/assert"
@@ -171,4 +172,28 @@ func TestGetScopedSecretsForJob(t *testing.T) {
 			// no "dev-secret"
 		}, got)
 	})
+}
+
+func TestGetSecretsOfForkPullRequestTask(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+	ctx := t.Context()
+
+	s, err := InsertEncryptedSecret(ctx, 2, 1, "fork_test_secret", "value", "")
+	require.NoError(t, err)
+	assert.Zero(t, s.OwnerID)
+	assert.EqualValues(t, 1, s.RepoID)
+
+	repo := &repo_model.Repository{ID: 1, OwnerID: 2}
+	newTask := func(fork bool, event string) *actions_model.ActionTask {
+		run := &actions_model.ActionRun{RepoID: 1, Repo: repo, IsForkPullRequest: fork, TriggerEvent: event}
+		return &actions_model.ActionTask{Token: "tok", Job: &actions_model.ActionRunJob{RepoID: 1, Run: run}}
+	}
+
+	secrets, err := GetSecretsOfTask(ctx, newTask(true, "pull_request"))
+	require.NoError(t, err)
+	assert.Len(t, secrets, 2)
+
+	secrets, err = GetSecretsOfTask(ctx, newTask(false, "push"))
+	require.NoError(t, err)
+	assert.Equal(t, "value", secrets["FORK_TEST_SECRET"])
 }

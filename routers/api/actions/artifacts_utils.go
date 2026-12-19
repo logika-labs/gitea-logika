@@ -13,6 +13,8 @@ import (
 	"gitea.dev/models/actions"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -25,6 +27,7 @@ const invalidArtifactNameChars = "\\/\":<>|*?\r\n"
 
 func validateArtifactName(ctx *ArtifactContext, artifactName string) bool {
 	if strings.ContainsAny(artifactName, invalidArtifactNameChars) {
+		ctx.artifactOutcome("refused_invalid_name")
 		log.Error("Error checking artifact name contains invalid character")
 		ctx.HTTPError(http.StatusBadRequest, "Error checking artifact name contains invalid character")
 		return false
@@ -35,7 +38,9 @@ func validateArtifactName(ctx *ArtifactContext, artifactName string) bool {
 func validateRunID(ctx *ArtifactContext) (*actions.ActionTask, int64, bool) {
 	task := ctx.ActionTask
 	runID := ctx.PathParamInt64("run_id")
+	ctx.setArtifactAttrs(attribute.Int64("run_id", runID))
 	if task.Job.RunID != runID {
+		ctx.artifactOutcome("refused_run_mismatch")
 		log.Error("Error runID not match")
 		ctx.HTTPError(http.StatusBadRequest, "run-id does not match")
 		return nil, 0, false
@@ -46,7 +51,11 @@ func validateRunID(ctx *ArtifactContext) (*actions.ActionTask, int64, bool) {
 func validateRunIDV4(ctx *ArtifactContext, rawRunID string) (*actions.ActionTask, int64, bool) {
 	task := ctx.ActionTask
 	runID, err := strconv.ParseInt(rawRunID, 10, 64)
+	if err == nil {
+		ctx.setArtifactAttrs(attribute.Int64("run_id", runID))
+	}
 	if err != nil || task.Job.RunID != runID {
+		ctx.artifactOutcome("refused_run_mismatch")
 		log.Error("Error runID not match")
 		ctx.HTTPError(http.StatusBadRequest, "run-id does not match")
 		return nil, 0, false
@@ -59,10 +68,12 @@ func validateRunIDV4(ctx *ArtifactContext, rawRunID string) (*actions.ActionTask
 func readableArtifactAttemptIDs(ctx *ArtifactContext, task *actions.ActionTask) ([]int64, bool) {
 	attemptIDs, err := actions.GetArtifactAttemptIDs(ctx, task.Job)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error getting readable artifact attempts: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error getting readable artifact attempts")
 		return nil, false
 	}
+	ctx.setArtifactAttrs(attribute.Int64Slice("readable_attempt_ids", attemptIDs))
 	return attemptIDs, true
 }
 
@@ -73,6 +84,7 @@ func validateArtifactHash(ctx *ArtifactContext, artifactName string) bool {
 	if paramHash == artifactHash {
 		return true
 	}
+	ctx.artifactOutcome("refused_hash_mismatch")
 	log.Error("Invalid artifact hash: %s", paramHash)
 	ctx.HTTPError(http.StatusBadRequest, "Invalid artifact hash")
 	return false

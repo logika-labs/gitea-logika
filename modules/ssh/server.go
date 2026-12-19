@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -27,10 +30,11 @@ type sshServer struct {
 
 type sshSession struct {
 	gossh.Channel
-	conn   *gossh.ServerConn
-	ctx    context.Context
-	rawCmd string
-	env    []string
+	conn    *gossh.ServerConn
+	ctx     context.Context
+	rawCmd  string
+	reqType string
+	env     []string
 }
 
 func (srv *sshServer) newServerConfig(ctx context.Context) *gossh.ServerConfig {
@@ -88,18 +92,39 @@ func (srv *sshServer) handleConn(netConn net.Conn) {
 	defer cancel()
 	defer netConn.Close()
 
+	ctx, span := tracer.Start(ctx, "ssh_connection", trace.WithNewRoot())
+	outcome := "closed"
+	var keyID, sessionsOpened, channelsRejected int64
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("ssh_sessions_opened", sessionsOpened),
+			attribute.Int64("ssh_channels_rejected", channelsRejected),
+		)
+		if outcome == "closed" {
+			span.SetAttributes(attribute.Int64("ssh_key_id", keyID))
+		}
+		span.End()
+	}()
+
 	conn, chans, reqs, err := gossh.NewServerConn(netConn, srv.newServerConfig(ctx))
 	if err != nil {
+		outcome = "refused_handshake" // a client failing to authenticate or to speak SSH
 		sshConnectionFailed(netConn, err)
 		return
+	}
+	if conn.Permissions != nil {
+		keyID, _ = strconv.ParseInt(conn.Permissions.Extensions[giteaPermissionExtensionKeyID], 10, 64)
 	}
 
 	go gossh.DiscardRequests(reqs)
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
+			channelsRejected++
 			_ = newChan.Reject(gossh.UnknownChannelType, "unsupported channel type")
 			continue
 		}
+		sessionsOpened++
 		go handleSessionChannel(ctx, conn, newChan)
 	}
 }
@@ -130,6 +155,7 @@ func handleSessionChannel(ctx context.Context, conn *gossh.ServerConn, newChan g
 				continue
 			}
 			session.rawCmd = payload.Value
+			session.reqType = req.Type
 			_ = req.Reply(true, nil)
 			go gossh.DiscardRequests(reqs) // the client keeps sending while the command runs
 			status := struct{ Status uint32 }{uint32(sessionHandler(session))}

@@ -15,6 +15,9 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // LFSLock represents a git lfs lock of repository.
@@ -66,13 +69,27 @@ func (l *LFSLock) LoadOwner(ctx context.Context) error {
 }
 
 // CreateLFSLock creates a new lock.
-func CreateLFSLock(ctx context.Context, repo *repo_model.Repository, lock *LFSLock) (*LFSLock, error) {
+func CreateLFSLock(ctx context.Context, repo *repo_model.Repository, lock *LFSLock) (_ *LFSLock, err error) {
+	ctx, span := tracer.Start(ctx, "lfs_lock_record_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", lock.OwnerID),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("lfs_locks_on_path_after", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_lock` WHERE repo_id = ? AND lower(path) = ?", repo.ID, strings.ToLower(lock.Path))))
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	return db.WithTx2(ctx, func(ctx context.Context) (*LFSLock, error) {
 		lock.Path = util.PathJoinRel(lock.Path)
 		lock.RepoID = repo.ID
 
 		l, err := GetLFSLock(ctx, repo, lock.Path)
 		if err == nil {
+			span.SetAttributes(attribute.Int64("lfs_lock_owner_id", l.OwnerID))
+			outcome = "refused_already_locked"
 			return l, ErrLFSLockAlreadyExist{lock.RepoID, lock.Path}
 		}
 		if !IsErrLFSLockNotExist(err) {
@@ -83,6 +100,7 @@ func CreateLFSLock(ctx context.Context, repo *repo_model.Repository, lock *LFSLo
 			return nil, err
 		}
 
+		outcome = "done"
 		return lock, nil
 	})
 }
@@ -151,14 +169,31 @@ func CountLFSLockByRepoID(ctx context.Context, repoID int64) (int64, error) {
 }
 
 // DeleteLFSLockByID deletes a lock by given ID.
-func DeleteLFSLockByID(ctx context.Context, id int64, repo *repo_model.Repository, u *user_model.User, force bool) (*LFSLock, error) {
+func DeleteLFSLockByID(ctx context.Context, id int64, repo *repo_model.Repository, u *user_model.User, force bool) (_ *LFSLock, err error) {
+	ctx, span := tracer.Start(ctx, "lfs_lock_record_delete", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("lfs_lock_id", id),
+		attribute.Int64("actor_id", u.ID),
+		attribute.Bool("lfs_lock_force", force),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.Int64("lfs_lock_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `lfs_lock` WHERE id = ?", id)))
+		endSpan(span, outcome, err)
+	}()
+
 	return db.WithTx2(ctx, func(ctx context.Context) (*LFSLock, error) {
 		lock, err := GetLFSLockByIDAndRepo(ctx, id, repo.ID)
 		if err != nil {
+			if IsErrLFSLockNotExist(err) {
+				outcome = "refused_not_found"
+			}
 			return nil, err
 		}
+		span.SetAttributes(attribute.Int64("lfs_lock_owner_id", lock.OwnerID))
 
 		if !force && u.ID != lock.OwnerID {
+			outcome = "refused_not_owner"
 			return nil, errors.New("user doesn't own lock and force flag is not set")
 		}
 
@@ -166,6 +201,7 @@ func DeleteLFSLockByID(ctx context.Context, id int64, repo *repo_model.Repositor
 			return nil, err
 		}
 
+		outcome = "done"
 		return lock, nil
 	})
 }

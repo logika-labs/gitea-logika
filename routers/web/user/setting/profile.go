@@ -29,10 +29,13 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/modules/web/middleware"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	user_service "gitea.dev/services/user"
 	"gitea.dev/services/webtheme"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -59,20 +62,26 @@ func ProfilePost(ctx *context.Context) {
 	ctx.Data["AllowedUserVisibilityModes"] = setting.Service.AllowedUserVisibilityModesSlice.ToVisibleTypeSlice()
 	ctx.Data["DisableGravatar"] = setting.Config().Picture.DisableGravatar.Value(ctx)
 
+	op := startUserSettingsOp(ctx, "profile")
+	defer op.End()
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplSettingsProfile)
 		return
 	}
 
 	form := web.GetForm[*forms.UpdateProfileForm](ctx)
+	op.SetWebAttrs(actorDisabledFeatures(ctx), attribute.Bool("username_change_requested", form.Name != ""), attribute.Bool("full_name_change_requested", form.FullName != nil))
 
 	if form.Name != "" {
 		if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureChangeUsername) {
+			op.Outcome("refused_username_change_disabled")
 			ctx.Flash.Error(ctx.Tr("form.change_username_disabled"))
 			ctx.Redirect(setting.AppSubURL + "/user/settings")
 			return
 		}
 		if err := user_service.RenameUser(ctx, ctx.Doer, form.Name, ctx.Doer); err != nil {
+			op.Outcome("refused_username_invalid")
 			switch {
 			case user_model.IsErrUserIsNotLocal(err):
 				ctx.Flash.Error(ctx.Tr("form.username_change_not_local_user"))
@@ -85,6 +94,7 @@ func ProfilePost(ctx *context.Context) {
 			case db.IsErrNameCharsNotAllowed(err):
 				ctx.Flash.Error(ctx.Tr("user.form.name_chars_not_allowed", form.Name))
 			default:
+				op.Fail(err)
 				ctx.ServerError("RenameUser", err)
 				return
 			}
@@ -104,6 +114,7 @@ func ProfilePost(ctx *context.Context) {
 
 	if form.FullName != nil {
 		if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureChangeFullName) {
+			op.Outcome("refused_full_name_change_disabled")
 			ctx.Flash.Error(ctx.Tr("form.change_full_name_disabled"))
 			ctx.Redirect(setting.AppSubURL + "/user/settings")
 			return
@@ -112,9 +123,11 @@ func ProfilePost(ctx *context.Context) {
 	}
 
 	if err := user_service.UpdateUser(ctx, ctx.Doer, opts); err != nil {
+		op.Fail(err)
 		ctx.ServerError("UpdateUser", err)
 		return
 	}
+	op.Outcome("done")
 
 	log.Trace("User settings updated: %s", ctx.Doer.Name)
 	ctx.Flash.Success(ctx.Tr("settings.update_profile_success"))
@@ -123,7 +136,22 @@ func ProfilePost(ctx *context.Context) {
 
 // UpdateAvatarSetting update user's avatar
 // FIXME: limit size.
-func UpdateAvatarSetting(ctx *context.Context, form *forms.AvatarForm, ctxUser *user_model.User) error {
+func UpdateAvatarSetting(ctx *context.Context, form *forms.AvatarForm, ctxUser *user_model.User) (err error) {
+	op := webop.StartWebOp(ctx, "web_avatar_change",
+		attribute.String("avatar_action", "update"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Int64("user_id", ctxUser.ID),
+		attribute.Bool("use_custom_avatar_requested", form.Source == forms.AvatarLocal),
+		attribute.Bool("avatar_upload_given", form.Avatar != nil && form.Avatar.Filename != ""),
+		attribute.Int64("avatar_max_bytes", setting.Avatar.MaxFileSize),
+	)
+	defer func() {
+		if err != nil && !op.HasOutcome() {
+			op.Fail(err)
+		}
+		op.SetWebAttrs(attribute.Bool("use_custom_avatar_after", ctxUser.UseCustomAvatar), attribute.Bool("avatar_hash_set", ctxUser.Avatar != ""))
+		op.End()
+	}()
 	ctxUser.UseCustomAvatar = form.Source == forms.AvatarLocal
 	if len(form.Gravatar) > 0 {
 		ctxUser.Avatar = "" // UploadAvatar sets the real storage path when a file is uploaded
@@ -137,7 +165,9 @@ func UpdateAvatarSetting(ctx *context.Context, form *forms.AvatarForm, ctxUser *
 		}
 		defer fr.Close()
 
+		op.SetWebAttrs(attribute.Int64("avatar_bytes", form.Avatar.Size))
 		if form.Avatar.Size > setting.Avatar.MaxFileSize {
+			op.Outcome("refused_too_large")
 			return errors.New(ctx.Locale.TrString("settings.uploaded_avatar_is_too_big", form.Avatar.Size/1024, setting.Avatar.MaxFileSize/1024))
 		}
 
@@ -147,7 +177,9 @@ func UpdateAvatarSetting(ctx *context.Context, form *forms.AvatarForm, ctxUser *
 		}
 
 		st := typesniffer.DetectContentType(data)
+		op.SetWebAttrs(attribute.Bool("avatar_is_raster_image", st.IsImage() && !st.IsSvgImage()))
 		if !(st.IsImage() && !st.IsSvgImage()) {
+			op.Outcome("refused_not_image")
 			return errors.New(ctx.Locale.TrString("settings.uploaded_avatar_not_a_image"))
 		}
 		if err = user_service.UploadAvatar(ctx, ctxUser, data); err != nil {
@@ -157,6 +189,7 @@ func UpdateAvatarSetting(ctx *context.Context, form *forms.AvatarForm, ctxUser *
 		// No avatar is uploaded but setting has been changed to enable,
 		// generate a random one when needed.
 		if err := user_model.GenerateRandomAvatar(ctx, ctxUser); err != nil {
+			op.Error(err)
 			log.Error("GenerateRandomAvatar[%d]: %v", ctxUser.ID, err)
 		}
 	}
@@ -164,7 +197,7 @@ func UpdateAvatarSetting(ctx *context.Context, form *forms.AvatarForm, ctxUser *
 	if err := user_model.UpdateUserCols(ctx, ctxUser, "avatar", "avatar_email", "use_custom_avatar"); err != nil {
 		return fmt.Errorf("UpdateUserCols: %w", err)
 	}
-
+	op.Outcome("done")
 	return nil
 }
 
@@ -182,9 +215,19 @@ func AvatarPost(ctx *context.Context) {
 
 // DeleteAvatar render delete avatar page
 func DeleteAvatar(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_avatar_change",
+		attribute.String("avatar_action", "delete"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Int64("user_id", ctx.Doer.ID),
+	)
+	defer op.End()
 	if err := user_service.DeleteAvatar(ctx, ctx.Doer); err != nil {
+		op.Fail(err)
 		ctx.Flash.Error(err.Error())
+	} else {
+		op.Outcome("done")
 	}
+	op.SetWebAttrs(attribute.Bool("use_custom_avatar_after", ctx.Doer.UseCustomAvatar), attribute.Bool("avatar_hash_set", ctx.Doer.Avatar != ""))
 
 	ctx.JSONRedirect(setting.AppSubURL + "/user/settings")
 }
@@ -351,13 +394,26 @@ func UpdateUIThemePost(ctx *context.Context) {
 	ctx.Data["Title"] = ctx.Tr("settings_title")
 	ctx.Data["PageIsSettingsAppearance"] = true
 
+	op := startUserSettingsOp(ctx, "theme")
+	defer func() {
+		op.SetWebAttrs(attribute.String("theme_after", ctx.Doer.Theme))
+		op.End()
+	}()
+	available := make([]string, 0, 8)
+	for _, t := range webtheme.GetAvailableThemes() {
+		available = append(available, t.InternalName)
+	}
+	op.SetWebAttrs(attribute.String("theme_requested", form.Theme), attribute.StringSlice("available_themes", available))
+
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.Flash.Error(ctx.GetErrMsg())
 		ctx.Redirect(setting.AppSubURL + "/user/settings/appearance")
 		return
 	}
 
 	if webtheme.GetThemeMetaInfo(form.Theme) == nil {
+		op.Outcome("refused_unknown_theme")
 		ctx.Flash.Error(ctx.Tr("settings.theme_update_error"))
 		ctx.Redirect(setting.AppSubURL + "/user/settings/appearance")
 		return
@@ -367,8 +423,10 @@ func UpdateUIThemePost(ctx *context.Context) {
 		Theme: optional.Some(form.Theme),
 	}
 	if err := user_service.UpdateUser(ctx, ctx.Doer, opts); err != nil {
+		op.Fail(err)
 		ctx.Flash.Error(ctx.Tr("settings.theme_update_error"))
 	} else {
+		op.Outcome("done")
 		ctx.Flash.Success(ctx.Tr("settings.theme_update_success"))
 	}
 
@@ -381,8 +439,16 @@ func UpdateUserLang(ctx *context.Context) {
 	ctx.Data["Title"] = ctx.Tr("settings_title")
 	ctx.Data["PageIsSettingsAppearance"] = true
 
+	op := startUserSettingsOp(ctx, "language")
+	defer func() {
+		op.SetWebAttrs(attribute.String("language_after", ctx.Doer.Language))
+		op.End()
+	}()
+	op.SetWebAttrs(attribute.String("language_requested", form.Language), attribute.StringSlice("available_languages", setting.Langs))
+
 	if form.Language != "" {
 		if !util.SliceContainsString(setting.Langs, form.Language) {
+			op.Outcome("refused_unknown_language")
 			ctx.Flash.Error(ctx.Tr("settings.update_language_not_found", form.Language))
 			ctx.Redirect(setting.AppSubURL + "/user/settings/appearance")
 			return
@@ -393,9 +459,11 @@ func UpdateUserLang(ctx *context.Context) {
 		Language: optional.Some(form.Language),
 	}
 	if err := user_service.UpdateUser(ctx, ctx.Doer, opts); err != nil {
+		op.Fail(err)
 		ctx.ServerError("UpdateUser", err)
 		return
 	}
+	op.Outcome("done")
 
 	// Update the language to the one we just set
 	middleware.SetLocaleCookie(ctx.Resp, ctx.Doer.Language, 0)
@@ -407,11 +475,22 @@ func UpdateUserLang(ctx *context.Context) {
 
 // UpdateUserHiddenComments update a user's shown comment types
 func UpdateUserHiddenComments(ctx *context.Context) {
-	err := user_model.SetUserSetting(ctx, ctx.Doer.ID, user_model.SettingsKeyHiddenCommentTypes, forms.UserHiddenCommentTypesFromRequest(ctx).String())
+	op := startUserSettingsOp(ctx, "hidden_comments")
+	defer op.End()
+	requested := forms.UserHiddenCommentTypesFromRequest(ctx).String()
+	op.SetWebAttrs(attribute.String("hidden_comment_types_requested", requested))
+	err := user_model.SetUserSetting(ctx, ctx.Doer.ID, user_model.SettingsKeyHiddenCommentTypes, requested)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("SetUserSetting", err)
 		return
 	}
+	if stored, err := user_model.GetUserSetting(ctx, ctx.Doer.ID, user_model.SettingsKeyHiddenCommentTypes); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.String("hidden_comment_types_after", stored))
+	}
+	op.Outcome("done")
 
 	log.Trace("User settings updated: %s", ctx.Doer.Name)
 	ctx.Flash.Success(ctx.Tr("settings.saved_successfully"))

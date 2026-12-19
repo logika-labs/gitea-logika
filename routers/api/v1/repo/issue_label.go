@@ -12,10 +12,15 @@ import (
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/modules/container"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"xorm.io/builder"
 )
 
 // ListIssueLabels list all the labels of an issue
@@ -47,6 +52,8 @@ func ListIssueLabels(ctx *context.APIContext) {
 	//     "$ref": "#/responses/LabelList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListIssueLabels"))
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
@@ -100,6 +107,8 @@ func AddIssueLabels(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_add_issue_labels")
+	defer span.End()
 
 	form := web.GetForm[*api.IssueLabelsOption](ctx)
 	issue, labels, err := prepareForReplaceOrAdd(ctx, *form)
@@ -111,6 +120,7 @@ func AddIssueLabels(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logIssueLabelsAfter(ctx, issue.ID, labels)
 
 	labels, err = issues_model.GetLabelsByIssueID(ctx, issue.ID)
 	if err != nil {
@@ -162,6 +172,8 @@ func DeleteIssueLabel(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_issue_label")
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
@@ -169,23 +181,28 @@ func DeleteIssueLabel(ctx *context.APIContext) {
 	}
 
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_writer")
 		ctx.Status(http.StatusForbidden)
 		return
 	}
+	logIssueLabelsBefore(ctx, issue.ID)
 
 	// the label must belong to this repo (or its owning org); otherwise a foreign label ID
 	// is rejected the same way as a nonexistent one, closing a cross-repo enumeration oracle
 	labelID := ctx.PathParamInt64("id")
+	span.LogAPIAttrs(attribute.Int64("label_id", labelID))
 	label, err := issues_model.GetLabelInRepoOrOrgByID(ctx, ctx.Repo.Repository.ID, ctx.Repo.Owner.ID, ctx.Repo.Owner.IsOrganization(), labelID)
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("label_repo_id", label.RepoID), attribute.Int64("label_org_id", label.OrgID))
 
 	if err := issue_service.RemoveLabel(ctx, issue, ctx.Doer, label); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logIssueLabelsAfter(ctx, issue.ID, []*issues_model.Label{label})
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -229,6 +246,9 @@ func ReplaceIssueLabels(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_replace_issue_labels")
+	defer span.End()
+
 	form := web.GetForm[*api.IssueLabelsOption](ctx)
 	issue, labels, err := prepareForReplaceOrAdd(ctx, *form)
 	if err != nil {
@@ -239,6 +259,7 @@ func ReplaceIssueLabels(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logIssueLabelsAfter(ctx, issue.ID, labels)
 
 	labels, err = issues_model.GetLabelsByIssueID(ctx, issue.ID)
 	if err != nil {
@@ -282,6 +303,8 @@ func ClearIssueLabels(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_clear_issue_labels")
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
@@ -289,14 +312,17 @@ func ClearIssueLabels(ctx *context.APIContext) {
 	}
 
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_writer")
 		ctx.Status(http.StatusForbidden)
 		return
 	}
 
+	logIssueLabelsBefore(ctx, issue.ID)
 	if err := issue_service.ClearLabels(ctx, issue, ctx.Doer); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logIssueLabelsAfter(ctx, issue.ID, nil)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -308,9 +334,12 @@ func prepareForReplaceOrAdd(ctx *context.APIContext, form api.IssueLabelsOption)
 	}
 
 	if !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_writer")
 		ctx.APIError(http.StatusForbidden, "write permission is required")
 		return nil, nil, errors.New("permission denied")
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("labels_requested", int64(len(form.Labels))))
+	logIssueLabelsBefore(ctx, issue.ID)
 
 	var (
 		labelIDs   []int64
@@ -324,11 +353,13 @@ func prepareForReplaceOrAdd(ctx *context.APIContext, form api.IssueLabelsOption)
 		case reflect.String:
 			labelNames = append(labelNames, rv.String())
 		default:
+			utils.CurrentAPISpan(ctx).Outcome("refused_invalid_label")
 			ctx.APIError(http.StatusBadRequest, "a label must be an integer or a string")
 			return nil, nil, errors.New("invalid label")
 		}
 	}
 	if len(labelIDs) > 0 && len(labelNames) > 0 {
+		utils.CurrentAPISpan(ctx).Outcome("refused_invalid_label")
 		ctx.APIError(http.StatusBadRequest, "labels should be an array of strings or integers")
 		return nil, nil, errors.New("invalid labels")
 	}
@@ -365,6 +396,49 @@ func prepareForReplaceOrAdd(ctx *context.APIContext, form api.IssueLabelsOption)
 		ctx.APIErrorInternal(err)
 		return nil, nil, err
 	}
+	inScope, exclusive := 0, 0
+	for _, l := range labels {
+		inScope += util.Iif(labelInRepoScope(ctx, l), 1, 0)
+		exclusive += util.Iif(l.Exclusive, 1, 0)
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("labels_resolved", int64(len(labels))), attribute.Int64("labels_requested_in_scope", int64(inScope)),
+		attribute.Int64("labels_requested_exclusive", int64(exclusive)))
 
 	return issue, labels, err
+}
+
+// labelInRepoScope is whether a label belongs to the repository in the URL or to its owner organization.
+func labelInRepoScope(ctx *context.APIContext, l *issues_model.Label) bool {
+	return (l.RepoID > 0 && l.RepoID == ctx.Repo.Repository.ID) || (l.OrgID > 0 && l.OrgID == ctx.Repo.Owner.ID)
+}
+
+// logIssueLabelsBefore counts the issue's stored labels before the change.
+func logIssueLabelsBefore(ctx *context.APIContext, issueID int64) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("issue_labels_before", countRows(ctx, new(issues_model.IssueLabel), builder.Eq{"issue_id": issueID})))
+}
+
+// logIssueLabelsAfter reads the issue's labels back after the change: how many, how many belong elsewhere, and how many of the asked ones are on it.
+func logIssueLabelsAfter(ctx *context.APIContext, issueID int64, asked []*issues_model.Label) {
+	stored, err := issues_model.GetLabelsByIssueID(ctx, issueID)
+	if err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	askedIDs := container.Set[int64]{}
+	for _, l := range asked {
+		if labelInRepoScope(ctx, l) {
+			askedIDs.Add(l.ID)
+		}
+	}
+	var foreign, present, notAsked int64
+	for _, l := range stored {
+		foreign += util.Iif[int64](labelInRepoScope(ctx, l), 0, 1)
+		if askedIDs.Contains(l.ID) {
+			present++
+		} else {
+			notAsked++
+		}
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("issue_labels_after", int64(len(stored))), attribute.Int64("issue_labels_foreign_after", foreign),
+		attribute.Int64("labels_requested_present_after", present), attribute.Int64("labels_after_not_requested", notAsked))
 }

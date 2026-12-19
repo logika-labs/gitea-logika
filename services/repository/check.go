@@ -20,6 +20,9 @@ import (
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/services/audit"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"xorm.io/builder"
 )
 
@@ -146,11 +149,21 @@ func gatherMissingRepoRecords(ctx context.Context) (repo_model.RepositoryList, e
 }
 
 // DeleteMissingRepositories deletes all repository records that lost Git files.
-func DeleteMissingRepositories(ctx context.Context, doer *user_model.User) error {
+func DeleteMissingRepositories(ctx context.Context, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_missing_delete", trace.WithAttributes(attribute.Int64("actor_id", doer.ID)))
+	var found, deleted, failed int
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.Int("repos_missing_found", found), attribute.Int("repos_deleted", deleted), attribute.Int("repos_delete_failed", failed))
+		span.End()
+	}()
 	repos, err := gatherMissingRepoRecords(ctx)
 	if err != nil {
 		return err
 	}
+	found = len(repos)
 
 	if len(repos) == 0 {
 		return nil
@@ -165,10 +178,13 @@ func DeleteMissingRepositories(ctx context.Context, doer *user_model.User) error
 		log.Trace("Deleting %d/%d...", repo.OwnerID, repo.ID)
 		if err := DeleteRepositoryDirectly(ctx, repo.ID); err != nil {
 			log.Error("Failed to DeleteRepository %-v: Error: %v", repo, err)
+			failSpan(span, err)
+			failed++
 			if err2 := system_model.CreateRepositoryNotice("Failed to DeleteRepository (%s) [%d]: Error: %v", repo.FullName(), repo.ID, err); err2 != nil {
 				log.Error("CreateRepositoryNotice: %v", err2)
 			}
 		} else {
+			deleted++
 			audit.RecordAs(ctx, doer, audit_model.RepositoryDelete, repo)
 		}
 	}

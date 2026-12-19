@@ -10,7 +10,10 @@ import (
 
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/log"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type languageResponse []*repo_model.LanguageStat
@@ -66,6 +69,8 @@ func GetLanguages(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "200":
 	//     "$ref": "#/responses/LanguageStatistics"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetLanguages"))
+	defer span.End()
 
 	langs, err := repo_model.GetLanguageStats(ctx, ctx.Repo.Repository)
 	if err != nil {

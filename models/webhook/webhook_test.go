@@ -294,7 +294,7 @@ func TestCleanupHookTaskTable_PerWebhook_DeletesDelivered(t *testing.T) {
 		PayloadVersion: 2,
 	}
 	unittest.AssertNotExistsBean(t, hookTask)
-	_, err := CreateHookTask(t.Context(), hookTask)
+	err := createDeliveredHookTask(t, hookTask)
 	assert.NoError(t, err)
 	unittest.AssertExistsAndLoadBean(t, hookTask)
 
@@ -329,7 +329,7 @@ func TestCleanupHookTaskTable_PerWebhook_LeavesMostRecentTask(t *testing.T) {
 		PayloadVersion: 2,
 	}
 	unittest.AssertNotExistsBean(t, hookTask)
-	_, err := CreateHookTask(t.Context(), hookTask)
+	err := createDeliveredHookTask(t, hookTask)
 	assert.NoError(t, err)
 	unittest.AssertExistsAndLoadBean(t, hookTask)
 
@@ -347,7 +347,7 @@ func TestCleanupHookTaskTable_OlderThan_DeletesDelivered(t *testing.T) {
 		PayloadVersion: 2,
 	}
 	unittest.AssertNotExistsBean(t, hookTask)
-	_, err := CreateHookTask(t.Context(), hookTask)
+	err := createDeliveredHookTask(t, hookTask)
 	assert.NoError(t, err)
 	unittest.AssertExistsAndLoadBean(t, hookTask)
 
@@ -382,10 +382,21 @@ func TestCleanupHookTaskTable_OlderThan_LeavesTaskEarlierThanAgeToDelete(t *test
 		PayloadVersion: 2,
 	}
 	unittest.AssertNotExistsBean(t, hookTask)
-	_, err := CreateHookTask(t.Context(), hookTask)
+	err := createDeliveredHookTask(t, hookTask)
 	assert.NoError(t, err)
 	unittest.AssertExistsAndLoadBean(t, hookTask)
 
 	assert.NoError(t, CleanupHookTaskTable(t.Context(), OlderThan, 168*time.Hour, 0))
 	unittest.AssertExistsAndLoadBean(t, hookTask)
+}
+
+// createDeliveredHookTask seeds delivery history the way production makes it: created undelivered, then claimed.
+func createDeliveredHookTask(t *testing.T, task *HookTask) error {
+	task.IsDelivered = false
+	if _, err := CreateHookTask(t.Context(), task); err != nil {
+		return err
+	}
+	_, err := MarkTaskDelivered(t.Context(), task)
+	task.IsDelivered = true
+	return err
 }

@@ -11,10 +11,23 @@ import (
 	"gitea.dev/modules/log"
 
 	"github.com/42wim/sshsig"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // VerifySSHKey marks a SSH key as verified
-func VerifySSHKey(ctx context.Context, ownerID int64, fingerprint, token, signature string) (string, error) {
+func VerifySSHKey(ctx context.Context, ownerID int64, fingerprint, token, signature string) (_ string, err error) {
+	ctx, span := tracer.Start(ctx, "ssh_key_verify", trace.WithAttributes(
+		attribute.Int64("user_id", ownerID),
+		attribute.Int("signature_length", len(signature)),
+	))
+	var keyID int64
+	defer func() {
+		if err == nil {
+			setStoredPublicKeyAttrs(ctx, span, keyID)
+		}
+		endOutcome(span, keyOutcome(err, "verified"), err)
+	}()
 	return db.WithTx2(ctx, func(ctx context.Context) (string, error) {
 		key := new(PublicKey)
 
@@ -41,6 +54,7 @@ func VerifySSHKey(ctx context.Context, ownerID int64, fingerprint, token, signat
 		if _, err := db.GetEngine(ctx).ID(key.ID).Cols("verified").Update(key); err != nil {
 			return "", err
 		}
+		keyID = key.ID
 
 		return key.Fingerprint, nil
 	})

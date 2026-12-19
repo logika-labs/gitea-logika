@@ -14,8 +14,14 @@ import (
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/terraform")
 
 const LockFile = "terraform.lock"
 
@@ -70,30 +76,59 @@ func SetLock(ctx context.Context, packageID int64, lock *LockInfo) error {
 		return err
 	}
 
-	return updateLock(ctx, packageID, string(jsonBytes), builder.Eq{"value": ""})
+	return updateLock(ctx, "set", packageID, string(jsonBytes), builder.Eq{"value": ""})
 }
 
 // RemoveLock removes the terraform lock for the given package.
 func RemoveLock(ctx context.Context, packageID int64) error {
-	return updateLock(ctx, packageID, "", builder.Neq{"value": ""})
+	return updateLock(ctx, "remove", packageID, "", builder.Neq{"value": ""})
 }
 
-func updateLock(ctx context.Context, refID int64, value string, cond builder.Cond) error {
+func updateLock(ctx context.Context, op string, refID int64, value string, cond builder.Cond) (err error) {
+	var existed, heldBefore bool
+	var rows int64
+	outcome := "failed"
+	ctx, span := tracer.Start(ctx, "terraform_lock_update", trace.WithAttributes(
+		attribute.Int64("package_id", refID),
+		attribute.String("terraform_lock_op", op),
+	))
+	defer func() {
+		span.SetAttributes(
+			attribute.Bool("terraform_lock_property_existed", existed),
+			attribute.Bool("terraform_lock_held_before", heldBefore),
+			attribute.Int64("terraform_lock_rows_affected", rows),
+			attribute.String("outcome", outcome),
+		)
+		if outcome == "failed" {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	pp, ok, err := db.Get[packages_model.PackageProperty](ctx, builder.Eq{"ref_type": packages_model.PropertyTypePackage, "ref_id": refID, "`name`": LockFile})
 	if err != nil {
 		return err
 	}
 	if ok {
+		existed, heldBefore = true, pp.Value != ""
 		n, err := db.GetEngine(ctx).ID(pp.ID).And(cond).Cols("value").Update(&packages_model.PackageProperty{Value: value})
 		if err != nil {
 			return err
 		}
+		rows = n
 		if n == 0 {
+			// the lock was not in the state the operation needs: held when setting, free when removing
+			outcome = "refused_conflict"
 			return errors.New("failed to update lock state")
 		}
 
+		outcome = "updated"
 		return nil
 	}
-	_, err = packages_model.InsertProperty(ctx, packages_model.PropertyTypePackage, refID, LockFile, value)
-	return err
+	if _, err = packages_model.InsertProperty(ctx, packages_model.PropertyTypePackage, refID, LockFile, value); err != nil {
+		return err
+	}
+	rows, outcome = 1, "inserted"
+	return nil
 }

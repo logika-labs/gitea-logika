@@ -14,6 +14,9 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"xorm.io/builder"
 )
 
 // ErrWebAuthnCredentialNotExist represents a "ErrWebAuthnCRedentialNotExist" kind of error.
@@ -67,8 +70,27 @@ func (cred WebAuthnCredential) TableName() string {
 }
 
 // UpdateSignCount will update the database value of SignCount
-func (cred *WebAuthnCredential) UpdateSignCount(ctx context.Context) error {
-	_, err := db.GetEngine(ctx).ID(cred.ID).Cols("sign_count").Update(cred)
+func (cred *WebAuthnCredential) UpdateSignCount(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "webauthn_sign_count_update", trace.WithAttributes(
+		attribute.Int64("webauthn_credential_id", cred.ID),
+		attribute.Int64("user_id", cred.UserID),
+		attribute.Int64("sign_count_requested", int64(cred.SignCount)),
+	))
+	defer func() { endSpan(span, err) }()
+	before, _, err := db.Get[WebAuthnCredential](ctx, builder.Eq{"id": cred.ID})
+	if err != nil {
+		return err
+	}
+	if before != nil {
+		span.SetAttributes(attribute.Int64("sign_count_before", int64(before.SignCount)))
+	}
+	if _, err = db.GetEngine(ctx).ID(cred.ID).Cols("sign_count").Update(cred); err != nil {
+		return err
+	}
+	after, _, err := db.Get[WebAuthnCredential](ctx, builder.Eq{"id": cred.ID})
+	if after != nil {
+		span.SetAttributes(attribute.Int64("sign_count_after", int64(after.SignCount)))
+	}
 	return err
 }
 
@@ -189,14 +211,48 @@ func CreateCredential(ctx context.Context, userID int64, name string, cred *weba
 		CloneWarning:    false,
 	}
 
-	if err := db.Insert(ctx, c); err != nil {
+	ctx, span := tracer.Start(ctx, "webauthn_credential_create", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.Int64("webauthn_credential_id_length", int64(len(cred.ID))),
+	))
+	var err error
+	defer func() { endSpan(span, err) }()
+	if err = db.Insert(ctx, c); err != nil {
 		return nil, err
+	}
+	stored, _, err := db.Get[WebAuthnCredential](ctx, builder.Eq{"id": c.ID})
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(attribute.Int64("webauthn_credential_id", c.ID))
+	if stored != nil {
+		span.SetAttributes(attribute.Int64("webauthn_credential_owner_id", stored.UserID))
 	}
 	return c, nil
 }
 
 // DeleteCredential will delete WebAuthnCredential
-func DeleteCredential(ctx context.Context, id, userID int64) (bool, error) {
+func DeleteCredential(ctx context.Context, id, userID int64) (_ bool, err error) {
+	ctx, span := tracer.Start(ctx, "webauthn_credential_delete", trace.WithAttributes(
+		attribute.Int64("webauthn_credential_id", id),
+		attribute.Int64("user_id", userID),
+	))
+	defer func() { endSpan(span, err) }()
+	before, _, err := db.Get[WebAuthnCredential](ctx, builder.Eq{"id": id})
+	if err != nil {
+		return false, err
+	}
+	if before != nil {
+		span.SetAttributes(attribute.Int64("webauthn_credential_owner_id", before.UserID))
+	}
 	had, err := db.GetEngine(ctx).ID(id).Where("user_id = ?", userID).Delete(&WebAuthnCredential{})
+	if err != nil {
+		return false, err
+	}
+	left, err := db.GetEngine(ctx).ID(id).Count(&WebAuthnCredential{})
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", had),
+		attribute.Int64("webauthn_rows_left", left),
+	)
 	return had > 0, err
 }

@@ -37,9 +37,16 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/xorm/names"
 )
+
+var tracer = otel.Tracer("gitea.dev/modelmigration")
 
 const minDBVersion = 70 // Gitea 1.5.3
 
@@ -471,25 +478,46 @@ func ExpectedDBVersion() int64 {
 	return calcDBVersion(prepareMigrationTasks())
 }
 
+// ErrDBNotCurrent is the database's schema state refusing the work: the operator must migrate it first
+var ErrDBNotCurrent = errors.New("database schema is not at this release's version")
+
 // EnsureUpToDate will check if the db is at the correct version
-func EnsureUpToDate(ctx context.Context, x base.EngineMigration) error {
+func EnsureUpToDate(ctx context.Context, x base.EngineMigration) (err error) {
+	expectedDB := ExpectedDBVersion()
+	_, span := tracer.Start(ctx, "db_version_check", trace.WithAttributes(
+		attribute.Int64("db_version_expected", expectedDB),
+		attribute.Int64("db_version_min", minDBVersion),
+	))
+	outcome := "up_to_date"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	currentDB, err := GetCurrentDBVersion(x)
 	if err != nil {
+		outcome = "failed"
 		return err
 	}
+	span.SetAttributes(attribute.Int64("db_version_found", currentDB))
 
 	if currentDB < 0 {
-		return errors.New("database has not been initialized")
+		outcome = "not_initialized"
+		return util.ErrorWrap(ErrDBNotCurrent, "database has not been initialized")
 	}
 
 	if minDBVersion > currentDB {
-		return fmt.Errorf("DB version %d (<= %d) is too old for auto-migration. Upgrade to Gitea 1.6.4 first then upgrade to this version", currentDB, minDBVersion)
+		outcome = "too_old"
+		return util.ErrorWrap(ErrDBNotCurrent, "DB version %d (<= %d) is too old for auto-migration. Upgrade to Gitea 1.6.4 first then upgrade to this version", currentDB, minDBVersion)
 	}
 
-	expectedDB := ExpectedDBVersion()
-
 	if currentDB != expectedDB {
-		return fmt.Errorf(`current database version %d is not equal to the expected version %d. Please run "gitea [--config /path/to/app.ini] migrate" to update the database version`, currentDB, expectedDB)
+		outcome = "version_mismatch"
+		return util.ErrorWrap(ErrDBNotCurrent, `current database version %d is not equal to the expected version %d. Please run "gitea [--config /path/to/app.ini] migrate" to update the database version`, currentDB, expectedDB)
 	}
 
 	return nil
@@ -504,9 +532,38 @@ func migrationIDNumberToDBVersion(idNumber int64) int64 {
 }
 
 // Migrate database to current version
-func Migrate(ctx context.Context, x base.EngineMigration) error {
+func Migrate(ctx context.Context, x base.EngineMigration) (err error) {
 	migrations := prepareMigrationTasks()
 	maxDBVer := calcDBVersion(migrations)
+
+	ctx, span := tracer.Start(ctx, "db_migrate", trace.WithAttributes(
+		attribute.Int64("db_version_expected", maxDBVer),
+		attribute.Int64("db_version_min", minDBVersion),
+	))
+	outcome := "done"
+	var applied int64
+	ended := false
+	endMigrateSpan := func(version int64) {
+		if ended {
+			return
+		}
+		ended = true
+		if err != nil {
+			outcome = "failed"
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("db_version_after", version),
+			attribute.Int64("migrations_applied", applied),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}
+	currentVersion := &Version{ID: 1}
+	defer func() { endMigrateSpan(currentVersion.Version) }()
 
 	// Set a new clean the default mapper to GonicMapper as that is the default for Gitea.
 	x.SetMapper(names.GonicMapper{})
@@ -514,16 +571,20 @@ func Migrate(ctx context.Context, x base.EngineMigration) error {
 		return fmt.Errorf("sync: %w", err)
 	}
 
-	currentVersion := &Version{ID: 1}
 	has, err := x.Get(currentVersion)
 	if err != nil {
+		outcome = "failed"
 		return fmt.Errorf("get: %w", err)
-	} else if !has {
+	}
+	span.SetAttributes(attribute.Bool("db_fresh_install", !has), attribute.Int64("db_version_before", currentVersion.Version))
+	if !has {
 		// If the version record does not exist, it is a fresh installation, and we can skip all migrations.
 		// XORM model framework will create all tables when initializing.
+		outcome = "fresh_install"
 		currentVersion.ID = 0
 		currentVersion.Version = maxDBVer
 		if _, err = x.Insert(currentVersion); err != nil {
+			outcome = "failed"
 			return fmt.Errorf("insert: %w", err)
 		}
 	}
@@ -531,6 +592,8 @@ func Migrate(ctx context.Context, x base.EngineMigration) error {
 	curDBVer := currentVersion.Version
 	// Outdated Gitea database version is not supported
 	if curDBVer < minDBVersion {
+		outcome = "refused_too_old"
+		endMigrateSpan(curDBVer)
 		log.Fatal(`Gitea no longer supports auto-migration from your previously installed version.
 Please try upgrading to a lower version first (suggested v1.6.4), then upgrade to this version.`)
 		return nil
@@ -538,6 +601,8 @@ Please try upgrading to a lower version first (suggested v1.6.4), then upgrade t
 
 	// Downgrading Gitea's database version not supported
 	if maxDBVer < curDBVer {
+		outcome = "refused_newer_db"
+		endMigrateSpan(curDBVer)
 		msg := fmt.Sprintf("Your database (migration version: %d) is for a newer Gitea, you can not use the newer database for this old Gitea release (%d).", curDBVer, maxDBVer)
 		msg += "\nGitea will exit to keep your database safe and unchanged. Please use the correct Gitea release, do not change the migration version manually (incorrect manual operation may lose data)."
 		if !setting.IsProd {
@@ -549,21 +614,40 @@ Please try upgrading to a lower version first (suggested v1.6.4), then upgrade t
 
 	// Some migration tasks depend on the git command
 	if err = git.InitSimple(); err != nil {
+		outcome = "failed"
 		return err
 	}
 
 	// Migrate
-	for _, m := range getPendingMigrations(curDBVer, migrations) {
+	pending := getPendingMigrations(curDBVer, migrations)
+	span.SetAttributes(attribute.Int64("migrations_pending", int64(len(pending))))
+	for _, m := range pending {
 		log.Info("Migration[%d]: %s", m.idNumber, m.description)
 		// Reset the mapper between each migration - migrations are not supposed to depend on each other
 		x.SetMapper(names.GonicMapper{})
-		if err = m.Migrate(ctx, x); err != nil {
+		if err = runMigrationStep(ctx, m, x); err != nil {
+			outcome = "failed"
 			return fmt.Errorf("migration[%d]: %s failed: %w", m.idNumber, m.description, err)
 		}
 		currentVersion.Version = migrationIDNumberToDBVersion(m.idNumber)
 		if _, err = x.ID(1).Update(currentVersion); err != nil {
+			outcome = "failed"
 			return err
 		}
+		applied++
 	}
 	return nil
+}
+
+// runMigrationStep runs one migration as its own step, so a failure names the migration it happened in
+func runMigrationStep(ctx context.Context, m *migration, x base.EngineMigration) (err error) {
+	ctx, span := tracer.Start(ctx, "db_migrate.step", trace.WithAttributes(attribute.Int64("migration_id", m.idNumber)))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	return m.Migrate(ctx, x)
 }

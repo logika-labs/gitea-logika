@@ -5,6 +5,7 @@ package activities
 
 import (
 	"context"
+	"slices"
 
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
@@ -16,6 +17,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -70,7 +73,40 @@ func (opts FindNotificationOptions) ToOrders() string {
 // for each watcher, or updates it if already exists
 // receiverID > 0 just send to receiver, else send to all watcher
 // Returns the set of user IDs whose notification rows were created or updated.
-func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, notificationAuthorID, receiverID int64) ([]int64, error) {
+func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, notificationAuthorID, receiverID int64) (notifiedIDs []int64, err error) {
+	ctx, span := tracer.Start(ctx, "notification_issue_fanout", trace.WithAttributes(
+		attribute.Int64("issue_id", issueID),
+		attribute.Int64("comment_id", commentID),
+		attribute.Int64("actor_id", notificationAuthorID),
+		attribute.Int64("notification_receiver_id", receiverID),
+	))
+	var candidates, skippedGone, skippedBot, skippedNoAccess int
+	var ignorers []int64
+	defer func() {
+		var notifiedAuthor, notifiedMuted int
+		for _, id := range notifiedIDs {
+			if id == notificationAuthorID {
+				notifiedAuthor++
+			}
+			if slices.Contains(ignorers, id) {
+				notifiedMuted++
+			}
+		}
+		if err != nil {
+			endSpan(span, err, "done")
+			return
+		}
+		span.SetAttributes(
+			attribute.Int("notification_candidates", candidates),
+			attribute.Int("notification_recipients", len(notifiedIDs)),
+			attribute.Int("notification_skipped_user_gone", skippedGone),
+			attribute.Int("notification_skipped_bot", skippedBot),
+			attribute.Int("notification_skipped_no_access", skippedNoAccess),
+			attribute.Int("notification_recipients_author", notifiedAuthor),
+			attribute.Int("notification_recipients_muted", notifiedMuted),
+		)
+		endSpan(span, err, "done")
+	}()
 	// init
 	var toNotify container.Set[int64]
 	notifications, err := db.Find[Notification](ctx, FindNotificationOptions{
@@ -134,10 +170,11 @@ func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, n
 	}
 
 	// muting the repository outranks every other source, including mentions
-	ignorers, err := repo_model.GetRepoIgnorersIDs(ctx, issue.RepoID)
+	ignorers, err = repo_model.GetRepoIgnorersIDs(ctx, issue.RepoID)
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int64("repo_id", issue.RepoID), attribute.Bool("issue_is_pull", issue.IsPull))
 	for _, id := range ignorers {
 		toNotify.Remove(id)
 	}
@@ -147,24 +184,29 @@ func CreateOrUpdateIssueNotifications(ctx context.Context, issueID, commentID, n
 	}
 
 	// notify
-	notifiedIDs := make([]int64, 0, len(toNotify))
+	notifiedIDs = make([]int64, 0, len(toNotify))
+	candidates = len(toNotify)
 	for userID := range toNotify {
 		issue.Repo.Units = nil
 		user, err := user_model.GetUserByID(ctx, userID)
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
+				skippedGone++
 				continue
 			}
 
 			return nil, err
 		}
 		if user.IsTypeBot() {
+			skippedBot++
 			continue
 		}
 		if issue.IsPull && !access_model.CheckRepoUnitUser(ctx, issue.Repo, user, unit.TypePullRequests) {
+			skippedNoAccess++
 			continue
 		}
 		if !issue.IsPull && !access_model.CheckRepoUnitUser(ctx, issue.Repo, user, unit.TypeIssues) {
+			skippedNoAccess++
 			continue
 		}
 

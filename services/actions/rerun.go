@@ -5,6 +5,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -19,6 +20,8 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -50,7 +53,46 @@ func GetFailedJobsForRerun(allJobs []*actions_model.ActionRunJob) []*actions_mod
 //
 // Fast validations that can catch failures early (workflow disabled, run not done, etc.) are therefore
 // pushed into validateRerun so we rarely enter createOriginalAttemptForLegacyRun only to fail afterwards.
-func RerunWorkflowRunJobs(ctx context.Context, repo *repo_model.Repository, run *actions_model.ActionRun, triggerUser *user_model.User, jobsToRerun []*actions_model.ActionRunJob) (*actions_model.ActionRunAttempt, error) {
+func RerunWorkflowRunJobs(ctx context.Context, repo *repo_model.Repository, run *actions_model.ActionRun, triggerUser *user_model.User, jobsToRerun []*actions_model.ActionRunJob) (attempt *actions_model.ActionRunAttempt, err error) {
+	foreignJobs := 0
+	for _, job := range jobsToRerun {
+		if job.RunID != run.ID {
+			foreignJobs++
+		}
+	}
+	ctx, span := tracer.Start(ctx, "actions_run_rerun", trace.WithAttributes(
+		attribute.Int64("run_id", run.ID),
+		attribute.Int64("run_repo_id", run.RepoID),
+		attribute.String("run_status_before", run.Status.String()),
+		attribute.Int64("jobs_requested", int64(len(jobsToRerun))),
+		attribute.Int64("jobs_foreign", int64(foreignJobs)),
+		attribute.Int64("max_rerun_attempts", setting.Actions.MaxRerunAttempts),
+	))
+	if repo != nil {
+		span.SetAttributes(attribute.Int64("repo_id", repo.ID))
+	}
+	if triggerUser != nil {
+		span.SetAttributes(attribute.Int64("actor_id", triggerUser.ID))
+	}
+	defer func() {
+		switch {
+		case err == nil:
+			span.SetAttributes(attribute.Int64("run_attempt_after", attempt.Attempt))
+			finishSpan(span, nil, "rerun")
+		case errors.Is(err, util.ErrInvalidArgument):
+			finishSpan(span, nil, "refused_invalid")
+		default:
+			finishSpan(span, err, "failed")
+		}
+	}()
+	attemptBefore := int64(1) // a legacy run has only its implicit first attempt
+	if run.LatestAttemptID > 0 {
+		if latest, has, err := run.GetLatestAttempt(ctx); err == nil && has {
+			attemptBefore = latest.Attempt
+		}
+	}
+	span.SetAttributes(attribute.Int64("run_attempt_before", attemptBefore))
+
 	if err := validateRerun(ctx, run, repo, triggerUser, jobsToRerun); err != nil {
 		return nil, err
 	}

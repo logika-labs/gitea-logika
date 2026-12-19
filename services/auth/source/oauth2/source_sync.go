@@ -11,17 +11,45 @@ import (
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/util"
 
 	"github.com/markbates/goth"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
 )
 
+var tracer = otel.Tracer("gitea.dev/services/auth/source/oauth2")
+
 // Sync causes this OAuth2 source to synchronize its users with the db.
-func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
+func (source *Source) Sync(ctx context.Context, updateExisting bool) (err error) {
 	log.Trace("Doing: SyncExternalUsers[%s] %d", source.AuthSource.Name, source.AuthSource.ID)
+
+	ctx, span := tracer.Start(ctx, "oauth2_source_sync", trace.WithAttributes(
+		attribute.Int64("auth_source_id", source.AuthSource.ID),
+		attribute.Bool("update_existing", updateExisting),
+	))
+	outcome := "failed"
+	var refreshed, disabled, disabledWithoutUser int
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("external_users_refreshed", int64(refreshed)),
+			attribute.Int64("external_users_disabled", int64(disabled)),
+			attribute.Int64("external_logins_revoked_without_user", int64(disabledWithoutUser)),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	if !updateExisting {
 		log.Info("SyncExternalUsers[%s] not running since updateExisting is false", source.AuthSource.Name)
+		outcome = "skipped_not_updating_existing"
 		return nil
 	}
 
@@ -32,6 +60,7 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 
 	if !provider.RefreshTokenAvailable() {
 		log.Trace("SyncExternalUsers[%s] provider doesn't support refresh tokens, can't synchronize", source.AuthSource.Name)
+		outcome = "skipped_no_refresh_tokens"
 		return nil
 	}
 
@@ -40,12 +69,25 @@ func (source *Source) Sync(ctx context.Context, updateExisting bool) error {
 		Expired:         true,
 		LoginSourceID:   source.AuthSource.ID,
 	}
-	return db.IterateByColumn(ctx, "external_id", opts.ToConds(), func(ctx context.Context, u *user_model.ExternalLoginUser) error {
-		return source.refresh(ctx, provider, u)
+	err = db.IterateByColumn(ctx, "external_id", opts.ToConds(), func(ctx context.Context, u *user_model.ExternalLoginUser) error {
+		result, err := source.refresh(ctx, provider, u)
+		switch result {
+		case "refreshed":
+			refreshed++
+		case "disabled":
+			disabled++
+		case "revoked_without_user":
+			disabledWithoutUser++
+		}
+		return err
 	})
+	if err == nil {
+		outcome = "done"
+	}
+	return err
 }
 
-func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *user_model.ExternalLoginUser) error {
+func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *user_model.ExternalLoginUser) (result string, _ error) {
 	log.Trace("Syncing login_source_id=%d external_id=%s expiration=%s", u.LoginSourceID, u.ExternalID, u.ExpiresAt)
 
 	shouldDisable := false
@@ -56,13 +98,13 @@ func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *us
 			// this signals that the token is not valid and the user should be disabled
 			shouldDisable = true
 		} else {
-			return err
+			return "", err
 		}
 	}
 
 	user, hasUser, err := user_model.GetIndividualUserByLoginSource(ctx, auth.OAuth2, u.LoginSourceID, u.ExternalID)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	// If the grant is no longer valid, disable the user and
@@ -70,7 +112,8 @@ func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *us
 	// recognizes them as a valid user, they will be able to login
 	// via their provider and reactivate their account.
 	if shouldDisable {
-		return db.WithTx(ctx, func(ctx context.Context) error {
+		result = util.Iif(hasUser, "disabled", "revoked_without_user")
+		return result, db.WithTx(ctx, func(ctx context.Context) error {
 			if hasUser {
 				log.Info("SyncExternalUsers[%s] disabling user %d", source.AuthSource.Name, user.ID)
 				user.IsActive = false
@@ -101,5 +144,5 @@ func (source *Source) refresh(ctx context.Context, provider goth.Provider, u *us
 
 	err = user_model.UpdateExternalUserByExternalID(ctx, u)
 
-	return err
+	return "refreshed", err
 }

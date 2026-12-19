@@ -5,7 +5,10 @@ package user
 
 import (
 	"gitea.dev/routers/api/v1/shared"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func ListBlocks(ctx *context.APIContext) {
@@ -26,6 +29,8 @@ func ListBlocks(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/UserList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.ListBlocks"))
+	defer span.End()
 
 	shared.ListBlocks(ctx, ctx.Doer)
 }
@@ -45,6 +50,8 @@ func CheckUserBlock(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.CheckUserBlock"))
+	defer span.End()
 
 	shared.CheckUserBlock(ctx, ctx.Doer)
 }
@@ -70,6 +77,8 @@ func BlockUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_user_block_user")
+	defer span.End()
 
 	shared.BlockUser(ctx, ctx.Doer)
 }
@@ -91,6 +100,8 @@ func UnblockUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_user_unblock_user")
+	defer span.End()
 
 	shared.UnblockUser(ctx, ctx.Doer, ctx.Doer)
 }

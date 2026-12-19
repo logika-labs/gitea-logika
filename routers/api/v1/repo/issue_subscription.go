@@ -13,6 +13,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // AddIssueSubscription Subscribe user to issue
@@ -55,6 +57,8 @@ func AddIssueSubscription(ctx *context.APIContext) {
 	//     description: User can only subscribe itself if he is no admin
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_add_issue_subscription")
+	defer span.End()
 
 	setIssueSubscription(ctx, true)
 }
@@ -99,6 +103,8 @@ func DelIssueSubscription(ctx *context.APIContext) {
 	//     description: User can only subscribe itself if he is no admin
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_del_issue_subscription")
+	defer span.End()
 
 	setIssueSubscription(ctx, false)
 }
@@ -120,8 +126,10 @@ func setIssueSubscription(ctx *context.APIContext, watch bool) {
 		return
 	}
 
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("user_id", user.ID), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin), attribute.Bool("watch_requested", watch))
 	// only admin and user for itself can change subscription
 	if user.ID != ctx.Doer.ID && !ctx.Doer.IsAdmin {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_self_or_admin")
 		ctx.APIError(http.StatusForbidden, fmt.Sprintf("%s is not permitted to change subscriptions for %s", ctx.Doer.Name, user.Name))
 		return
 	}
@@ -131,9 +139,11 @@ func setIssueSubscription(ctx *context.APIContext, watch bool) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("issue_watching_before", current))
 
 	// If watch state won't change
 	if current == watch {
+		utils.CurrentAPISpan(ctx).Outcome("skipped_unchanged")
 		ctx.Status(http.StatusOK)
 		return
 	}
@@ -142,6 +152,11 @@ func setIssueSubscription(ctx *context.APIContext, watch bool) {
 	if err := issues_model.CreateOrUpdateIssueWatch(ctx, user.ID, issue.ID, watch); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if after, err := issues_model.CheckIssueWatch(ctx, user, issue); err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+	} else {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Bool("issue_watching_after", after))
 	}
 
 	ctx.Status(http.StatusCreated)
@@ -178,6 +193,8 @@ func CheckIssueSubscription(ctx *context.APIContext) {
 	//     "$ref": "#/responses/WatchInfo"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.CheckIssueSubscription"))
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {
@@ -238,6 +255,8 @@ func GetIssueSubscribers(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetIssueSubscribers"))
+	defer span.End()
 
 	issue := getRepoIssueByIndexForDoer(ctx, ctx.PathParamInt64("index"))
 	if issue == nil {

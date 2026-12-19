@@ -46,6 +46,7 @@ func innerToRepo(ctx context.Context, repo *repo_model.Repository, permissionInR
 	if !isParent {
 		err := repo.GetBaseRepo(ctx)
 		if err != nil {
+			log.Error("innerToRepo GetBaseRepo[%d]: %v", repo.ID, err)
 			return nil
 		}
 		if repo.BaseRepo != nil {
@@ -140,6 +141,7 @@ func innerToRepo(ctx context.Context, repo *repo_model.Repository, permissionInR
 	hasActions := repo.UnitEnabled(ctx, unit_model.TypeActions)
 
 	if err := repo.LoadOwner(ctx); err != nil {
+		log.Error("innerToRepo LoadOwner[%d]: %v", repo.ID, err)
 		return nil
 	}
 
@@ -187,6 +189,7 @@ func innerToRepo(ctx context.Context, repo *repo_model.Repository, permissionInR
 
 	repoLicenses, err := repo_model.GetRepoLicenses(ctx, repo)
 	if err != nil {
+		log.Error("innerToRepo GetRepoLicenses[%d]: %v", repo.ID, err)
 		return nil
 	}
 

@@ -21,6 +21,9 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // TrustedCmdArgs returns the trusted arguments for git command.
@@ -68,6 +71,9 @@ type Command struct {
 	cmdStderr io.Writer
 
 	cmdManagedStderr *bytes.Buffer
+
+	otelSpan    trace.Span
+	pipelineErr error
 }
 
 func logArgSanitize(arg string) string {
@@ -417,6 +423,16 @@ func (c *Command) Start(ctx context.Context) (retErr error) {
 		}
 	}()
 
+	_, c.otelSpan = tracer.Start(ctx, "git_command", trace.WithAttributes(
+		attribute.String("git_subcommand", c.subcommand()),
+		attribute.Int64("git_timeout_ms", c.cmdTimeout.Milliseconds()),
+	))
+	defer func() {
+		if retErr != nil {
+			c.endOtelSpan(startOutcome(len(c.preErrors) != 0, retErr), retErr)
+		}
+	}()
+
 	if len(c.preErrors) != 0 {
 		// In most cases, such error shouldn't happen. If it happens, log it as error level with more details
 		err := errors.Join(c.preErrors...)
@@ -483,16 +499,18 @@ func (c *Command) discardPipeReaders(files []*os.File) {
 	}
 }
 
-func (c *Command) Wait() error {
+func (c *Command) Wait() (retErr error) {
 	defer func() {
 		// The reader in another goroutine might be still reading the stdout, so we shouldn't close the pipes here
 		// MakeStdoutPipe returns a closer function to force callers to close the pipe correctly
 		// Here we only need to mark the command as finished
 		c.cmdFinished()
+		c.endOtelSpan(c.waitOutcome(retErr), retErr)
 	}()
 
 	if c.pipelineFunc != nil {
 		errPipeline := c.pipelineFunc(&cmdContext{Context: c.cmdCtx, cmd: c})
+		c.pipelineErr = errPipeline
 
 		if context.Cause(c.cmdCtx) == nil {
 			// if the context is not canceled explicitly, we need to discard the unread data,

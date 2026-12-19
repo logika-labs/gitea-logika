@@ -7,13 +7,18 @@ import (
 	"net/http"
 	"strings"
 
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	"gitea.dev/services/repository/files"
 )
 
 func NewDiffPatch(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "editor_patch", unit.TypeCode)
+	defer span.End()
+
 	prepareEditorPage(ctx, "_diffpatch")
 	if ctx.Written() {
 		return
@@ -26,6 +31,9 @@ func NewDiffPatch(ctx *context.Context) {
 
 // NewDiffPatchPost response for sending patch page
 func NewDiffPatchPost(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "file_patch")
+	defer span.End()
+
 	parsed := prepareEditorCommitSubmittedForm[*forms.EditRepoFileForm](ctx)
 	if ctx.Written() {
 		return

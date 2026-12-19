@@ -5,6 +5,7 @@ package user
 
 import (
 	stdCtx "context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -23,10 +24,13 @@ import (
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	issue_service "gitea.dev/services/issue"
 	"gitea.dev/services/notifications"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -49,6 +53,8 @@ func Notifications(ctx *context.Context) {
 }
 
 func prepareUserNotificationsData(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_notifications_list", attribute.Int64("actor_id", ctx.Doer.ID))
+	defer op.End()
 	pageType := ctx.FormString("type", ctx.FormString("q")) // "q" is the legacy query parameter for "page type"
 	page := max(1, ctx.FormInt("page"))
 	perPage := util.IfZero(ctx.FormInt("perPage"), 20) // this value is never used or exposed ....
@@ -59,6 +65,7 @@ func prepareUserNotificationsData(ctx *context.Context) {
 		Status: []activities_model.NotificationStatus{queryStatus},
 	})
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("ErrGetNotificationCount", err)
 		return
 	}
@@ -71,6 +78,7 @@ func prepareUserNotificationsData(ctx *context.Context) {
 	}
 
 	statuses := []activities_model.NotificationStatus{queryStatus, activities_model.NotificationStatusPinned}
+	op.SetWebAttrs(attribute.String("notification_page_type", pageType), attribute.StringSlice("notification_statuses", notificationStatusNames(statuses)))
 	nls, err := db.Find[activities_model.Notification](ctx, activities_model.FindNotificationOptions{
 		ListOptions: db.ListOptions{
 			PageSize: perPage,
@@ -80,9 +88,11 @@ func prepareUserNotificationsData(ctx *context.Context) {
 		Status: statuses,
 	})
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("db.Find[activities_model.Notification]", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("notifications_loaded", int64(len(nls))))
 
 	notifications := activities_model.NotificationList(nls)
 
@@ -90,29 +100,36 @@ func prepareUserNotificationsData(ctx *context.Context) {
 
 	repos, failures, err := notifications.LoadRepos(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("LoadRepos", err)
 		return
 	}
 	notifications = notifications.Without(failures)
 	if err := repos.LoadAttributes(ctx); err != nil {
+		op.Fail(err)
 		ctx.ServerError("LoadAttributes", err)
 		return
 	}
 	failCount += len(failures)
 	notifications, failures, err = filterNotificationsByRepoAccess(ctx, ctx.Doer, notifications)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("filterNotificationsByRepoAccess", err)
 		return
 	}
+	hidden := len(failures)
+	op.SetWebAttrs(attribute.Int64("notifications_hidden_no_access", int64(hidden)))
 	failCount += len(failures)
 
 	failures, err = notifications.LoadIssues(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("LoadIssues", err)
 		return
 	}
 
 	if err = notifications.LoadIssuePullRequests(ctx); err != nil {
+		op.Fail(err)
 		ctx.ServerError("LoadIssuePullRequests", err)
 		return
 	}
@@ -122,11 +139,17 @@ func prepareUserNotificationsData(ctx *context.Context) {
 
 	failures, err = notifications.LoadComments(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("LoadComments", err)
 		return
 	}
 	notifications = notifications.Without(failures)
 	failCount += len(failures)
+	op.SetWebAttrs(attribute.Int64("notifications_dropped_missing_parts", int64(failCount-hidden)), attribute.Int64("notifications_listed", int64(len(notifications))))
+	op.Outcome("shown")
+	if failCount > hidden {
+		op.Error(fmt.Errorf("%d notifications dropped for missing parts", failCount-hidden))
+	}
 
 	if failCount > 0 {
 		ctx.Flash.Error(fmt.Sprintf("ERROR: %d notifications were removed due to missing parts - check the logs", failCount))
@@ -182,11 +205,26 @@ func NotificationStatusPost(ctx *context.Context) {
 	default:
 		return // ignore user's invalid input
 	}
-	if _, err := notifications.SetNotificationStatus(ctx, notificationID, ctx.Doer, newStatus); err != nil {
+	op := webop.StartWebOp(ctx, "web_user_write",
+		attribute.String("user_web_action", ctx.FormString("notification_action")),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("notification_id", notificationID))
+	n, err := notifications.SetNotificationStatus(ctx, notificationID, ctx.Doer, newStatus)
+	if err != nil {
+		if errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrPermissionDenied) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.ServerError("SetNotificationStatus", err)
 		return
 	}
 
+	op.SetWebAttrs(attribute.Int64("notification_user_id", n.UserID), attribute.Int64("notification_status_code_requested", int64(newStatus)), attribute.Int64("notification_status_code_after", int64(n.Status)))
+	op.Outcome("done")
 	prepareUserNotificationsData(ctx)
 	if ctx.Written() {
 		return
@@ -196,25 +234,84 @@ func NotificationStatusPost(ctx *context.Context) {
 
 // NotificationPurgePost is a route for 'purging' the list of notifications - marking all unread as read
 func NotificationPurgePost(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_user_write",
+		attribute.String("user_web_action", "notification_purge_all"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	if err := notifications.MarkAllRead(ctx, ctx.Doer); err != nil {
+		op.Fail(err)
 		ctx.ServerError("MarkAllRead", err)
 		return
 	}
+	if n, err := unreadCount(ctx); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Int64("notifications_unread_after", n))
+	}
+	op.Outcome("done")
 	ctx.JSONRedirect(setting.AppSubURL + "/notifications")
+}
+
+func notificationStatusNames(statuses []activities_model.NotificationStatus) []string {
+	names := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		switch st {
+		case activities_model.NotificationStatusUnread:
+			names = append(names, "unread")
+		case activities_model.NotificationStatusRead:
+			names = append(names, "read")
+		case activities_model.NotificationStatusPinned:
+			names = append(names, "pinned")
+		}
+	}
+	return names
+}
+
+// unreadCount counts the actor's unread notifications apart from the change.
+func unreadCount(ctx *context.Context) (int64, error) {
+	return db.Count[activities_model.Notification](ctx, activities_model.FindNotificationOptions{
+		UserID: ctx.Doer.ID,
+		Status: []activities_model.NotificationStatus{activities_model.NotificationStatusUnread},
+	})
 }
 
 // NotificationPurgePagePost is a route for marking only the notifications on the current page as read
 func NotificationPurgePagePost(ctx *context.Context) {
-	nl, err := activities_model.GetNotificationsByIDs(ctx, ctx.FormStringInt64s("ids"), ctx.Doer.ID)
+	ids := ctx.FormStringInt64s("ids")
+	op := webop.StartWebOp(ctx, "web_user_write",
+		attribute.String("user_web_action", "notification_purge_page"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("notifications_requested", int64(len(ids))),
+	)
+	defer op.End()
+	nl, err := activities_model.GetNotificationsByIDs(ctx, ids, ctx.Doer.ID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetNotificationsByIDs", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("notifications_found", int64(len(nl))))
 	_, err = notifications.SetManyNotificationStatuses(ctx, nl, ctx.Doer, activities_model.NotificationStatusRead)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("SetManyNotificationStatuses", err)
 		return
 	}
+	if after, err := activities_model.GetNotificationsByIDs(ctx, ids, ctx.Doer.ID); err != nil {
+		op.Error(err)
+	} else {
+		var notRead int64
+		for _, n := range after {
+			if n.Status != activities_model.NotificationStatusRead {
+				notRead++
+			}
+		}
+		op.SetWebAttrs(attribute.Int64("notifications_not_read_after", notRead))
+	}
+	op.Outcome("done")
 	ctx.JSONRedirect("")
 }
 

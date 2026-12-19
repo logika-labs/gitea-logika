@@ -16,6 +16,8 @@ import (
 	"gitea.dev/modules/session"
 	"gitea.dev/modules/setting"
 	"gitea.dev/services/audit"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Ensure the struct implements the interface.
@@ -52,7 +54,7 @@ func (r *ReverseProxy) Name() string {
 // If a username is available in the "setting.ReverseProxyAuthUser" header an existing
 // user object is returned (populated with username or email found in header).
 // Returns nil if header is empty.
-func (r *ReverseProxy) getUserFromAuthUser(req *http.Request) (*user_model.User, error) {
+func (r *ReverseProxy) getUserFromAuthUser(req *http.Request, store DataStore) (*user_model.User, error) {
 	username := r.getUserName(req)
 	if len(username) == 0 {
 		return nil, nil //nolint:nilnil // the auth method is not applicable
@@ -62,10 +64,15 @@ func (r *ReverseProxy) getUserFromAuthUser(req *http.Request) (*user_model.User,
 	user, err := user_model.GetUserByName(req.Context(), username)
 	if err != nil {
 		if !user_model.IsErrUserNotExist(err) || !r.isAutoRegisterAllowed() {
-			log.Error("GetUserByName: %v", err)
+			if !user_model.IsErrUserNotExist(err) {
+				log.Error("GetUserByName: %v", err)
+			} else {
+				noteAuth(store, attribute.String("auth_refusal", "proxy_user_not_found"), attribute.Bool("proxy_auto_register", false))
+			}
 			return nil, err
 		}
 		user = r.newUser(req)
+		noteAuth(store, attribute.Bool("proxy_auto_register", true), attribute.Bool("user_created", user != nil))
 	}
 	return user, nil
 }
@@ -108,14 +115,22 @@ func (r *ReverseProxy) getUserFromAuthEmail(req *http.Request) *user_model.User 
 // and failing that it will attempt to load it based on the email (see docs for getUserFromAuthEmail).
 // Returns nil if the headers are empty or the user is not found.
 func (r *ReverseProxy) Verify(req *http.Request, w http.ResponseWriter, store DataStore, sess SessionStore) (*user_model.User, error) {
-	user, err := r.getUserFromAuthUser(req)
+	user, err := r.getUserFromAuthUser(req, store)
 	if err != nil {
 		return nil, err
 	}
 	if user == nil {
 		user = r.getUserFromAuthEmail(req)
+		if user != nil {
+			noteAuth(store, attribute.String("proxy_matched_by", "email"))
+		}
+	} else {
+		noteAuth(store, attribute.String("proxy_matched_by", "username"))
 	}
 	if user == nil || !user.IsIndividual() {
+		if user != nil {
+			noteAuth(store, attribute.String("auth_refusal", "user_not_individual"))
+		}
 		return nil, nil //nolint:nilnil // the auth method is not applicable
 	}
 
@@ -126,6 +141,7 @@ func (r *ReverseProxy) Verify(req *http.Request, w http.ResponseWriter, store Da
 		}
 	}
 	store.GetData()["IsReverseProxy"] = true
+	noteAuth(store, attribute.String("credential_kind", "reverse_proxy"))
 
 	log.Trace("ReverseProxy Authorization: Logged in user %-v", user)
 	return user, nil

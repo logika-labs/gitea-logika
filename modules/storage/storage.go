@@ -216,6 +216,10 @@ func Init() error {
 
 // NewStorage takes a storage type and some config and returns an ObjectStorage or an error
 func NewStorage(typStr Type, cfg *setting.Storage) (ObjectStorage, error) {
+	return newNamedStorage("other", typStr, cfg)
+}
+
+func newNamedStorage(name string, typStr Type, cfg *setting.Storage) (ObjectStorage, error) {
 	if len(typStr) == 0 {
 		typStr = setting.LocalStorageType
 	}
@@ -224,12 +228,16 @@ func NewStorage(typStr Type, cfg *setting.Storage) (ObjectStorage, error) {
 		return nil, fmt.Errorf("Unsupported storage type: %s", typStr)
 	}
 
-	return fn(context.Background(), cfg)
+	s, err := fn(context.Background(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	return observeStorage(name, typStr, s), nil
 }
 
 func initAvatars() (err error) {
 	log.Info("Initialising Avatar storage with type: %s", setting.Avatar.Storage.Type)
-	Avatars, err = NewStorage(setting.Avatar.Storage.Type, setting.Avatar.Storage)
+	Avatars, err = newNamedStorage("avatars", setting.Avatar.Storage.Type, setting.Avatar.Storage)
 	return err
 }
 
@@ -239,7 +247,7 @@ func initAttachments() (err error) {
 		return nil
 	}
 	log.Info("Initialising Attachment storage with type: %s", setting.Attachment.Storage.Type)
-	Attachments, err = NewStorage(setting.Attachment.Storage.Type, setting.Attachment.Storage)
+	Attachments, err = newNamedStorage("attachments", setting.Attachment.Storage.Type, setting.Attachment.Storage)
 	return err
 }
 
@@ -249,19 +257,19 @@ func initLFS() (err error) {
 		return nil
 	}
 	log.Info("Initialising LFS storage with type: %s", setting.LFS.Storage.Type)
-	LFS, err = NewStorage(setting.LFS.Storage.Type, setting.LFS.Storage)
+	LFS, err = newNamedStorage("lfs", setting.LFS.Storage.Type, setting.LFS.Storage)
 	return err
 }
 
 func initRepoAvatars() (err error) {
 	log.Info("Initialising Repository Avatar storage with type: %s", setting.RepoAvatar.Storage.Type)
-	RepoAvatars, err = NewStorage(setting.RepoAvatar.Storage.Type, setting.RepoAvatar.Storage)
+	RepoAvatars, err = newNamedStorage("repo_avatars", setting.RepoAvatar.Storage.Type, setting.RepoAvatar.Storage)
 	return err
 }
 
 func initRepoArchives() (err error) {
 	log.Info("Initialising Repository Archive storage with type: %s", setting.RepoArchive.Storage.Type)
-	RepoArchives, err = NewStorage(setting.RepoArchive.Storage.Type, setting.RepoArchive.Storage)
+	RepoArchives, err = newNamedStorage("repo_archives", setting.RepoArchive.Storage.Type, setting.RepoArchive.Storage)
 	return err
 }
 
@@ -271,7 +279,7 @@ func initPackages() (err error) {
 		return nil
 	}
 	log.Info("Initialising Packages storage with type: %s", setting.Packages.Storage.Type)
-	Packages, err = NewStorage(setting.Packages.Storage.Type, setting.Packages.Storage)
+	Packages, err = newNamedStorage("packages", setting.Packages.Storage.Type, setting.Packages.Storage)
 	return err
 }
 
@@ -282,10 +290,10 @@ func initActions() (err error) {
 		return nil
 	}
 	log.Info("Initialising Actions storage with type: %s", setting.Actions.LogStorage.Type)
-	if Actions, err = NewStorage(setting.Actions.LogStorage.Type, setting.Actions.LogStorage); err != nil {
+	if Actions, err = newNamedStorage("actions_log", setting.Actions.LogStorage.Type, setting.Actions.LogStorage); err != nil {
 		return err
 	}
 	log.Info("Initialising ActionsArtifacts storage with type: %s", setting.Actions.ArtifactStorage.Type)
-	ActionsArtifacts, err = NewStorage(setting.Actions.ArtifactStorage.Type, setting.Actions.ArtifactStorage)
+	ActionsArtifacts, err = newNamedStorage("actions_artifacts", setting.Actions.ArtifactStorage.Type, setting.Actions.ArtifactStorage)
 	return err
 }

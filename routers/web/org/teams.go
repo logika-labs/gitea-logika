@@ -26,11 +26,14 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	shared_user "gitea.dev/routers/web/shared/user"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/forms"
 	org_service "gitea.dev/services/org"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -111,21 +114,43 @@ func Teams(ctx *context.Context) {
 
 // TeamsAction response for join, leave, remove, add operations to team
 func TeamsAction(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_org_write",
+		attribute.String("org_action", "team_"+ctx.PathParam("action")),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Bool("actor_is_org_owner", ctx.Org.IsOwner),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+	)
+	defer op.End()
+	var targetUserID int64
+	defer func() {
+		if targetUserID != 0 {
+			op.SetWebAttrs(attribute.Int64("user_id", targetUserID), attribute.Bool("team_member_after", ctx.Org.Team.IsMember(ctx, targetUserID)))
+		}
+	}()
 	page := ctx.FormString("page")
 	var err error
 	switch ctx.PathParam("action") {
 	case "join":
 		if !ctx.Org.IsOwner {
+			op.Outcome("refused_not_owner")
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
+		targetUserID = ctx.Doer.ID
 		err = org_service.AddTeamMember(ctx, ctx.Org.Team, ctx.Doer)
 	case "leave":
+		targetUserID = ctx.Doer.ID
 		err = org_service.RemoveTeamMember(ctx, ctx.Org.Team, ctx.Doer)
-		if err != nil {
+		if err == nil {
+			op.Outcome("done")
+		} else {
 			if org_model.IsErrLastOrgOwner(err) {
+				op.Outcome("refused_last_owner")
 				ctx.Flash.Error(ctx.Tr("form.last_org_owner"))
 			} else {
+				op.Fail(err)
 				log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 				ctx.JSON(http.StatusOK, map[string]any{
 					"ok":  false,
@@ -138,21 +163,28 @@ func TeamsAction(ctx *context.Context) {
 		return
 	case "remove":
 		if !ctx.Org.IsOwner {
+			op.Outcome("refused_not_owner")
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
 
 		user, _ := user_model.GetUserByID(ctx, ctx.FormInt64("uid"))
 		if user == nil {
+			op.Outcome("refused_not_found")
 			ctx.Redirect(ctx.Org.OrgLink + "/teams")
 			return
 		}
 
+		targetUserID = user.ID
 		err = org_service.RemoveTeamMember(ctx, ctx.Org.Team, user)
-		if err != nil {
+		if err == nil {
+			op.Outcome("done")
+		} else {
 			if org_model.IsErrLastOrgOwner(err) {
+				op.Outcome("refused_last_owner")
 				ctx.Flash.Error(ctx.Tr("form.last_org_owner"))
 			} else {
+				op.Fail(err)
 				log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 				ctx.JSON(http.StatusOK, map[string]any{
 					"ok":  false,
@@ -165,6 +197,7 @@ func TeamsAction(ctx *context.Context) {
 		return
 	case "add":
 		if !ctx.Org.IsOwner {
+			op.Outcome("refused_not_owner")
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
@@ -176,31 +209,41 @@ func TeamsAction(ctx *context.Context) {
 				if setting.MailService != nil && user_model.ValidateEmail(uname) == nil {
 					if err := org_service.CreateTeamInvite(ctx, ctx.Doer, ctx.Org.Team, uname); err != nil {
 						if org_model.IsErrTeamInviteAlreadyExist(err) {
+							op.Outcome("refused_invite_exists")
 							ctx.Flash.Error(ctx.Tr("form.duplicate_invite_to_team"))
 						} else if org_model.IsErrUserEmailAlreadyAdded(err) {
+							op.Outcome("refused_already_member")
 							ctx.Flash.Error(ctx.Tr("org.teams.add_duplicate_users"))
 						} else {
+							op.Fail(err)
 							ctx.ServerError("CreateTeamInvite", err)
 							return
 						}
+					} else {
+						op.Outcome("invited")
 					}
 				} else {
+					op.Outcome("refused_not_found")
 					ctx.Flash.Error(ctx.Tr("form.user_not_exist"))
 				}
 				ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))
 			} else {
+				op.Fail(err)
 				ctx.ServerError("GetUserByName", err)
 			}
 			return
 		}
 
+		targetUserID = u.ID
 		if u.IsOrganization() {
+			op.Outcome("refused_is_org")
 			ctx.Flash.Error(ctx.Tr("form.cannot_add_org_to_team"))
 			ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))
 			return
 		}
 
 		if ctx.Org.Team.IsMember(ctx, u.ID) {
+			op.Outcome("refused_already_member")
 			ctx.Flash.Error(ctx.Tr("org.teams.add_duplicate_users"))
 		} else {
 			err = org_service.AddTeamMember(ctx, ctx.Org.Team, u)
@@ -209,31 +252,38 @@ func TeamsAction(ctx *context.Context) {
 		page = "team"
 	case "remove_invite":
 		if !ctx.Org.IsOwner {
+			op.Outcome("refused_not_owner")
 			ctx.HTTPError(http.StatusNotFound)
 			return
 		}
 
 		iid := ctx.FormInt64("iid")
 		if iid == 0 {
+			op.Outcome("refused_form_invalid")
 			ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))
 			return
 		}
 
 		if err := org_model.RemoveInviteByID(ctx, iid, ctx.Org.Team.ID); err != nil {
+			op.Fail(err)
 			log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 			ctx.ServerError("RemoveInviteByID", err)
 			return
 		}
 
+		op.Outcome("done")
 		page = "team"
 	}
 
 	if err != nil {
 		if org_model.IsErrLastOrgOwner(err) {
+			op.Outcome("refused_last_owner")
 			ctx.Flash.Error(ctx.Tr("form.last_org_owner"))
 		} else if errors.Is(err, user_model.ErrBlockedUser) {
+			op.Outcome("refused_blocked")
 			ctx.Flash.Error(ctx.Tr("org.teams.members.blocked_user"))
 		} else {
+			op.Fail(err)
 			log.Error("Action(%s): %v", ctx.PathParam("action"), err)
 			ctx.JSON(http.StatusOK, map[string]any{
 				"ok":  false,
@@ -243,6 +293,9 @@ func TeamsAction(ctx *context.Context) {
 		}
 	}
 
+	if !op.HasOutcome() {
+		op.Outcome("done")
+	}
 	switch page {
 	case "team":
 		ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName))
@@ -269,7 +322,17 @@ func checkIsOrgMemberAndRedirect(ctx *context.Context, defaultRedirect string) {
 
 // TeamsRepoAction operate team's repository
 func TeamsRepoAction(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_org_write",
+		attribute.String("org_action", "team_repo_"+ctx.PathParam("action")),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Bool("actor_is_org_owner", ctx.Org.IsOwner),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+	)
+	defer op.End()
 	if !ctx.Org.IsOwner {
+		op.Outcome("refused_not_owner")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
@@ -283,6 +346,7 @@ func TeamsRepoAction(ctx *context.Context) {
 		repo, err = repo_model.GetRepositoryByName(ctx, ctx.Org.Organization.ID, repoName)
 		if err != nil {
 			if repo_model.IsErrRepoNotExist(err) {
+				op.Outcome("refused_not_found")
 				ctx.Flash.Error(ctx.Tr("org.teams.add_nonexistent_repo"))
 				ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName) + "/repositories")
 				return
@@ -290,8 +354,10 @@ func TeamsRepoAction(ctx *context.Context) {
 			ctx.ServerError("GetRepositoryByName", err)
 			return
 		}
+		op.SetWebAttrs(attribute.Int64("repo_id", repo.ID), attribute.Int64("owner_id", repo.OwnerID))
 		err = repo_service.TeamAddRepository(ctx, ctx.Org.Team, repo)
 	case "remove":
+		op.SetWebAttrs(attribute.Int64("repo_id", ctx.FormInt64("repoid")))
 		err = repo_service.RemoveRepositoryFromTeam(ctx, ctx.Org.Team, ctx.FormInt64("repoid"))
 	case "addall":
 		err = repo_service.AddAllRepositoriesToTeam(ctx, ctx.Org.Team)
@@ -300,11 +366,13 @@ func TeamsRepoAction(ctx *context.Context) {
 	}
 
 	if err != nil {
+		op.Fail(err)
 		log.Error("Action(%s): '%s' %v", ctx.PathParam("action"), ctx.Org.Team.Name, err)
 		ctx.ServerError("TeamsRepoAction", err)
 		return
 	}
 
+	op.Outcome("done")
 	if action == "addall" || action == "removeall" {
 		ctx.JSONRedirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(ctx.Org.Team.LowerName) + "/repositories")
 		return
@@ -361,8 +429,11 @@ func NewTeamPost(ctx *context.Context) {
 	ctx.Data["PageIsOrgTeamsNew"] = true
 	ctx.Data["Units"] = unit_model.Units
 	ctx.Data["Team"] = t
+	op := startOrgWrite(ctx, "team_create", teamRequestAttrs(ctx, form)...)
+	defer op.End()
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplTeamNew)
 		return
 	}
@@ -370,6 +441,7 @@ func NewTeamPost(ctx *context.Context) {
 	if t.AccessMode == perm.AccessModeNone {
 		t.Units = paresFormTeamUnits(ctx.Org.Organization.ID, ctx.Req.Form)
 		if len(t.Units) == 0 {
+			op.Outcome("refused_no_units")
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.team_no_units_error"), tplTeamNew, &form)
 			return
 		}
@@ -379,12 +451,17 @@ func NewTeamPost(ctx *context.Context) {
 		ctx.Data["Err_TeamName"] = true
 		switch {
 		case org_model.IsErrTeamAlreadyExist(err):
+			op.Outcome("refused_name_taken")
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.team_name_been_taken"), tplTeamNew, &form)
 		default:
+			op.Fail(err)
 			ctx.ServerError("NewTeam", err)
 		}
 		return
 	}
+	op.SetWebAttrs(attribute.Bool("team_is_owner_team", t.IsOwnerTeam()))
+	logTeamAfter(ctx, op, t.ID)
+	op.Outcome("done")
 	log.Trace("Team created: %s/%s", ctx.Org.Organization.Name, t.Name)
 	ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(t.LowerName))
 }
@@ -521,6 +598,11 @@ func EditTeamPost(ctx *context.Context) {
 	ctx.Data["PageIsOrgTeams"] = true
 	ctx.Data["Team"] = t
 	ctx.Data["Units"] = unit_model.Units
+	op := startOrgWrite(ctx, "team_edit", append(teamRequestAttrs(ctx, form),
+		attribute.Int64("team_id", t.ID),
+		attribute.Bool("team_is_owner_team", t.IsOwnerTeam()),
+		attribute.Int64("team_access_mode_before", int64(t.AccessMode)))...)
+	defer op.End()
 
 	oldTeamAccessMode := t.AccessMode
 	if !t.IsOwnerTeam() {
@@ -542,12 +624,14 @@ func EditTeamPost(ctx *context.Context) {
 	if t.AccessMode == perm.AccessModeNone {
 		t.Units = paresFormTeamUnits(ctx.Org.Organization.ID, ctx.Req.Form)
 		if len(t.Units) == 0 {
+			op.Outcome("refused_no_units")
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.team_no_units_error"), tplTeamNew, &form)
 			return
 		}
 	}
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplTeamNew)
 		return
 	}
@@ -558,20 +642,37 @@ func EditTeamPost(ctx *context.Context) {
 		ctx.Data["Err_TeamName"] = true
 		switch {
 		case org_model.IsErrTeamAlreadyExist(err):
+			op.Outcome("refused_name_taken")
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.team_name_been_taken"), tplTeamNew, &form)
 		default:
+			op.Fail(err)
 			ctx.ServerError("UpdateTeam", err)
 		}
 		return
 	}
+	logTeamAfter(ctx, op, t.ID)
+	op.Outcome("done")
 	ctx.Redirect(ctx.Org.OrgLink + "/teams/" + url.PathEscape(t.LowerName))
 }
 
 // DeleteTeam response for the delete team request
 func DeleteTeam(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_org_write",
+		attribute.String("org_action", "team_delete"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Bool("actor_is_org_owner", ctx.Org.IsOwner),
+		attribute.Int64("org_id", ctx.Org.Organization.ID),
+		attribute.Int64("team_id", ctx.Org.Team.ID),
+	)
+	defer op.End()
 	if err := org_service.DeleteTeam(ctx, ctx.Org.Team); err != nil {
+		op.Fail(err)
 		ctx.Flash.Error("DeleteTeam: " + err.Error())
 	} else {
+		_, errAfter := org_model.GetTeamByID(ctx, ctx.Org.Team.ID)
+		op.SetWebAttrs(attribute.Bool("team_exists_after", !org_model.IsErrTeamNotExist(errAfter)))
+		op.Outcome("done")
 		ctx.Flash.Success(ctx.Tr("org.teams.delete_team_success"))
 	}
 
@@ -603,24 +704,48 @@ func TeamInvite(ctx *context.Context) {
 
 // TeamInvitePost handles the team invitation
 func TeamInvitePost(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_org_team_invite_accept",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Int64("team_invite_token_length", int64(len(ctx.PathParam("token")))),
+	)
+	defer op.End()
 	invite, org, team, _, err := getTeamInviteFromContext(ctx)
 	if err != nil {
 		if org_model.IsErrTeamInviteNotFound(err) {
+			op.Outcome("refused_not_found")
 			ctx.NotFound(err)
 		} else {
+			op.Fail(err)
 			ctx.ServerError("getTeamInviteFromContext", err)
 		}
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("team_invite_id", invite.ID), attribute.Int64("team_id", team.ID), attribute.Int64("org_id", org.ID),
+		attribute.Int64("team_invite_team_id", invite.TeamID), attribute.Int64("team_invite_org_id", invite.OrgID), attribute.Int64("team_org_id", team.OrgID))
 
 	if err := org_service.AddTeamMember(ctx, team, ctx.Doer); err != nil {
+		op.Fail(err)
 		ctx.ServerError("AddTeamMember", err)
 		return
 	}
+	if isMember, err := org_model.IsTeamMember(ctx, org.ID, team.ID, ctx.Doer.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("team_member_after", isMember))
+	}
 
 	if err := org_model.RemoveInviteByID(ctx, invite.ID, team.ID); err != nil {
+		op.Error(err) // the member is added, the used invite stays behind
 		log.Error("RemoveInviteByID: %v", err)
 	}
+	if _, err := org_model.GetInviteByToken(ctx, ctx.PathParam("token")); org_model.IsErrTeamInviteNotFound(err) {
+		op.SetWebAttrs(attribute.Bool("team_invite_exists_after", false))
+	} else if err == nil {
+		op.SetWebAttrs(attribute.Bool("team_invite_exists_after", true))
+	} else {
+		op.Error(err)
+	}
+	op.Outcome("accepted")
 
 	ctx.Redirect(org.OrganisationLink() + "/teams/" + url.PathEscape(team.LowerName))
 }
@@ -647,4 +772,20 @@ func getTeamInviteFromContext(ctx *context.Context) (*org_model.TeamInvite, *org
 	}
 
 	return invite, org_model.OrgFromUser(org), team, inviter, nil
+}
+
+// teamRequestAttrs are what a team create or edit form asks for, as received.
+func teamRequestAttrs(ctx *context.Context, form *forms.CreateTeamForm) []attribute.KeyValue {
+	units := 0
+	for _, ut := range unit_model.AllRepoUnitTypes {
+		if _, ok := ctx.Req.Form["unit_"+strconv.Itoa(ut.Value())]; ok {
+			units++
+		}
+	}
+	return []attribute.KeyValue{
+		attribute.String("team_permission_requested", form.Permission),
+		attribute.Int64("team_units_requested", int64(units)),
+		attribute.Bool("team_includes_all_repos_requested", form.RepoAccess == "all"),
+		attribute.Bool("team_can_create_org_repo_requested", form.CanCreateOrgRepo),
+	}
 }

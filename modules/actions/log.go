@@ -16,8 +16,12 @@ import (
 	"gitea.dev/models/dbfs"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/storage"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/zstd"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -32,7 +36,40 @@ const (
 // WriteLogs appends logs to DBFS file for temporary storage.
 // It doesn't respect the file format in the filename like ".zst", since it's difficult to reopen a closed compressed file and append new content.
 // Why doesn't it store logs in object storage directly? Because it's not efficient to append content to object storage.
-func WriteLogs(ctx context.Context, filename string, offset int64, rows []*runnerv1.LogRow) ([]int, error) {
+func WriteLogs(ctx context.Context, filename string, offset int64, rows []*runnerv1.LogRow) (ns []int, err error) {
+	sizeBefore := int64(-1)
+	var written int64
+	outcome := "failed"
+	ctx, span := tracer.Start(ctx, "actions_log_write", trace.WithAttributes(
+		attribute.Int64("actions_log_offset", offset),
+		attribute.Int64("actions_log_rows", int64(len(rows))),
+	))
+	defer func() {
+		if err == nil {
+			outcome = "written"
+		}
+		span.SetAttributes(
+			attribute.Int64("actions_log_size_before", sizeBefore),
+			attribute.Int64("actions_log_bytes_written", written),
+			attribute.String("outcome", outcome),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	ns, err = writeLogs(ctx, filename, offset, rows, &sizeBefore)
+	for _, n := range ns {
+		written += int64(n)
+	}
+	if err != nil && sizeBefore >= 0 && sizeBefore < offset {
+		outcome = "refused_offset_gap"
+	}
+	return ns, err
+}
+
+func writeLogs(ctx context.Context, filename string, offset int64, rows []*runnerv1.LogRow, sizeBefore *int64) ([]int, error) {
 	flag, openFileFor := os.O_WRONLY, "write-only"
 	if offset == 0 {
 		// Only allow to create file if offset is 0 (the first write), see #25560.
@@ -50,6 +87,7 @@ func WriteLogs(ctx context.Context, filename string, offset int64, rows []*runne
 	if err != nil {
 		return nil, fmt.Errorf("dbfs.Stat %q: %w", name, err)
 	}
+	*sizeBefore = stat.Size()
 	if stat.Size() < offset {
 		// If the size is less than offset, refuse to write, or it could result in content holes.
 		// However, if the size is greater than offset, we can still write to overwrite the content.
@@ -123,7 +161,26 @@ const (
 // It happens when the file is complete and no more logs will be appended.
 // It respects the file format in the filename like ".zst", and compresses the content if needed.
 // The task log file must be marked as "log_in_storage=true" after the transfer.
-func TransferLogs(ctx context.Context, filename string) (func(), error) {
+func TransferLogs(ctx context.Context, filename string) (remove func(), err error) {
+	bytesIn, bytesStored := int64(-1), int64(0)
+	compressed := strings.HasSuffix(filename, ".zst")
+	ctx, span := tracer.Start(ctx, "actions_log_transfer", trace.WithAttributes(attribute.Bool("actions_log_compressed", compressed)))
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("actions_log_bytes_in", bytesIn),
+			attribute.Int64("actions_log_bytes_stored", bytesStored),
+			attribute.String("outcome", util.Iif(err == nil, "transferred", "failed")),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	return transferLogs(ctx, filename, &bytesIn, &bytesStored)
+}
+
+func transferLogs(ctx context.Context, filename string, bytesIn, bytesStored *int64) (func(), error) {
 	name := DBFSPrefix + filename
 	remove := func() {
 		if err := dbfs.Remove(ctx, name); err != nil {
@@ -135,6 +192,9 @@ func TransferLogs(ctx context.Context, filename string) (func(), error) {
 		return nil, fmt.Errorf("dbfs.Open %q: %w", name, err)
 	}
 	defer f.Close()
+	if stat, err := f.Stat(); err == nil {
+		*bytesIn = stat.Size()
+	}
 
 	var reader io.Reader = f
 	if strings.HasSuffix(filename, ".zst") {
@@ -155,7 +215,9 @@ func TransferLogs(ctx context.Context, filename string) (func(), error) {
 		}()
 	}
 
-	if _, err := storage.Actions.Save(filename, reader, -1); err != nil {
+	stored, err := storage.Actions.Save(filename, reader, -1)
+	*bytesStored = stored
+	if err != nil {
 		return nil, fmt.Errorf("storage save %q: %w", filename, err)
 	}
 	return remove, nil

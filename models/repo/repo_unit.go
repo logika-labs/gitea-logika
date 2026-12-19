@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/xorm"
 	"xorm.io/xorm/convert"
 )
@@ -364,13 +366,56 @@ func getUnitsByRepoID(ctx context.Context, repoID int64) (units []*RepoUnit, err
 }
 
 // UpdateRepoUnitConfig updates the config of the provided repo unit
-func UpdateRepoUnitConfig(ctx context.Context, unit *RepoUnit) error {
-	_, err := db.GetEngine(ctx).ID(unit.ID).Cols("config").Update(unit)
-	return err
+func UpdateRepoUnitConfig(ctx context.Context, unit *RepoUnit) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_unit_config_update", trace.WithAttributes(
+		attribute.Int64("repo_id", unit.RepoID),
+		attribute.Int64("repo_unit_id", unit.ID),
+		attribute.String("unit_type", unit.Type.LogString()),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("repo_unit_repo_id_after", countSQL(ctx, "SELECT repo_id FROM `repo_unit` WHERE id = ?", unit.ID)),
+				attribute.String("unit_config_after", readSQLString(ctx, "SELECT config FROM `repo_unit` WHERE id = ?", unit.ID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	if unit.Config != nil {
+		if requested, convErr := unit.Config.ToDB(); convErr == nil {
+			span.SetAttributes(attribute.String("unit_config_requested", string(requested)))
+		}
+	}
+	if _, err = db.GetEngine(ctx).ID(unit.ID).Cols("config").Update(unit); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
-func UpdateRepoUnitPublicAccess(ctx context.Context, unit *RepoUnit) error {
-	_, err := db.GetEngine(ctx).Where("repo_id=? AND `type`=?", unit.RepoID, unit.Type).
-		Cols("anonymous_access_mode", "everyone_access_mode").Update(unit)
-	return err
+func UpdateRepoUnitPublicAccess(ctx context.Context, unit *RepoUnit) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_unit_public_access_update", trace.WithAttributes(
+		attribute.Int64("repo_id", unit.RepoID),
+		attribute.String("unit_type", unit.Type.LogString()),
+		attribute.Int64("anonymous_access_mode_requested", int64(unit.AnonymousAccessMode)),
+		attribute.Int64("everyone_access_mode_requested", int64(unit.EveryoneAccessMode)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("repo_unit_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_unit` WHERE repo_id = ? AND `type` = ?", unit.RepoID, unit.Type)),
+				attribute.Int64("anonymous_access_mode_after", countSQL(ctx, "SELECT anonymous_access_mode FROM `repo_unit` WHERE repo_id = ? AND `type` = ?", unit.RepoID, unit.Type)),
+				attribute.Int64("everyone_access_mode_after", countSQL(ctx, "SELECT everyone_access_mode FROM `repo_unit` WHERE repo_id = ? AND `type` = ?", unit.RepoID, unit.Type)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).Where("repo_id=? AND `type`=?", unit.RepoID, unit.Type).
+		Cols("anonymous_access_mode", "everyone_access_mode").Update(unit); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }

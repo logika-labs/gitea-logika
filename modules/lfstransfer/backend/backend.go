@@ -17,6 +17,7 @@ import (
 	"gitea.dev/modules/setting"
 
 	"github.com/charmbracelet/git-lfs-transfer/transfer"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Version is the git-lfs-transfer protocol version number.
@@ -50,7 +51,9 @@ func New(ctx context.Context, reqPath, op, token string, logger transfer.Logger)
 }
 
 // Batch implements transfer.Backend
-func (g *GiteaBackend) Batch(_ string, pointers []transfer.BatchItem, args transfer.Args) ([]transfer.BatchItem, error) {
+func (g *GiteaBackend) Batch(_ string, pointers []transfer.BatchItem, args transfer.Args) (_ []transfer.BatchItem, err error) {
+	call := startLFSCall(g.ctx, "batch", g.op, attribute.Int64("lfs_objects_requested", int64(len(pointers))))
+	defer func() { call.end(err) }()
 	reqBody := lfs.BatchRequest{Operation: g.op}
 	if transfer, ok := args[argTransfer]; ok {
 		reqBody.Transfers = []string{transfer}
@@ -82,6 +85,7 @@ func (g *GiteaBackend) Batch(_ string, pointers []transfer.BatchItem, args trans
 		return nil, err
 	}
 	defer resp.Body.Close()
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		g.logger.Log("http statuscode error", resp.StatusCode, statusCodeToErr(resp.StatusCode))
 		return nil, statusCodeToErr(resp.StatusCode)
@@ -98,6 +102,7 @@ func (g *GiteaBackend) Batch(_ string, pointers []transfer.BatchItem, args trans
 		return nil, err
 	}
 
+	call.span.SetAttributes(attribute.Int64("lfs_objects_returned", int64(len(respBody.Objects))))
 	// rebuild slice, we can't rely on order in resp being the same as req
 	pointers = pointers[:0]
 	opNum := opMap[g.op]
@@ -157,6 +162,8 @@ func (g *GiteaBackend) Batch(_ string, pointers []transfer.BatchItem, args trans
 
 // Download implements transfer.Backend. The returned reader must be closed by the caller.
 func (g *GiteaBackend) Download(oid string, args transfer.Args) (_ io.ReadCloser, _ int64, retErr error) {
+	call := startLFSCall(g.ctx, "download", g.op)
+	defer func() { call.end(retErr) }()
 	idMapStr, exists := args[argID]
 	if !exists {
 		return nil, 0, ErrMissingID
@@ -196,6 +203,7 @@ func (g *GiteaBackend) Download(oid string, args transfer.Args) (_ io.ReadCloser
 		}
 	}()
 
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0, statusCodeToErr(resp.StatusCode)
 	}
@@ -208,7 +216,9 @@ func (g *GiteaBackend) Download(oid string, args transfer.Args) (_ io.ReadCloser
 }
 
 // Upload implements transfer.Backend.
-func (g *GiteaBackend) Upload(oid string, size int64, r io.Reader, args transfer.Args) error {
+func (g *GiteaBackend) Upload(oid string, size int64, r io.Reader, args transfer.Args) (err error) {
+	call := startLFSCall(g.ctx, "upload", g.op)
+	defer func() { call.end(err) }()
 	idMapStr, exists := args[argID]
 	if !exists {
 		return ErrMissingID
@@ -243,6 +253,7 @@ func (g *GiteaBackend) Upload(oid string, size int64, r io.Reader, args transfer
 		return err
 	}
 	defer resp.Body.Close()
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		return statusCodeToErr(resp.StatusCode)
 	}
@@ -250,7 +261,9 @@ func (g *GiteaBackend) Upload(oid string, size int64, r io.Reader, args transfer
 }
 
 // Verify implements transfer.Backend.
-func (g *GiteaBackend) Verify(oid string, size int64, args transfer.Args) (transfer.Status, error) {
+func (g *GiteaBackend) Verify(oid string, size int64, args transfer.Args) (_ transfer.Status, err error) {
+	call := startLFSCall(g.ctx, "verify", g.op)
+	defer func() { call.end(err) }()
 	reqBody := lfs.Pointer{Oid: oid, Size: size}
 
 	bodyBytes, err := json.Marshal(reqBody)
@@ -275,6 +288,7 @@ func (g *GiteaBackend) Verify(oid string, size int64, args transfer.Args) (trans
 	action, exists := idMap[actionVerify]
 	if !exists {
 		// the server sent no verify action
+		call.outcome = "skipped_no_verify_action"
 		return transfer.SuccessStatus(), nil
 	}
 	headers := map[string]string{
@@ -289,6 +303,7 @@ func (g *GiteaBackend) Verify(oid string, size int64, args transfer.Args) (trans
 		return transfer.NewStatus(transfer.StatusInternalServerError), err
 	}
 	defer resp.Body.Close()
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		return transfer.NewStatus(uint32(resp.StatusCode), http.StatusText(resp.StatusCode)), statusCodeToErr(resp.StatusCode)
 	}

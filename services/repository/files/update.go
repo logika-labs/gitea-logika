@@ -5,6 +5,7 @@ package files
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -27,6 +28,9 @@ import (
 	asymkey_service "gitea.dev/services/asymkey"
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
+
+	oattr "go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // IdentityOptions for a person's identity like an author or committer
@@ -81,6 +85,18 @@ type LazyReadSeeker interface {
 
 // ChangeRepoFiles adds, updates or removes multiple files in the given repository
 func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, opts *ChangeRepoFilesOptions) (_ *structs.FilesResponse, errRet error) {
+	ctx, span := tracer.Start(ctx, "repo_files_change", trace.WithAttributes(
+		oattr.Int64("actor_id", doer.ID),
+		oattr.Int64("repo_id", repo.ID),
+		oattr.Int("files_requested", len(opts.Files)),
+		oattr.Int("files_deleted_requested", countDeletes(opts.Files)),
+		oattr.Bool("force_push", opts.ForcePush),
+		oattr.Bool("repo_is_empty", repo.IsEmpty),
+		oattr.Bool("repo_is_archived", repo.IsArchived),
+		oattr.String("last_commit_sha_requested", opts.LastCommitID),
+	))
+	outcome := "failed"
+	var commitCreated string
 	var addedLfsPointers []lfs.Pointer
 	defer func() {
 		if errRet != nil {
@@ -88,13 +104,27 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 				_, err := git_model.RemoveLFSMetaObjectByOid(ctx, repo.ID, lfsPointer.Oid)
 				if err != nil {
 					log.Error("ChangeRepoFiles: RemoveLFSMetaObjectByOid failed: %v", err)
+					failSpan(span, err)
 				}
 			}
 		}
 	}()
+	defer func() {
+		if errRet == nil {
+			outcome = "done"
+			if after, err := git.GetBranchCommitID(ctx, repo, opts.NewBranch); err == nil {
+				span.SetAttributes(oattr.String("new_branch_sha_after", after))
+			}
+		} else if outcome == "failed" {
+			failSpan(span, errRet)
+		}
+		span.SetAttributes(oattr.String("outcome", outcome), oattr.String("commit_sha_created", commitCreated), oattr.Int("lfs_pointers_added", len(addedLfsPointers)))
+		span.End()
+	}()
 
 	err := repo.MustNotBeArchived()
 	if err != nil {
+		outcome = "refused_archived"
 		return nil, err
 	}
 
@@ -105,6 +135,7 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 	if opts.NewBranch == "" {
 		opts.NewBranch = opts.OldBranch
 	}
+	span.SetAttributes(oattr.String("old_branch", opts.OldBranch), oattr.String("new_branch", opts.NewBranch))
 
 	gitRepo, closer, err := git.RepositoryFromContextOrOpen(ctx, repo)
 	if err != nil {
@@ -116,6 +147,7 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 	if exist, err := git_model.IsBranchExist(ctx, repo.ID, opts.OldBranch); err != nil {
 		return nil, err
 	} else if !exist && !repo.IsEmpty {
+		outcome = "refused_branch_missing"
 		return nil, git_model.ErrBranchNotExist{
 			RepoID:     repo.ID,
 			BranchName: opts.OldBranch,
@@ -132,6 +164,7 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 		// Check that the path given in opts.treePath is valid (not a git path)
 		treePath := CleanGitTreePath(file.TreePath)
 		if treePath == "" {
+			outcome = "refused_path_invalid"
 			return nil, ErrFilenameInvalid{
 				Path: file.TreePath,
 			}
@@ -139,6 +172,7 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 		// If there is a fromTreePath (we are copying it), also clean it up
 		fromTreePath := CleanGitTreePath(file.FromTreePath)
 		if fromTreePath == "" && file.FromTreePath != "" {
+			outcome = "refused_path_invalid"
 			return nil, ErrFilenameInvalid{
 				Path: file.FromTreePath,
 			}
@@ -160,8 +194,10 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 		if err != nil {
 			return nil, err
 		}
+		span.SetAttributes(oattr.Bool("new_branch_existed", exist))
 		if exist {
 			if !opts.ForcePush {
+				outcome = "refused_branch_exists"
 				// branch exists but force option not set
 				return nil, git_model.ErrBranchAlreadyExists{
 					BranchName: opts.NewBranch,
@@ -169,6 +205,9 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 			}
 		}
 	} else if err := VerifyBranchProtection(ctx, repo, gitRepo, doer, opts.OldBranch, treePaths); err != nil {
+		if errors.As(err, new(ErrUserCannotCommit)) || errors.As(err, new(pull_service.ErrFilePathProtected)) {
+			outcome = "refused_protected"
+		}
 		return nil, err
 	}
 
@@ -208,6 +247,7 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 			return nil, err // Couldn't get a commit for the branch
 		}
 
+		span.SetAttributes(oattr.String("old_branch_sha_before", commit.ID.String()))
 		// Assigned LastCommitID in "opts" if it hasn't been set
 		if opts.LastCommitID == "" {
 			opts.LastCommitID = commit.ID.String()
@@ -219,8 +259,10 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 			opts.LastCommitID = lastCommitID.String()
 		}
 
+		span.SetAttributes(oattr.String("parent_commit_sha", opts.LastCommitID))
 		for _, file := range opts.Files {
 			if err = handleCheckErrors(ctx, file, t.gitRepo, commit, opts); err != nil {
+				outcome = "refused_conflict"
 				return nil, err
 			}
 		}
@@ -277,9 +319,13 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 	if err != nil {
 		return nil, err
 	}
+	commitCreated = commitHash
 
 	// Then push this tree to NewBranch
 	if err := t.Push(ctx, doer, commitHash, opts.NewBranch, opts.ForcePush); err != nil {
+		if git.IsErrPushRejected(err) {
+			outcome = "refused_push_rejected" // the pre-receive hook's protection refused it, judged by hook_pre_receive
+		}
 		return nil, err
 	}
 
@@ -291,12 +337,22 @@ func ChangeRepoFiles(ctx context.Context, repo *repo_model.Repository, doer *use
 	if repo.IsEmpty {
 		if err := repo_service.SyncBranchesToDB(ctx, repo, doer.ID, gitRepo, []string{opts.NewBranch}); err != nil {
 			log.Error("SyncBranchesToDB: %v", err)
+			failSpan(span, err)
 		}
 	}
 
 	// FIXME: this call seems not right, why it needs to read the file content again
 	// FIXME: why it uses the NewBranch as "ref", it should use the commit ID because the response is only for this commit
 	return GetFilesResponseFromCommit(ctx, repo, gitRepo, utils.NewRefCommit(git.RefNameFromBranch(opts.NewBranch), commit), treePaths)
+}
+
+func countDeletes(files []*ChangeRepoFile) (n int) {
+	for _, f := range files {
+		if f.Operation == "delete" {
+			n++
+		}
+	}
+	return n
 }
 
 // ErrRepoFileAlreadyExists represents a "RepoFileAlreadyExist" kind of error.
@@ -660,7 +716,9 @@ func VerifyBranchProtection(ctx context.Context, repo *repo_model.Repository, gi
 	if err != nil {
 		return err
 	}
+	span := trace.SpanFromContext(ctx)
 	if protectedBranch != nil {
+		span.SetAttributes(oattr.Int64("protected_branch_rule_id", protectedBranch.ID), oattr.Bool("rule_requires_signed_commits", protectedBranch.RequireSignedCommits))
 		protectedBranch.Repo = repo
 		globUnprotected := protectedBranch.GetUnprotectedFilePatterns()
 		globProtected := protectedBranch.GetProtectedFilePatterns()
@@ -669,17 +727,20 @@ func VerifyBranchProtection(ctx context.Context, repo *repo_model.Repository, gi
 			return err
 		}
 		canUserPush := protectedBranch.CanUserPush(ctx, doer, perm)
+		span.SetAttributes(oattr.Bool("actor_can_push_to_rule", canUserPush))
 		for _, treePath := range treePaths {
 			isUnprotectedFile := false
 			if len(globUnprotected) != 0 {
 				isUnprotectedFile = protectedBranch.IsUnprotectedFile(globUnprotected, treePath)
 			}
 			if !canUserPush && !isUnprotectedFile {
+				span.SetAttributes(oattr.String("protection_blocked_by", "push_rule"))
 				return ErrUserCannotCommit{
 					UserName: doer.LowerName,
 				}
 			}
 			if protectedBranch.IsProtectedFile(globProtected, treePath) {
+				span.SetAttributes(oattr.String("protection_blocked_by", "protected_file"))
 				return pull_service.ErrFilePathProtected{
 					Path: treePath,
 				}
@@ -691,6 +752,7 @@ func VerifyBranchProtection(ctx context.Context, repo *repo_model.Repository, gi
 				if !asymkey_service.IsErrWontSign(err) {
 					return err
 				}
+				span.SetAttributes(oattr.String("protection_blocked_by", "unsigned"))
 				return ErrUserCannotCommit{
 					UserName: doer.LowerName,
 				}

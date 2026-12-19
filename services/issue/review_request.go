@@ -15,10 +15,51 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var reviewTypeNames = map[issues_model.ReviewType]string{
+	issues_model.ReviewTypePending: "pending", issues_model.ReviewTypeApprove: "approve", issues_model.ReviewTypeComment: "comment",
+	issues_model.ReviewTypeReject: "reject", issues_model.ReviewTypeRequest: "request",
+}
+
+func reviewRequestAttrs(issue *issues_model.Issue, doer *user_model.User, isAdd bool, attrs ...attribute.KeyValue) trace.SpanStartOption {
+	return trace.WithAttributes(append(attrs,
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("pr_poster_id", issue.PosterID),
+		attribute.Bool("issue_is_migrated", issue.OriginalAuthorID != 0),
+		attribute.Bool("repo_is_archived", issue.Repo.IsArchived),
+		attribute.Bool("is_add", isAdd),
+	)...)
+}
+
+func endReviewRequestSpan(span trace.Span, err error) {
+	outcome := "done"
+	if err != nil {
+		if issues_model.IsErrNotValidReviewRequest(err) {
+			outcome = "refused"
+		} else {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+	}
+	span.SetAttributes(attribute.String("outcome", outcome))
+	span.End()
+}
 
 // ReviewRequest add or remove a review request from a user for this PR, and make comment for it.
 func ReviewRequest(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, permDoer *access_model.Permission, reviewer *user_model.User, isAdd bool) (comment *issues_model.Comment, err error) {
+	ctx, span := tracer.Start(ctx, "pull_review_request", reviewRequestAttrs(issue, doer, isAdd, attribute.Int64("reviewer_id", reviewer.ID), attribute.Bool("reviewer_is_org", reviewer.IsOrganization()), attribute.Bool("actor_is_org", doer.IsOrganization())))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("review_requests_after", countRows(ctx, "review", "issue_id = ? AND reviewer_id = ? AND type = ?", issue.ID, reviewer.ID, issues_model.ReviewTypeRequest)))
+		}
+		endReviewRequestSpan(span, err)
+	}()
 	err = isValidReviewRequest(ctx, reviewer, doer, isAdd, issue, permDoer)
 	if err != nil {
 		return nil, err
@@ -77,6 +118,14 @@ func isValidReviewRequest(ctx context.Context, reviewer, doer *user_model.User, 
 	}
 
 	canDoerChangeReviewRequests := CanDoerChangeReviewRequests(ctx, doer, issue.Repo, issue.PosterID)
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(
+		attribute.Bool("reviewer_can_read_pulls", permReviewer.CanAccessAny(perm.AccessModeRead, unit.TypePullRequests)),
+		attribute.Bool("actor_can_change_review_requests", canDoerChangeReviewRequests),
+	)
+	if lastReview != nil {
+		span.SetAttributes(attribute.String("last_review_type", reviewTypeNames[lastReview.Type]), attribute.Bool("last_review_by_actor", lastReview.ReviewerID == doer.ID))
+	}
 
 	if isAdd {
 		if !permReviewer.CanAccessAny(perm.AccessModeRead, unit.TypePullRequests) {
@@ -140,10 +189,12 @@ func isValidTeamReviewRequest(ctx context.Context, reviewer *organization.Team, 
 	}
 
 	canDoerChangeReviewRequests := CanDoerChangeReviewRequests(ctx, doer, issue.Repo, issue.PosterID)
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("actor_can_change_review_requests", canDoerChangeReviewRequests))
 
 	if isAdd {
 		if issue.Repo.IsPrivate {
 			hasTeam := organization.HasTeamRepo(ctx, reviewer.OrgID, reviewer.ID, issue.RepoID)
+			trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("reviewer_team_has_repo", hasTeam))
 
 			if !hasTeam {
 				return issues_model.ErrNotValidReviewRequest{
@@ -178,6 +229,13 @@ func isValidTeamReviewRequest(ctx context.Context, reviewer *organization.Team, 
 
 // TeamReviewRequest add or remove a review request from a team for this PR, and make comment for it.
 func TeamReviewRequest(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, reviewer *organization.Team, isAdd bool) (comment *issues_model.Comment, err error) {
+	ctx, span := tracer.Start(ctx, "pull_review_request", reviewRequestAttrs(issue, doer, isAdd, attribute.Int64("reviewer_team_id", reviewer.ID), attribute.Bool("actor_is_org", doer.IsOrganization()), attribute.Bool("repo_is_private", issue.Repo.IsPrivate)))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("review_requests_after", countRows(ctx, "review", "issue_id = ? AND reviewer_team_id = ? AND type = ?", issue.ID, reviewer.ID, issues_model.ReviewTypeRequest)))
+		}
+		endReviewRequestSpan(span, err)
+	}()
 	err = isValidTeamReviewRequest(ctx, reviewer, doer, isAdd, issue)
 	if err != nil {
 		return nil, err
@@ -206,6 +264,7 @@ func ReviewRequestNotify(ctx context.Context, issue *issues_model.Issue, doer *u
 		} else if reviewNotifier.ReviewTeam != nil {
 			if err := teamReviewRequestNotify(ctx, issue, issue.Poster, reviewNotifier.ReviewTeam, reviewNotifier.IsAdd, reviewNotifier.Comment); err != nil {
 				log.Error("teamReviewRequestNotify: %v", err)
+				failSpan(trace.SpanFromContext(ctx), err)
 			}
 		}
 	}
@@ -255,6 +314,7 @@ func CanDoerChangeReviewRequests(ctx context.Context, doer *user_model.User, rep
 	isCollaborator, err := repo_model.IsCollaborator(ctx, repo.ID, doer.ID)
 	if err != nil {
 		log.Error("IsCollaborator: %v", err)
+		failSpan(trace.SpanFromContext(ctx), err)
 		return false
 	}
 	if isCollaborator {

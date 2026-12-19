@@ -8,7 +8,10 @@ import (
 	"fmt"
 
 	"gitea.dev/models/db"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -91,17 +94,35 @@ func GetIndexerStatus(ctx context.Context, repo *Repository, indexerType RepoInd
 }
 
 // UpdateIndexerStatus updates indexer status
-func UpdateIndexerStatus(ctx context.Context, repo *Repository, indexerType RepoIndexerType, sha string) error {
+func UpdateIndexerStatus(ctx context.Context, repo *Repository, indexerType RepoIndexerType, sha string) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_indexer_status_update", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("indexer_type", util.Iif(indexerType == RepoIndexerTypeCode, "code", "stats")),
+		attribute.String("commit_sha", sha),
+		attribute.Int64("indexer_status_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `repo_indexer_status` WHERE repo_id = ? AND indexer_type = ?", repo.ID, indexerType)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("indexer_status_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_indexer_status` WHERE repo_id = ? AND indexer_type = ?", repo.ID, indexerType)),
+				attribute.String("indexer_sha_after", readSQLString(ctx, "SELECT commit_sha FROM `repo_indexer_status` WHERE repo_id = ? AND indexer_type = ?", repo.ID, indexerType)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
 	status, err := GetIndexerStatus(ctx, repo, indexerType)
 	if err != nil {
 		return fmt.Errorf("UpdateIndexerStatus: Unable to getIndexerStatus for repo: %s Error: %w", repo.FullName(), err)
 	}
+	span.SetAttributes(attribute.String("indexer_sha_before", status.CommitSha))
 
 	if len(status.CommitSha) == 0 {
 		status.CommitSha = sha
-		if err := db.Insert(ctx, status); err != nil {
+		if err = db.Insert(ctx, status); err != nil {
 			return fmt.Errorf("UpdateIndexerStatus: Unable to insert repoIndexerStatus for repo: %s Sha: %s Error: %w", repo.FullName(), sha, err)
 		}
+		outcome = "inserted"
 		return nil
 	}
 	status.CommitSha = sha
@@ -110,5 +131,6 @@ func UpdateIndexerStatus(ctx context.Context, repo *Repository, indexerType Repo
 	if err != nil {
 		return fmt.Errorf("UpdateIndexerStatus: Unable to update repoIndexerStatus for repo: %s Sha: %s Error: %w", repo.FullName(), sha, err)
 	}
+	outcome = "updated"
 	return nil
 }

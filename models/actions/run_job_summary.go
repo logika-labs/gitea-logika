@@ -10,6 +10,9 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -75,18 +78,32 @@ func GetActionRunJobSummary(ctx context.Context, repoID, runID, runAttemptID, jo
 // aggregate size of summaries for a single job attempt over MaxJobSummaryAggregateSize.
 var ErrJobSummaryAggregateExceeded = util.NewInvalidArgumentErrorf("job summary aggregate size exceeded")
 
-func UpsertActionRunJobSummary(ctx context.Context, repoID, runID, runAttemptID, jobID, stepIndex int64, contentType string, content []byte) error {
+func UpsertActionRunJobSummary(ctx context.Context, repoID, runID, runAttemptID, jobID, stepIndex int64, contentType string, content []byte) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_job_summary_upsert", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("run_id", runID),
+		attribute.Int64("job_id", jobID),
+		attribute.Int64("summary_step_index", stepIndex),
+		attribute.String("summary_content_type", contentType),
+		attribute.Int("summary_size", len(content)),
+	))
+	outcome := "failed"
+	defer func() { endSpan(span, err, outcome) }()
 	if runID <= 0 || jobID <= 0 || repoID <= 0 || stepIndex < 0 {
+		outcome = "refused_invalid_target"
 		return util.ErrInvalidArgument
 	}
 	if len(content) == 0 {
 		// Treat empty summaries as no-op; runner may create SUMMARY.md but never write to it.
+		outcome = "skipped_empty"
 		return nil
 	}
 	if len(content) > MaxJobSummarySize {
+		outcome = "refused_too_large"
 		return util.ErrInvalidArgument
 	}
 	if contentType != JobSummaryContentTypeMarkdown {
+		outcome = "refused_content_type"
 		return util.ErrInvalidArgument
 	}
 
@@ -98,11 +115,14 @@ func UpsertActionRunJobSummary(ctx context.Context, repoID, runID, runAttemptID,
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("summary_other_size", otherSize))
 	if otherSize+int64(len(content)) > MaxJobSummaryAggregateSize {
+		outcome = "refused_aggregate_exceeded"
 		return ErrJobSummaryAggregateExceeded
 	}
 
 	now := timeutil.TimeStampNow()
+	outcome = "stored"
 	return upsertActionRunJobSummary(ctx, &ActionRunJobSummary{
 		RepoID:       repoID,
 		RunID:        runID,

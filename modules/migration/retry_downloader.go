@@ -6,7 +6,14 @@ package migration
 import (
 	"context"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/migration")
 
 var _ Downloader = &RetryDownloader{}
 
@@ -26,20 +33,40 @@ func NewRetryDownloader(downloader Downloader, retryTimes, retryDelay int) *Retr
 	}
 }
 
-func (d *RetryDownloader) retry(ctx context.Context, work func(context.Context) error) error {
-	var (
-		times = d.RetryTimes
-		err   error
-	)
+func (d *RetryDownloader) retry(ctx context.Context, op string, work func(context.Context) error) (err error) {
+	attempts := 0
+	outcome := "done"
+	ctx, span := tracer.Start(ctx, "migration_download", trace.WithAttributes(
+		attribute.String("migration_download_op", op),
+		attribute.Int64("migration_retry_limit", int64(d.RetryTimes)),
+	))
+	defer func() {
+		span.SetAttributes(attribute.Int64("migration_attempts", int64(attempts)), attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	times := d.RetryTimes
 	for ; times > 0; times-- {
+		attempts++
 		if err = work(ctx); err == nil {
+			outcome = "done"
 			return nil
 		}
 		if IsErrNotSupported(err) {
+			outcome = "not_supported"
 			return err
 		}
+		outcome = "failed"
+		_, attemptSpan := tracer.Start(ctx, "migration_download.attempt_failed")
+		attemptSpan.RecordError(err)
+		attemptSpan.SetStatus(codes.Error, err.Error())
+		attemptSpan.End()
 		select {
 		case <-ctx.Done():
+			outcome = "cancelled"
 			return ctx.Err()
 		case <-time.After(time.Second * time.Duration(d.RetryDelay)):
 		}
@@ -54,7 +81,7 @@ func (d *RetryDownloader) GetRepoInfo(ctx context.Context) (*Repository, error) 
 		err  error
 	)
 
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetRepoInfo", func(ctx context.Context) error {
 		repo, err = d.Downloader.GetRepoInfo(ctx)
 		return err
 	})
@@ -69,7 +96,7 @@ func (d *RetryDownloader) GetTopics(ctx context.Context) ([]string, error) {
 		err    error
 	)
 
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetTopics", func(ctx context.Context) error {
 		topics, err = d.Downloader.GetTopics(ctx)
 		return err
 	})
@@ -84,7 +111,7 @@ func (d *RetryDownloader) GetMilestones(ctx context.Context) ([]*Milestone, erro
 		err        error
 	)
 
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetMilestones", func(ctx context.Context) error {
 		milestones, err = d.Downloader.GetMilestones(ctx)
 		return err
 	})
@@ -99,7 +126,7 @@ func (d *RetryDownloader) GetReleases(ctx context.Context) ([]*Release, error) {
 		err      error
 	)
 
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetReleases", func(ctx context.Context) error {
 		releases, err = d.Downloader.GetReleases(ctx)
 		return err
 	})
@@ -114,7 +141,7 @@ func (d *RetryDownloader) GetLabels(ctx context.Context) ([]*Label, error) {
 		err    error
 	)
 
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetLabels", func(ctx context.Context) error {
 		labels, err = d.Downloader.GetLabels(ctx)
 		return err
 	})
@@ -130,7 +157,7 @@ func (d *RetryDownloader) GetIssues(ctx context.Context, page, perPage int) ([]*
 		err    error
 	)
 
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetIssues", func(ctx context.Context) error {
 		issues, isEnd, err = d.Downloader.GetIssues(ctx, page, perPage)
 		return err
 	})
@@ -146,7 +173,7 @@ func (d *RetryDownloader) GetComments(ctx context.Context, commentable Commentab
 		err      error
 	)
 
-	err = d.retry(ctx, func(context.Context) error {
+	err = d.retry(ctx, "GetComments", func(context.Context) error {
 		comments, isEnd, err = d.Downloader.GetComments(ctx, commentable)
 		return err
 	})
@@ -162,7 +189,7 @@ func (d *RetryDownloader) GetPullRequests(ctx context.Context, page, perPage int
 		isEnd bool
 	)
 
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetPullRequests", func(ctx context.Context) error {
 		prs, isEnd, err = d.Downloader.GetPullRequests(ctx, page, perPage)
 		return err
 	})
@@ -176,7 +203,7 @@ func (d *RetryDownloader) GetReviews(ctx context.Context, reviewable Reviewable)
 		reviews []*Review
 		err     error
 	)
-	err = d.retry(ctx, func(ctx context.Context) error {
+	err = d.retry(ctx, "GetReviews", func(ctx context.Context) error {
 		reviews, err = d.Downloader.GetReviews(ctx, reviewable)
 		return err
 	})

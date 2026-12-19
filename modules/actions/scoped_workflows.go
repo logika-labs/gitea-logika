@@ -12,6 +12,9 @@ import (
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	webhook_module "gitea.dev/modules/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ListScopedWorkflows lists scoped workflow files (under SCOPED_WORKFLOW_DIRS) at the given commit.
@@ -68,7 +71,22 @@ func MatchScopedWorkflows(
 	inputEvent webhook_module.HookEventType,
 	payload api.Payloader,
 ) (matched, filtered []*DetectedWorkflow) {
+	eventsConsidered := 0
+	_, span := tracer.Start(ctx, "actions_scoped_workflows_match", trace.WithAttributes(
+		attribute.String("actions_trigger_event", string(inputEvent)),
+		attribute.Int64("actions_workflow_files", int64(len(parsed))),
+	))
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("actions_workflow_events", int64(eventsConsidered)),
+			attribute.Int64("actions_workflows_matched", int64(len(matched))),
+			attribute.Int64("actions_workflows_filtered", int64(len(filtered))),
+			attribute.StringSlice("actions_workflows_matched_names", detectedNames(matched)),
+		)
+		span.End()
+	}()
 	for _, p := range parsed {
+		eventsConsidered += len(p.Events)
 		for _, evt := range p.Events {
 			if evt.IsSchedule() {
 				// schedule is a non-target for scoped workflows

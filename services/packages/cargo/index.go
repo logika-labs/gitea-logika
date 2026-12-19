@@ -21,6 +21,7 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
+	packages_service "gitea.dev/services/packages"
 	repo_service "gitea.dev/services/repository"
 	files_service "gitea.dev/services/repository/files"
 )
@@ -47,7 +48,10 @@ func BuildPackagePath(name string) string {
 	}
 }
 
-func InitializeIndexRepository(ctx context.Context, doer, owner *user_model.User) error {
+func InitializeIndexRepository(ctx context.Context, doer, owner *user_model.User) (err error) {
+	ctx, span := packages_service.StartIndexBuild(ctx, packages_model.TypeCargo, owner.ID, "init")
+	defer func() { packages_service.FinishIndexBuild(span, err) }()
+
 	repo, err := getOrCreateIndexRepository(ctx, doer, owner)
 	if err != nil {
 		return err
@@ -60,7 +64,10 @@ func InitializeIndexRepository(ctx context.Context, doer, owner *user_model.User
 	return nil
 }
 
-func RebuildIndex(ctx context.Context, doer, owner *user_model.User) error {
+func RebuildIndex(ctx context.Context, doer, owner *user_model.User) (err error) {
+	ctx, span := packages_service.StartIndexBuild(ctx, packages_model.TypeCargo, owner.ID, "all")
+	defer func() { packages_service.FinishIndexBuild(span, err) }()
+
 	repo, err := getOrCreateIndexRepository(ctx, doer, owner)
 	if err != nil {
 		return err
@@ -105,7 +112,10 @@ func RebuildIndex(ctx context.Context, doer, owner *user_model.User) error {
 	)
 }
 
-func UpdatePackageIndexIfExists(ctx context.Context, doer, owner *user_model.User, packageID int64) error {
+func UpdatePackageIndexIfExists(ctx context.Context, doer, owner *user_model.User, packageID int64) (err error) {
+	ctx, span := packages_service.StartIndexBuild(ctx, packages_model.TypeCargo, owner.ID, "specific")
+	defer func() { packages_service.FinishIndexBuild(span, err) }()
+
 	// We do not want to force the creation of the repo here
 	// cargo http index does not rely on the repo itself,
 	// so if the repo does not exist, we just do nothing.

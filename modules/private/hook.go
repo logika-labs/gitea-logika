@@ -94,26 +94,26 @@ func newInternalRequestAPIForHooks(ctx context.Context, hookName, ownerName, rep
 // HookPreReceive check whether the provided commits are allowed
 func HookPreReceive(ctx context.Context, ownerName, repoName string, opts HookOptions) ResponseExtra {
 	req := newInternalRequestAPIForHooks(ctx, "pre-receive", ownerName, repoName, opts)
-	_, extra := requestJSONResp(req, &ResponseText{})
+	_, extra := requestJSONResp(ctx, "hook/pre-receive", req, &ResponseText{})
 	return extra
 }
 
 // HookPostReceive updates services and users
 func HookPostReceive(ctx context.Context, ownerName, repoName string, opts HookOptions) (*HookPostReceiveResult, ResponseExtra) {
 	req := newInternalRequestAPIForHooks(ctx, "post-receive", ownerName, repoName, opts)
-	return requestJSONResp(req, &HookPostReceiveResult{})
+	return requestJSONResp(ctx, "hook/post-receive", req, &HookPostReceiveResult{})
 }
 
 // HookProcReceive proc-receive hook
 func HookProcReceive(ctx context.Context, ownerName, repoName string, opts HookOptions) (*HookProcReceiveResult, ResponseExtra) {
 	req := newInternalRequestAPIForHooks(ctx, "proc-receive", ownerName, repoName, opts)
-	return requestJSONResp(req, &HookProcReceiveResult{})
+	return requestJSONResp(ctx, "hook/proc-receive", req, &HookProcReceiveResult{})
 }
 
 // SSHLog sends ssh error log response
 func SSHLog(ctx context.Context, isErr bool, msg string) error {
 	reqURL := setting.LocalURL + "api/internal/ssh/log"
 	req := newInternalRequestAPI(ctx, reqURL, "POST", &SSHLogOption{IsError: isErr, Message: msg})
-	_, extra := requestJSONResp(req, &ResponseText{})
+	_, extra := requestJSONResp(ctx, "ssh/log", req, &ResponseText{})
 	return extra.Error
 }

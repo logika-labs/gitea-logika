@@ -23,6 +23,10 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Requester func(context.Context, *webhook_model.Webhook, *webhook_model.HookTask) (req *http.Request, body []byte, err error)
@@ -83,8 +87,10 @@ func handler(items ...int64) []int64 {
 		if err != nil {
 			if errors.Is(err, util.ErrNotExist) {
 				log.Warn("GetHookTaskByID[%d] warn: %v", taskID, err)
+				skipDelivery(ctx, taskID, "skipped_task_missing", nil)
 			} else {
 				log.Error("GetHookTaskByID[%d] failed: %v", taskID, err)
+				skipDelivery(ctx, taskID, "failed", err)
 			}
 			continue
 		}
@@ -92,11 +98,12 @@ func handler(items ...int64) []int64 {
 		if task.IsDelivered {
 			// Already delivered in the meantime
 			log.Trace("Task[%d] has already been delivered", task.ID)
+			skipDelivery(ctx, taskID, "skipped_already_delivered", nil)
 			continue
 		}
 
 		if err := Deliver(ctx, task); err != nil {
-			log.Error("Unable to deliver webhook task[%d]: %v", task.ID, err)
+			log.Warn("Unable to deliver webhook task[%d]: %v", task.ID, err) // our own failures fail the webhook_deliver span
 		}
 	}
 
@@ -133,8 +140,23 @@ func checkBranchFilter(branchFilter string, ref git.RefName) bool {
 // Unlike PrepareWebhook, it ignores event subscriptions and branch filters so the
 // Test Push Event control can verify delivery even when those gates would suppress
 // a real event.
-func PrepareTestWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) error {
+func PrepareTestWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) (err error) {
+	ctx, span := tracer.Start(ctx, "webhook_test_prepare", trace.WithAttributes(
+		attribute.Int64("hook_id", w.ID),
+		attribute.String("hook_event", string(event)),
+		attribute.Bool("webhooks_disabled", setting.DisableWebhooks),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	if setting.DisableWebhooks {
+		outcome = "skipped_webhooks_disabled"
 		return nil
 	}
 
@@ -152,21 +174,42 @@ func PrepareTestWebhook(ctx context.Context, w *webhook_model.Webhook, event web
 	if err != nil {
 		return fmt.Errorf("CreateHookTask for %s: %w", event, err)
 	}
+	span.SetAttributes(attribute.Int64("hook_task_id", task.ID))
 
-	return enqueueHookTask(task.ID)
+	if err = enqueueHookTask(task.ID); err != nil {
+		return err
+	}
+	outcome = "task_created"
+	return nil
 }
 
 // PrepareWebhook creates a hook task and enqueues it for processing.
 // The payload is saved as-is. The adjustments depending on the webhook type happen
 // right before delivery, in the [Deliver] method.
 func PrepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) error {
+	_, err := prepareWebhook(ctx, w, event, p)
+	return err
+}
+
+func hookEventsMode(w *webhook_model.Webhook) string {
+	switch {
+	case w.SendEverything:
+		return "send_everything"
+	case w.PushOnly:
+		return "push_only"
+	}
+	return "choose_events"
+}
+
+// prepareWebhook returns its decision for the hook, logged by PrepareWebhooks
+func prepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook_module.HookEventType, p api.Payloader) (string, error) {
 	// Skip sending if webhooks are disabled.
 	if setting.DisableWebhooks {
-		return nil
+		return "skipped_webhooks_disabled", nil
 	}
 
 	if !w.HasEvent(event) {
-		return nil
+		return "skipped_event", nil
 	}
 
 	// Avoid sending "0 new commits" to non-integration relevant webhooks (e.g. slack, discord, etc.).
@@ -174,20 +217,20 @@ func PrepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook
 	if pushEvent, ok := p.(*api.PushPayload); ok &&
 		w.Type != webhook_module.GITEA && w.Type != webhook_module.GOGS &&
 		len(pushEvent.Commits) == 0 {
-		return nil
+		return "skipped_empty_push", nil
 	}
 
 	// If payload has no associated branch (e.g. it's a new tag, issue, etc.), branch filter has no effect.
 	if ref := getPayloadRef(p); ref != "" {
 		// Check the payload's git ref against the webhook's branch filter.
 		if !checkBranchFilter(w.BranchFilter, ref) {
-			return nil
+			return "skipped_branch", nil
 		}
 	}
 
 	payload, err := p.JSONPayload()
 	if err != nil {
-		return fmt.Errorf("JSONPayload for %s: %w", event, err)
+		return "failed", fmt.Errorf("JSONPayload for %s: %w", event, err)
 	}
 
 	task, err := webhook_model.CreateHookTask(ctx, &webhook_model.HookTask{
@@ -197,14 +240,35 @@ func PrepareWebhook(ctx context.Context, w *webhook_model.Webhook, event webhook
 		PayloadVersion: 2,
 	})
 	if err != nil {
-		return fmt.Errorf("CreateHookTask for %s: %w", event, err)
+		return "failed", fmt.Errorf("CreateHookTask for %s: %w", event, err)
 	}
 
-	return enqueueHookTask(task.ID)
+	if err := enqueueHookTask(task.ID); err != nil {
+		return "failed", err
+	}
+	return "task_created", nil
 }
 
 // PrepareWebhooks adds new webhooks to task queue for given payload.
-func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_module.HookEventType, p api.Payloader) error {
+func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_module.HookEventType, p api.Payloader) (err error) {
+	ctx, span := tracer.Start(ctx, "webhook_prepare", trace.WithAttributes(
+		attribute.String("hook_event", string(event)),
+	))
+	hooksFound, tasksCreated := 0, 0
+	defer func() {
+		span.SetAttributes(attribute.Int64("hooks_found", int64(hooksFound)), attribute.Int64("hook_tasks_created", int64(tasksCreated)))
+		outcome := util.Iif(hooksFound == 0, "skipped_no_hooks", "done")
+		if err != nil {
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+	if source.Repository != nil {
+		span.SetAttributes(attribute.Int64("repo_id", source.Repository.ID))
+	}
 	owner := source.Owner
 
 	var ws []*webhook_model.Webhook
@@ -224,6 +288,7 @@ func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_modu
 
 	// append additional webhooks of a user or organization
 	if owner != nil {
+		span.SetAttributes(attribute.Int64("owner_id", owner.ID))
 		ownerHooks, err := db.Find[webhook_model.Webhook](ctx, webhook_model.ListWebhookOptions{
 			OwnerID:  owner.ID,
 			IsActive: optional.Some(true),
@@ -240,25 +305,74 @@ func PrepareWebhooks(ctx context.Context, source EventSource, event webhook_modu
 		return fmt.Errorf("GetSystemWebhooks: %w", err)
 	}
 	ws = append(ws, systemHooks...)
+	hooksFound = len(ws)
 
 	if len(ws) == 0 {
 		return nil
 	}
 
+	ref := getPayloadRef(p)
+	pushCommits := -1
+	if pushEvent, ok := p.(*api.PushPayload); ok {
+		pushCommits = len(pushEvent.Commits)
+	}
 	for _, w := range ws {
-		if err := PrepareWebhook(ctx, w, event, p); err != nil {
+		decision, err := prepareWebhook(ctx, w, event, p)
+		mode, chosen := hookEventsMode(w), []string{}
+		if mode == "choose_events" {
+			chosen = w.EventsArray()
+		}
+		_, hookSpan := tracer.Start(ctx, "webhook_prepare.hook", trace.WithAttributes(
+			attribute.Int64("hook_id", w.ID),
+			attribute.String("hook_type", w.Type),
+			attribute.String("hook_event", string(event)),
+			attribute.String("hook_events_mode", mode),
+			attribute.StringSlice("hook_chosen_events", chosen),
+			attribute.String("hook_branch_filter", w.BranchFilter),
+			attribute.String("payload_ref", ref.String()),
+			attribute.String("payload_branch", ref.BranchName()),
+			attribute.Int64("push_commits", int64(pushCommits)),
+			attribute.String("hook_decision", decision),
+		))
+		hookSpan.End()
+		if err != nil {
 			return err
+		}
+		if decision == "task_created" {
+			tasksCreated++
 		}
 	}
 	return nil
 }
 
 // ReplayHookTask replays a webhook task
-func ReplayHookTask(ctx context.Context, w *webhook_model.Webhook, uuid string) error {
+func ReplayHookTask(ctx context.Context, w *webhook_model.Webhook, uuid string) (err error) {
+	ctx, span := tracer.Start(ctx, "webhook_replay", trace.WithAttributes(
+		attribute.Int64("hook_id", w.ID),
+		attribute.Int64("repo_id", w.RepoID),
+		attribute.Int64("owner_id", w.OwnerID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	task, err := webhook_model.ReplayHookTask(ctx, w.ID, uuid)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			outcome = "refused_not_found"
+		}
 		return err
 	}
+	span.SetAttributes(attribute.Int64("hook_task_id", task.ID), attribute.Bool("replay_task_delivered", task.IsDelivered))
 
-	return enqueueHookTask(task.ID)
+	if err = enqueueHookTask(task.ID); err != nil {
+		return err
+	}
+	outcome = "replayed"
+	return nil
 }

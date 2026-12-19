@@ -8,8 +8,11 @@ import (
 
 	"gitea.dev/modules/git"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetNote Get a note corresponding to a single commit from a repository
@@ -50,6 +53,8 @@ func GetNote(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetNote"))
+	defer span.End()
 
 	sha := ctx.PathParam("sha")
 	if !git.IsValidRefPattern(sha) {

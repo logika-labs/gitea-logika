@@ -9,6 +9,9 @@ import (
 
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // IssueUser represents an issue-user relation.
@@ -51,7 +54,15 @@ func NewIssueUsers(ctx context.Context, repo *repo_model.Repository, issue *Issu
 		})
 	}
 
-	return db.Insert(ctx, issueUsers)
+	if err := db.Insert(ctx, issueUsers); err != nil {
+		return err
+	}
+	posterRows, err := countRows(ctx, "issue_user", "issue_id = ? AND uid = ?", issue.ID, issue.PosterID)
+	if err != nil {
+		return err
+	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("issue_users_created", int64(len(issueUsers))), attribute.Int64("issue_poster_user_rows", posterRows))
+	return nil
 }
 
 // UpdateIssueUserByRead updates issue-user relation for reading.

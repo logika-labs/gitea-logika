@@ -13,6 +13,7 @@ import (
 	"strconv"
 
 	"gitea.dev/models/gituser"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/charset"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/languagestats"
@@ -21,6 +22,7 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
@@ -41,6 +43,9 @@ type blameRow struct {
 
 // RefBlame render blame page
 func RefBlame(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "blame", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["IsBlame"] = true
 	prepareRepoViewContent(ctx, ctx.Repo.RefTypeNameSubURL())
 

@@ -25,7 +25,17 @@ import (
 	incoming_payload "gitea.dev/services/mailer/incoming/payload"
 	sender_service "gitea.dev/services/mailer/sender"
 	"gitea.dev/services/mailer/token"
+
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+// recordMailFallback fails the caller's mail_compose span where composing fell back to a degraded mail
+func recordMailFallback(ctx context.Context, err error) {
+	span := trace.SpanFromContext(ctx)
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+}
 
 // maxEmailBodySize is the approximate maximum size of an email body in bytes
 // Many e-mail service providers have limitations on the size of the email body, it's usually from 10MB to 25MB
@@ -79,6 +89,7 @@ func composeIssueCommentMessages(ctx context.Context, comment *mailComment, lang
 		bodyAfterEmbedding, err := attEmbedder.Base64InlineImages(ctx, body)
 		if err != nil {
 			log.Error("Failed to embed images in mail body: %v", err)
+			recordMailFallback(ctx, err)
 		} else {
 			body = bodyAfterEmbedding
 		}
@@ -128,6 +139,7 @@ func composeIssueCommentMessages(ctx context.Context, comment *mailComment, lang
 		subject = util.IfZero(subject, fallback)
 	} else {
 		log.Error("ExecuteTemplate [%s]: %v", tplName+"/subject", err)
+		recordMailFallback(ctx, err)
 	}
 
 	subject = emoji.ReplaceAliases(subject)
@@ -138,6 +150,7 @@ func composeIssueCommentMessages(ctx context.Context, comment *mailComment, lang
 
 	if err := LoadedTemplates().BodyTemplates.ExecuteTemplate(&mailBody, tplName, mailMeta); err != nil {
 		log.Error("ExecuteTemplate [%s]: %v", tplName+"/body", err)
+		recordMailFallback(ctx, err)
 	}
 
 	// Make sure to compose independent messages to avoid leaking user emails
@@ -183,6 +196,7 @@ func composeIssueCommentMessages(ctx context.Context, comment *mailComment, lang
 				token, err := token.CreateToken(token.ReplyHandlerType, recipient, replyPayload)
 				if err != nil {
 					log.Error("CreateToken failed: %v", err)
+					recordMailFallback(ctx, err)
 				} else {
 					replyAddress := strings.Replace(setting.IncomingEmail.ReplyToAddress, setting.IncomingEmailTokenPlaceholder, token, 1)
 					msg.ReplyTo = replyAddress
@@ -195,6 +209,7 @@ func composeIssueCommentMessages(ctx context.Context, comment *mailComment, lang
 			token, err := token.CreateToken(token.UnsubscribeHandlerType, recipient, unsubscribePayload)
 			if err != nil {
 				log.Error("CreateToken failed: %v", err)
+				recordMailFallback(ctx, err)
 			} else {
 				unsubAddress := strings.Replace(setting.IncomingEmail.ReplyToAddress, setting.IncomingEmailTokenPlaceholder, token, 1)
 				listUnsubscribe = append(listUnsubscribe, "<mailto:"+unsubAddress+">")

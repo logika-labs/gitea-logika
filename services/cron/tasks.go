@@ -22,7 +22,13 @@ import (
 	"gitea.dev/modules/translation"
 
 	"github.com/go-co-op/gocron/v2"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/cron")
 
 var (
 	lock     = sync.Mutex{}
@@ -65,11 +71,41 @@ func (t *Task) GetConfig() Config {
 
 // Run will run the task incrementing the cron counter with no user defined
 func (t *Task) Run() {
-	t.RunWithUser(&user_model.User{
+	t.runAs(cronTriggerManual)
+}
+
+func (t *Task) runScheduled() {
+	t.runAs(cronTriggerSchedule)
+}
+
+func (t *Task) runAtStart() {
+	t.runAs(cronTriggerStart)
+}
+
+func (t *Task) runAs(trigger string) {
+	t.runWithUser(&user_model.User{
 		ID:        -1,
 		Name:      "(Cron)",
 		LowerName: "(cron)",
-	}, t.config)
+	}, t.config, trigger)
+}
+
+const (
+	cronTriggerSchedule = "schedule"
+	cronTriggerStart    = "start"
+	cronTriggerManual   = "manual"
+)
+
+func configOlderThan(config Config) (time.Duration, bool) {
+	switch c := config.(type) {
+	case *OlderThanConfig:
+		return c.OlderThan, true
+	case *CleanupHookTaskConfig:
+		return c.OlderThan, true
+	case *GCLFSConfig:
+		return c.OlderThan, true
+	}
+	return 0, false
 }
 
 func getCronTaskLockKey(name string) string {
@@ -78,29 +114,66 @@ func getCronTaskLockKey(name string) string {
 
 // RunWithUser will run the task incrementing the cron counter at the time with User
 func (t *Task) RunWithUser(doer *user_model.User, config Config) {
+	t.runWithUser(doer, config, cronTriggerManual)
+}
+
+func (t *Task) runWithUser(doer *user_model.User, config Config, trigger string) {
+	if config == nil {
+		config = t.config
+	}
+	actorID := int64(0)
+	if doer != nil {
+		actorID = doer.ID
+	}
+	attrs := []attribute.KeyValue{
+		attribute.String("cron_task_name", t.Name),
+		attribute.String("cron_trigger", trigger),
+		attribute.Int64("actor_id", actorID),
+		attribute.Bool("cron_task_enabled", config.IsEnabled()),
+		attribute.Bool("cron_task_run_at_start", config.DoRunAtStart()),
+		attribute.Bool("cron_notice_on_success", config.DoNoticeOnSuccess()),
+	}
+	if olderThan, ok := configOlderThan(config); ok {
+		attrs = append(attrs, attribute.Int64("cron_older_than_seconds", int64(olderThan/time.Second)))
+	}
+	_, span := tracer.Start(graceful.GetManager().ShutdownContext(), "cron_task_run", trace.WithNewRoot(), trace.WithAttributes(attrs...))
+	outcome := "failed"
+	noticeCreated := false
+	var runErr error
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Bool("cron_notice_created", noticeCreated))
+		if runErr != nil {
+			span.RecordError(runErr)
+			span.SetStatus(codes.Error, runErr.Error())
+		}
+		span.End()
+	}()
+
 	locked, releaser, err := globallock.TryLock(graceful.GetManager().ShutdownContext(), getCronTaskLockKey(t.Name))
 	if err != nil {
+		runErr = err
 		log.Error("Failed to acquire lock for cron task %q: %v", t.Name, err)
 		return
 	}
 	if !locked {
+		outcome = "skipped_running"
 		log.Trace("a cron task %q is already running", t.Name)
 		return
 	}
 	defer releaser()
 
 	t.lock.Lock()
-	if config == nil {
-		config = t.config
-	}
 	t.ExecTimes++
 	t.lock.Unlock()
 
 	graceful.GetManager().RunWithShutdownContext(func(baseCtx context.Context) {
+		baseCtx = trace.ContextWithSpan(baseCtx, span)
 		defer func() {
 			if err := recover(); err != nil {
 				// Recover a panic within the execution of the task.
 				combinedErr := fmt.Errorf("%s\n%s", err, log.Stack(2))
+				outcome = "panicked"
+				runErr = combinedErr
 				log.Error("PANIC whilst running task: %s Value: %v", t.Name, combinedErr)
 			}
 		}()
@@ -124,10 +197,12 @@ func (t *Task) RunWithUser(doer *user_model.User, config Config) {
 			var status string
 			if errCancelled, ok := err.(db.ErrCancelled); ok {
 				status = "cancelled"
+				outcome = "cancelled"
 				message = errCancelled.Message
 			} else {
 				status = "error"
 				message = err.Error()
+				runErr = err
 			}
 
 			t.lock.Lock()
@@ -138,6 +213,8 @@ func (t *Task) RunWithUser(doer *user_model.User, config Config) {
 
 			if err := system_model.CreateNotice(ctx, system_model.NoticeTask, config.FormatMessage(translation.NewLocale("en-US"), t.Name, "cancelled", doerName, message)); err != nil {
 				log.Error("CreateNotice: %v", err)
+			} else {
+				noticeCreated = true
 			}
 			return
 		}
@@ -147,10 +224,13 @@ func (t *Task) RunWithUser(doer *user_model.User, config Config) {
 		t.LastMessage = ""
 		t.LastDoer = doerName
 		t.lock.Unlock()
+		outcome = "done"
 
 		if config.DoNoticeOnSuccess() {
 			if err := system_model.CreateNotice(ctx, system_model.NoticeTask, config.FormatMessage(translation.NewLocale("en-US"), t.Name, "finished", doerName)); err != nil {
 				log.Error("CreateNotice: %v", err)
+			} else {
+				noticeCreated = true
 			}
 		}
 	})
@@ -166,15 +246,31 @@ func GetTask(name string) *Task {
 }
 
 // RegisterTask allows a task to be registered with the cron service
-func RegisterTask[T Config](name string, config T, fun func(context.Context, *user_model.User, T) error) error {
+func RegisterTask[T Config](name string, config T, fun func(context.Context, *user_model.User, T) error) (err error) {
 	log.Debug("Registering task: %s", name)
+	_, span := tracer.Start(graceful.GetManager().ShutdownContext(), "cron_task_register", trace.WithNewRoot(), trace.WithAttributes(attribute.String("cron_task_name", name)))
+	outcome := "failed"
+	scheduled := false
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Bool("cron_task_enabled", config.IsEnabled()),
+			attribute.Bool("cron_task_scheduled", scheduled),
+			attribute.String("cron_task_schedule", config.GetSchedule()),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	i18nKey := "admin.dashboard." + name
 	if value := translation.NewLocale("en-US").TrString(i18nKey); value == i18nKey {
 		return fmt.Errorf("translation is missing for task %q, please add translation for %q", name, i18nKey)
 	}
 
-	_, err := setting.GetCronSettings(name, config)
+	_, err = setting.GetCronSettings(name, config)
 	if err != nil {
 		log.Error("Unable to register cron task with name: %s Error: %v", name, err)
 		return err
@@ -201,17 +297,19 @@ func RegisterTask[T Config](name string, config T, fun func(context.Context, *us
 
 	if config.IsEnabled() {
 		// We cannot use the entry return as there is no way to lock it
-		if err := addTaskToScheduler(task); err != nil {
+		if err = addTaskToScheduler(task); err != nil {
 			return err
 		}
+		scheduled = true
 	}
 
 	tasks = append(tasks, task)
+	outcome = "registered"
 	tasksMap[task.Name] = task
 	if started && config.IsEnabled() && config.DoRunAtStart() {
 		lock.Unlock()
 		locked = false
-		task.Run()
+		task.runAtStart()
 	}
 
 	return nil
@@ -229,7 +327,7 @@ func addTaskToScheduler(task *Task) error {
 	withSeconds := scheduleHasSeconds(task.config.GetSchedule())
 	_, err := scheduler.NewJob(
 		gocron.CronJob(task.config.GetSchedule(), withSeconds),
-		gocron.NewTask(task.Run),
+		gocron.NewTask(task.runScheduled),
 		gocron.WithTags(tags...),
 	)
 	if err != nil {

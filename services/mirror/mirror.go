@@ -11,6 +11,9 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/queue"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // doMirrorSync causes this request to mirror itself
@@ -32,7 +35,19 @@ func doMirrorSync(ctx context.Context, req *SyncRequest) {
 var errLimit = errors.New("reached limit")
 
 // Update checks and updates mirror repositories.
-func Update(ctx context.Context, pullLimit, pushLimit int) error {
+func Update(ctx context.Context, pullLimit, pushLimit int) (err error) {
+	ctx, span := tracer.Start(ctx, "mirror_schedule", trace.WithAttributes(attribute.Int("pull_limit", pullLimit), attribute.Int("push_limit", pushLimit), attribute.Bool("mirror_enabled", setting.Mirror.Enabled)))
+	pullMirrorsRequested, pushMirrorsRequested, disconnected, alreadyQueued := 0, 0, 0, 0
+	defer func() {
+		if err != nil {
+			failCurrent(ctx, err)
+		}
+		span.SetAttributes(
+			attribute.Int("pull_mirrors_requested", pullMirrorsRequested), attribute.Int("push_mirrors_requested", pushMirrorsRequested),
+			attribute.Int("mirrors_disconnected", disconnected), attribute.Int("mirrors_already_queued", alreadyQueued),
+		)
+		span.End()
+	}()
 	if !setting.Mirror.Enabled {
 		log.Warn("Mirror feature disabled, but cron job enabled: skip update")
 		return nil
@@ -47,6 +62,7 @@ func Update(ctx context.Context, pullLimit, pushLimit int) error {
 		if m, ok := bean.(*repo_model.Mirror); ok {
 			if m.GetRepository(ctx) == nil {
 				log.Error("Disconnected mirror found: %d", m.ID)
+				disconnected++
 				return nil
 			}
 			repo = m.Repo
@@ -55,6 +71,7 @@ func Update(ctx context.Context, pullLimit, pushLimit int) error {
 		} else if m, ok := bean.(*repo_model.PushMirror); ok {
 			if m.GetRepository(ctx) == nil {
 				log.Error("Disconnected push-mirror found: %d", m.ID)
+				disconnected++
 				return nil
 			}
 			repo = m.Repo
@@ -75,6 +92,7 @@ func Update(ctx context.Context, pullLimit, pushLimit int) error {
 		// Push to the Queue
 		if err := PushToQueue(mirrorType, referenceID); err != nil {
 			if err == queue.ErrAlreadyInQueue {
+				alreadyQueued++
 				if mirrorType == PushMirrorType {
 					log.Trace("PushMirrors for %-v already queued for sync", repo)
 				} else {
@@ -87,7 +105,6 @@ func Update(ctx context.Context, pullLimit, pushLimit int) error {
 		return nil
 	}
 
-	pullMirrorsRequested := 0
 	if pullLimit != 0 {
 		if err := repo_model.MirrorsIterate(ctx, pullLimit, func(_ int, bean any) error {
 			if err := handler(bean); err != nil {
@@ -101,7 +118,6 @@ func Update(ctx context.Context, pullLimit, pushLimit int) error {
 		}
 	}
 
-	pushMirrorsRequested := 0
 	if pushLimit != 0 {
 		if err := repo_model.PushMirrorsIterate(ctx, pushLimit, func(idx int, bean any) error {
 			if err := handler(bean); err != nil {

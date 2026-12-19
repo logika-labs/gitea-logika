@@ -17,6 +17,9 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // CustomAvatarRelativePath returns repository custom avatar file path.
@@ -37,8 +40,23 @@ func (repo *Repository) RelAvatarLink(ctx context.Context) string {
 }
 
 // generateRandomAvatar generates a random avatar for repository.
-func generateRandomAvatar(ctx context.Context, repo *Repository) error {
+func generateRandomAvatar(ctx context.Context, repo *Repository) (err error) {
 	idToString := strconv.FormatInt(repo.ID, 10)
+	ctx, span := tracer.Start(ctx, "repo_avatar_generate", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("repo_avatar_requested", idToString),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			_, statErr := storage.RepoAvatars.Stat(idToString)
+			span.SetAttributes(
+				attribute.String("repo_avatar_after", readSQLString(ctx, "SELECT avatar FROM `repository` WHERE id = ?", repo.ID)),
+				attribute.Bool("repo_avatar_file_exists_after", statErr == nil),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
 
 	seed := idToString
 	img := avatar.RandomImageDefaultSize([]byte(seed))
@@ -53,10 +71,10 @@ func generateRandomAvatar(ctx context.Context, repo *Repository) error {
 
 	log.Info("New random avatar created for repository: %d", repo.ID)
 
-	if _, err := db.GetEngine(ctx).ID(repo.ID).Cols("avatar").NoAutoTime().Update(repo); err != nil {
+	if _, err = db.GetEngine(ctx).ID(repo.ID).Cols("avatar").NoAutoTime().Update(repo); err != nil {
 		return err
 	}
-
+	outcome = "done"
 	return nil
 }
 

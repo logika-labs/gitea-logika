@@ -17,6 +17,9 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const MailBatchSize = 100 // batch size used in mailIssueCommentBatch
@@ -25,7 +28,26 @@ const MailBatchSize = 100 // batch size used in mailIssueCommentBatch
 // This function sends two list of emails:
 // 1. Repository watchers (except for WIP pull requests) and users who are participated in comments.
 // 2. Users who are not in 1. but get mentioned in current issue/comment.
-func mailIssueCommentToParticipants(ctx context.Context, comment *mailComment, mentions []*user_model.User) error {
+func mailIssueCommentToParticipants(ctx context.Context, comment *mailComment, mentions []*user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "mail_compose", trace.WithAttributes(
+		attribute.String("mail_kind", "issue_participants"),
+		attribute.Int64("repo_id", comment.Issue.RepoID),
+		attribute.Int64("issue_id", comment.Issue.ID),
+		attribute.Int64("actor_id", comment.Doer.ID),
+		attribute.Int64("mail_action_type", int64(comment.ActionType)),
+		attribute.String("mail_doer_preference", comment.Doer.EmailNotificationsPreference),
+		attribute.Bool("mail_doer_forced", comment.ForceDoerNotification),
+	))
+	stats := newMailStats()
+	stats.reasons = map[int64]string{}
+	ctx = context.WithValue(ctx, mailStatsKey{}, stats)
+	defer func() {
+		stats.finish(err)
+		span.SetAttributes(attribute.Bool("mail_doer_mailed", stats.doerMailed), attribute.Int64("mail_muted_mailed", stats.mutedMailed))
+		stats.end(span)
+	}()
+	stats.doerID = comment.Doer.ID
+
 	// Required by the mail composer; make sure to load these before calling the async function
 	if err := comment.Issue.LoadRepo(ctx); err != nil {
 		return fmt.Errorf("LoadRepo: %w", err)
@@ -90,14 +112,17 @@ func mailIssueCommentToParticipants(ctx context.Context, comment *mailComment, m
 		return fmt.Errorf("GetRepoIgnorersIDs(%d): %w", comment.Issue.RepoID, err)
 	}
 	visited.AddMultiple(ignorers...)
+	stats.markReason("muted", ignorers...)
 
 	// Avoid mailing the doer
 	if comment.Doer.EmailNotificationsPreference != user_model.EmailNotificationsAndYourOwn && !comment.ForceDoerNotification {
 		visited.Add(comment.Doer.ID)
+		stats.markReason("doer", comment.Doer.ID)
 	}
 
 	// =========== Mentions ===========
-	if err = mailIssueCommentBatch(ctx, comment, mentions, visited, true, nil); err != nil {
+	stats.candidates += int64(len(mentions))
+	if err = mailIssueCommentBatch(ctx, comment, mentions, visited, true, nil, stats); err != nil {
 		return fmt.Errorf("mailIssueCommentBatch() mentions: %w", err)
 	}
 
@@ -107,19 +132,22 @@ func mailIssueCommentToParticipants(ctx context.Context, comment *mailComment, m
 		return fmt.Errorf("GetIssueWatchersIDs(%d): %w", comment.Issue.ID, err)
 	}
 	visited.AddMultiple(ids...)
+	stats.markReason("unwatched", ids...)
 
 	unfilteredUsers, err := user_model.GetMailableUsersByIDs(ctx, unfiltered, len(customWatchers) > 0)
 	if err != nil {
 		return err
 	}
-	if err = mailIssueCommentBatch(ctx, comment, unfilteredUsers, visited, false, customWatchers); err != nil {
+	span.SetAttributes(attribute.Int64("mail_candidate_ids", int64(len(unfiltered))))
+	stats.candidates += int64(len(unfilteredUsers))
+	if err = mailIssueCommentBatch(ctx, comment, unfilteredUsers, visited, false, customWatchers, stats); err != nil {
 		return fmt.Errorf("mailIssueCommentBatch(): %w", err)
 	}
 
 	return nil
 }
 
-func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*user_model.User, visited container.Set[int64], fromMention bool, customWatchers container.Set[int64]) error {
+func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*user_model.User, visited container.Set[int64], fromMention bool, customWatchers container.Set[int64], stats *mailStats) error {
 	checkUnit := unit.TypeIssues
 	if comment.Issue.IsPull {
 		checkUnit = unit.TypePullRequests
@@ -128,6 +156,7 @@ func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*u
 	langMap := make(map[string][]*user_model.User)
 	for _, user := range users {
 		if !user.IsMailable() {
+			stats.notMailable++
 			continue
 		}
 		// At this point we exclude:
@@ -135,19 +164,23 @@ func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*u
 		if !(user.EmailNotificationsPreference == user_model.EmailNotificationsEnabled ||
 			user.EmailNotificationsPreference == user_model.EmailNotificationsAndYourOwn ||
 			user.EmailNotificationsPreference == user_model.EmailNotificationsOnMention && (fromMention || customWatchers.Contains(user.ID))) {
+			stats.preference++
 			continue
 		}
 
 		// if we have already visited this user we exclude them
 		if !visited.Add(user.ID) {
+			stats.skipVisited(user.ID)
 			continue
 		}
 
 		// test if this user is allowed to see the issue/pull
 		if !access_model.CheckRepoUnitUser(ctx, comment.Issue.Repo, user, checkUnit) {
+			stats.noAccess++
 			continue
 		}
 
+		stats.accept(user.ID)
 		langMap[user.Language] = append(langMap[user.Language], user)
 	}
 
@@ -160,6 +193,7 @@ func mailIssueCommentBatch(ctx context.Context, comment *mailComment, users []*u
 			if err != nil {
 				return err
 			}
+			stats.queued(msgs)
 			SendAsync(msgs...)
 			receivers = receivers[:i]
 		}
@@ -198,11 +232,28 @@ func MailParticipants(ctx context.Context, issue *issues_model.Issue, doer *user
 }
 
 // SendIssueAssignedMail composes and sends issue assigned email
-func SendIssueAssignedMail(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, content string, comment *issues_model.Comment, recipients []*user_model.User) error {
+func SendIssueAssignedMail(ctx context.Context, issue *issues_model.Issue, doer *user_model.User, content string, comment *issues_model.Comment, recipients []*user_model.User) (err error) {
 	if setting.MailService == nil {
 		// No mail service configured
 		return nil
 	}
+	ctx, span := tracer.Start(ctx, "mail_compose", trace.WithAttributes(
+		attribute.String("mail_kind", "issue_assigned"),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.String("mail_doer_preference", doer.EmailNotificationsPreference),
+		attribute.Bool("mail_doer_forced", false),
+	))
+	stats := newMailStats()
+	stats.candidates = int64(len(recipients))
+	stats.doerID = doer.ID
+	ctx = context.WithValue(ctx, mailStatsKey{}, stats)
+	defer func() {
+		stats.finish(err)
+		span.SetAttributes(attribute.Bool("mail_doer_mailed", stats.doerMailed), attribute.Int64("mail_disabled_mailed", stats.disabledMailed))
+		stats.end(span)
+	}()
 
 	if err := issue.LoadRepo(ctx); err != nil {
 		log.Error("Unable to load repo [%d] for issue #%d [%d]. Error: %v", issue.RepoID, issue.Index, issue.ID, err)
@@ -212,7 +263,12 @@ func SendIssueAssignedMail(ctx context.Context, issue *issues_model.Issue, doer 
 	langMap := make(map[string][]*user_model.User)
 	for _, user := range recipients {
 		if !user.IsMailable() {
+			stats.notMailable++
 			continue
+		}
+		stats.accept(user.ID)
+		if user.EmailNotificationsPreference == user_model.EmailNotificationsDisabled {
+			stats.disabledMailed++
 		}
 		langMap[user.Language] = append(langMap[user.Language], user)
 	}
@@ -228,6 +284,7 @@ func SendIssueAssignedMail(ctx context.Context, issue *issues_model.Issue, doer 
 		if err != nil {
 			return err
 		}
+		stats.queued(msgs)
 		SendAsync(msgs...)
 	}
 	return nil

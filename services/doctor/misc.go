@@ -16,6 +16,7 @@ import (
 	"gitea.dev/modules/structs"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -31,11 +32,17 @@ func iterateRepositories(ctx context.Context, each func(*repo_model.Repository) 
 }
 
 func checkHooks(ctx context.Context, logger log.Logger, autofix bool) error {
+	numRepos, numNeedUpdate, numFixed := 0, 0, 0
+	defer func() { trace.SpanFromContext(ctx).SetAttributes(checkCounts(numRepos, numNeedUpdate, numFixed, 0)...) }()
 	if err := iterateRepositories(ctx, func(repo *repo_model.Repository) error {
+		numRepos++
 		results, err := git.CheckDelegateHooks(ctx, repo)
 		if err != nil {
 			logger.Critical("Unable to check delegate hooks for repo %-v. ERROR: %v", repo, err)
 			return fmt.Errorf("Unable to check delegate hooks for repo %-v. ERROR: %w", repo, err)
+		}
+		if len(results) > 0 {
+			numNeedUpdate++
 		}
 		if len(results) > 0 && autofix {
 			logger.Warn("Regenerated hooks for %s", repo.FullName())
@@ -43,6 +50,7 @@ func checkHooks(ctx context.Context, logger log.Logger, autofix bool) error {
 				logger.Critical("Unable to recreate delegate hooks for %-v. ERROR: %v", repo, err)
 				return fmt.Errorf("Unable to recreate delegate hooks for %-v. ERROR: %w", repo, err)
 			}
+			numFixed++
 		}
 		for _, result := range results {
 			logger.Warn(result)
@@ -71,6 +79,10 @@ func checkUserStarNum(ctx context.Context, logger log.Logger, autofix bool) erro
 func checkDaemonExport(ctx context.Context, logger log.Logger, autofix bool) error {
 	numRepos := 0
 	numNeedUpdate := 0
+	numFixed, numFixFailed := 0, 0
+	defer func() {
+		trace.SpanFromContext(ctx).SetAttributes(checkCounts(numRepos, numNeedUpdate, numFixed, numFixFailed)...)
+	}()
 	cache, err := lru.New[int64, *user_model.User](512)
 	if err != nil {
 		logger.Critical("Unable to create cache: %v", err)
@@ -102,12 +114,17 @@ func checkDaemonExport(ctx context.Context, logger log.Logger, autofix bool) err
 			if autofix {
 				if !isPublic && isExist {
 					if err = git.RemoveRepoFileOrDir(ctx, repo, daemonExportFile); err != nil {
+						numFixFailed++
 						log.Error("Failed to remove %s:%s: %v", repo.FullName(), daemonExportFile, err)
+					} else {
+						numFixed++
 					}
 				} else if isPublic && !isExist {
 					if f, err := git.CreateRepoFile(ctx, repo, daemonExportFile); err != nil {
+						numFixFailed++
 						log.Error("Failed to create %s:%s: %v", repo.FullName(), daemonExportFile, err)
 					} else {
+						numFixed++
 						f.Close()
 					}
 				}
@@ -132,6 +149,10 @@ func checkCommitGraph(ctx context.Context, logger log.Logger, autofix bool) erro
 	numRepos := 0
 	numNeedUpdate := 0
 	numWritten := 0
+	numNotWritten := 0
+	defer func() {
+		trace.SpanFromContext(ctx).SetAttributes(checkCounts(numRepos, numNeedUpdate, numWritten, numNotWritten)...)
+	}()
 	if err := iterateRepositories(ctx, func(repo *repo_model.Repository) error {
 		numRepos++
 
@@ -174,6 +195,7 @@ func checkCommitGraph(ctx context.Context, logger log.Logger, autofix bool) erro
 					numWritten++
 					logger.Info("Commit-graph written:    %s", repo.FullName())
 				} else {
+					numNotWritten++
 					logger.Warn("No commit-graph written: %s", repo.FullName())
 				}
 			}

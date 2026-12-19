@@ -5,6 +5,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	act_model "gitea.dev/actionslib/pkg/model"
@@ -14,13 +15,44 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 )
 
 // PrepareRunAndInsert prepares a run and inserts it into the database
 // It parses the workflow content, evaluates concurrency if needed, and inserts the run and its jobs into the database.
 // The title will be cut off at 255 characters if it's longer than 255 characters.
-func PrepareRunAndInsert(ctx context.Context, content []byte, run *actions_model.ActionRun, inputsWithDefaults map[string]any) error {
+func PrepareRunAndInsert(ctx context.Context, content []byte, run *actions_model.ActionRun, inputsWithDefaults map[string]any) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_run_insert", trace.WithAttributes(
+		attribute.Int64("repo_id", run.RepoID),
+		attribute.Int64("owner_id", run.OwnerID),
+		attribute.Int64("actor_id", run.TriggerUserID),
+		attribute.String("workflow_id", run.WorkflowID),
+		attribute.String("hook_event", string(run.Event)),
+		attribute.String("workflow_trigger_event", run.TriggerEvent),
+		attribute.Bool("run_is_fork_pull_request", run.IsForkPullRequest),
+		attribute.Bool("run_need_approval", run.NeedApproval),
+	))
+	if run.Event.IsPullRequest() || run.Event.IsPullRequestReview() {
+		if payload, perr := run.GetPullRequestEventPayload(); perr != nil {
+			span.RecordError(perr)
+			span.SetStatus(codes.Error, perr.Error())
+		} else if payload.PullRequest != nil && payload.PullRequest.Head != nil && payload.PullRequest.Head.Repository != nil {
+			span.SetAttributes(attribute.Int64("run_pr_head_repo_id", payload.PullRequest.Head.Repository.ID))
+		}
+	}
+	outcome := "failed"
+	defer func() {
+		if errors.Is(err, util.ErrInvalidArgument) || outcome == "refused_invalid_workflow" {
+			outcome = "refused_invalid_workflow"
+			span.SetAttributes(attribute.String("outcome", outcome))
+			span.End()
+			return
+		}
+		finishSpan(span, err, outcome)
+	}()
 	if run.WorkflowRepoID == 0 {
 		return fmt.Errorf("WorkflowRepoID must be set before insert (repo %d, workflow %q)", run.RepoID, run.WorkflowID)
 	}
@@ -36,6 +68,7 @@ func PrepareRunAndInsert(ctx context.Context, content []byte, run *actions_model
 
 	wfRawConcurrency, err := jobparser.ReadWorkflowRawConcurrency(content)
 	if err != nil {
+		outcome = "refused_invalid_workflow" // the workflow file is the repository's content
 		return fmt.Errorf("ReadWorkflowRawConcurrency: %w", err)
 	}
 
@@ -48,6 +81,19 @@ func PrepareRunAndInsert(ctx context.Context, content []byte, run *actions_model
 	if err != nil {
 		return fmt.Errorf("FindRunJob: %w", err)
 	}
+	outcome = "inserted"
+	jobsWaiting := 0
+	for _, job := range allJobs {
+		if job.Status == actions_model.StatusWaiting {
+			jobsWaiting++
+		}
+	}
+	span.SetAttributes(
+		attribute.Int64("run_id", run.ID),
+		attribute.Int64("run_index", run.Index),
+		attribute.Int64("run_jobs_stored", int64(len(allJobs))),
+		attribute.Int64("run_jobs_waiting_stored", int64(jobsWaiting)),
+	)
 
 	CreateCommitStatusForRunJobs(ctx, run, allJobs...)
 
@@ -121,6 +167,7 @@ func InsertRun(ctx context.Context, run *actions_model.ActionRun, content []byte
 		if err != nil {
 			return fmt.Errorf("parse workflow: %w", err)
 		}
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("run_jobs_parsed", int64(len(jobs))))
 		if len(jobs) > actions_model.MaxJobNumPerRun {
 			return runJobLimitError()
 		}

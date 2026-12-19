@@ -9,12 +9,17 @@ import (
 	"strings"
 
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared_user "gitea.dev/routers/web/shared/user"
 	"gitea.dev/services/context"
 )
 
 func IssuePullPosters(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issue_posters", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	isPullList := ctx.PathParam("type") == "pulls"
 	issuePosters(ctx, isPullList)
 }

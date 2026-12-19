@@ -6,6 +6,7 @@ package ldap
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -29,6 +30,35 @@ type SearchResult struct {
 	LowerName    string   // LowerName
 	Avatar       []byte
 	Groups       container.Set[string]
+}
+
+// searchTrace is what a sign-in search saw, for the caller's event
+type searchTrace struct {
+	reason             string
+	bindResultCode     int
+	userEntries        int
+	adminEntries       int
+	adminSearchFailed  bool
+	restrictedEntries  int
+	restrictedFailed   bool
+	groupsFound        int
+	groupsSearchFailed bool
+}
+
+func ldapResultCode(err error) int {
+	if ldapErr, ok := errors.AsType[*ldap.Error](err); ok {
+		return int(ldapErr.ResultCode)
+	}
+	return -1
+}
+
+func (t *searchTrace) userBindFailed(err error) {
+	t.bindResultCode = ldapResultCode(err)
+	if t.bindResultCode == ldap.LDAPResultInvalidCredentials {
+		t.reason = "refused_bad_credentials"
+	} else {
+		t.reason = "failed_bind_user"
+	}
 }
 
 func (source *Source) sanitizedUserQuery(username string) (string, bool) {
@@ -75,12 +105,13 @@ func (source *Source) sanitizedGroupDN(groupDn string) (string, bool) {
 	return groupDn, true
 }
 
-func (source *Source) findUserDN(l *ldap.Conn, name string) (string, bool) {
+func (source *Source) findUserDN(l *ldap.Conn, name string, trace *searchTrace) (string, bool) {
 	log.Trace("Search for LDAP user: %s", name)
 
 	// A search for the user.
 	userFilter, ok := source.sanitizedUserQuery(name)
 	if !ok {
+		trace.reason = "refused_invalid_name"
 		return "", false
 	}
 
@@ -91,17 +122,26 @@ func (source *Source) findUserDN(l *ldap.Conn, name string) (string, bool) {
 
 	// Ensure we found a user
 	sr, err := l.Search(search)
-	if err != nil || len(sr.Entries) < 1 {
+	if err != nil {
 		log.Debug("Failed search using filter[%s]: %v", userFilter, err)
+		trace.reason = "failed_user_search"
+		return "", false
+	}
+	trace.userEntries = len(sr.Entries)
+	if len(sr.Entries) < 1 {
+		log.Debug("Failed search using filter[%s]: no entries", userFilter)
+		trace.reason = "refused_user_not_found"
 		return "", false
 	} else if len(sr.Entries) > 1 {
 		log.Debug("Filter '%s' returned more than one user.", userFilter)
+		trace.reason = "refused_user_ambiguous"
 		return "", false
 	}
 
 	userDN := sr.Entries[0].DN
 	if userDN == "" {
 		log.Error("LDAP search was successful, but found no DN!")
+		trace.reason = "failed_no_dn"
 		return "", false
 	}
 
@@ -148,8 +188,14 @@ func bindUser(l *ldap.Conn, userDN, passwd string) error {
 }
 
 func checkAdmin(l *ldap.Conn, ls *Source, userDN string) bool {
+	isAdmin, _, _ := checkAdminTraced(l, ls, userDN)
+	return isAdmin
+}
+
+// checkAdminTraced also gives the entries the admin filter matched and whether the search failed
+func checkAdminTraced(l *ldap.Conn, ls *Source, userDN string) (bool, int, bool) {
 	if ls.AdminFilter == "" {
-		return false
+		return false, 0, false
 	}
 	log.Trace("Checking admin with filter %s and base %s", ls.AdminFilter, userDN)
 	search := ldap.NewSearchRequest(
@@ -161,20 +207,27 @@ func checkAdmin(l *ldap.Conn, ls *Source, userDN string) bool {
 
 	if err != nil {
 		log.Error("LDAP Admin Search with filter %s for %s failed unexpectedly! (%v)", ls.AdminFilter, userDN, err)
+		return false, 0, true
 	} else if len(sr.Entries) < 1 {
 		log.Trace("LDAP Admin Search found no matching entries.")
 	} else {
-		return true
+		return true, len(sr.Entries), false
 	}
-	return false
+	return false, 0, false
 }
 
 func checkRestricted(l *ldap.Conn, ls *Source, userDN string) bool {
+	isRestricted, _, _ := checkRestrictedTraced(l, ls, userDN)
+	return isRestricted
+}
+
+// checkRestrictedTraced also gives the entries the restricted filter matched and whether the search failed
+func checkRestrictedTraced(l *ldap.Conn, ls *Source, userDN string) (bool, int, bool) {
 	if ls.RestrictedFilter == "" {
-		return false
+		return false, 0, false
 	}
 	if ls.RestrictedFilter == "*" {
-		return true
+		return true, 0, false
 	}
 	log.Trace("Checking restricted with filter %s and base %s", ls.RestrictedFilter, userDN)
 	search := ldap.NewSearchRequest(
@@ -186,26 +239,33 @@ func checkRestricted(l *ldap.Conn, ls *Source, userDN string) bool {
 
 	if err != nil {
 		log.Error("LDAP Restrictred Search with filter %s for %s failed unexpectedly! (%v)", ls.RestrictedFilter, userDN, err)
+		return false, 0, true
 	} else if len(sr.Entries) < 1 {
 		log.Trace("LDAP Restricted Search found no matching entries.")
 	} else {
-		return true
+		return true, len(sr.Entries), false
 	}
-	return false
+	return false, 0, false
 }
 
 // List all group memberships of a user
 func (source *Source) listLdapGroupMemberships(l *ldap.Conn, uid string, applyGroupFilter bool) container.Set[string] {
+	groups, _ := source.listLdapGroupMembershipsTraced(l, uid, applyGroupFilter)
+	return groups
+}
+
+// listLdapGroupMembershipsTraced also tells whether the groups could not be searched
+func (source *Source) listLdapGroupMembershipsTraced(l *ldap.Conn, uid string, applyGroupFilter bool) (container.Set[string], bool) {
 	ldapGroups := make(container.Set[string])
 
 	groupFilter, ok := source.sanitizedGroupFilter(source.GroupFilter)
 	if !ok {
-		return ldapGroups
+		return ldapGroups, true
 	}
 
 	groupDN, ok := source.sanitizedGroupDN(source.GroupDN)
 	if !ok {
-		return ldapGroups
+		return ldapGroups, true
 	}
 
 	var searchFilter string
@@ -227,7 +287,7 @@ func (source *Source) listLdapGroupMemberships(l *ldap.Conn, uid string, applyGr
 	))
 	if err != nil {
 		log.Error("Failed group search in LDAP with filter [%s]: %v", searchFilter, err)
-		return ldapGroups
+		return ldapGroups, true
 	}
 
 	for _, entry := range result.Entries {
@@ -238,7 +298,7 @@ func (source *Source) listLdapGroupMemberships(l *ldap.Conn, uid string, applyGr
 		ldapGroups.Add(entry.DN)
 	}
 
-	return ldapGroups
+	return ldapGroups, false
 }
 
 func (source *Source) getUserAttributeListedInGroup(entry *ldap.Entry) string {
@@ -251,25 +311,38 @@ func (source *Source) getUserAttributeListedInGroup(entry *ldap.Entry) string {
 
 // SearchEntry : search an LDAP source if an entry (name, passwd) is valid and in the specific filter
 func (source *Source) SearchEntry(name, passwd string, directBind bool) *SearchResult {
+	sr, _ := source.searchEntryTraced(name, passwd, directBind)
+	return sr
+}
+
+func (source *Source) searchEntryTraced(name, passwd string, directBind bool) (*SearchResult, *searchTrace) {
 	if MockedSearchEntry != nil {
-		return MockedSearchEntry(source, name, passwd, directBind)
+		sr := MockedSearchEntry(source, name, passwd, directBind)
+		trace := &searchTrace{reason: "found", userEntries: -1, adminEntries: -1, restrictedEntries: -1, groupsFound: -1}
+		if sr == nil {
+			trace.reason = "refused_user_not_found"
+		}
+		return sr, trace
 	}
 	return realSearchEntry(source, name, passwd, directBind)
 }
 
 var MockedSearchEntry func(source *Source, name, passwd string, directBind bool) *SearchResult
 
-func realSearchEntry(source *Source, name, passwd string, directBind bool) *SearchResult {
+func realSearchEntry(source *Source, name, passwd string, directBind bool) (*SearchResult, *searchTrace) {
+	trace := &searchTrace{reason: "failed", userEntries: -1, adminEntries: -1, restrictedEntries: -1, groupsFound: -1}
 	// See https://tools.ietf.org/search/rfc4513#section-5.1.2
 	if passwd == "" {
 		log.Debug("Auth. failed for %s, password cannot be empty", name)
-		return nil
+		trace.reason = "refused_empty_password"
+		return nil, trace
 	}
 	l, err := dial(source)
 	if err != nil {
 		log.Error("LDAP Connect error, %s:%v", source.Host, err)
 		source.Enabled = false
-		return nil
+		trace.reason = "failed_dial"
+		return nil, trace
 	}
 	defer l.Close()
 
@@ -281,21 +354,23 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 		userDN, ok = source.sanitizedUserDN(name)
 
 		if !ok {
-			return nil
+			trace.reason = "refused_invalid_name"
+			return nil, trace
 		}
 
 		err = bindUser(l, userDN, passwd)
 		if err != nil {
-			return nil
+			trace.userBindFailed(err)
+			return nil, trace
 		}
 
 		if source.UserBase != "" {
 			// not everyone has a CN compatible with input name so we need to find
 			// the real userDN in that case
 
-			userDN, ok = source.findUserDN(l, name)
+			userDN, ok = source.findUserDN(l, name, trace)
 			if !ok {
-				return nil
+				return nil, trace
 			}
 		}
 	} else {
@@ -307,16 +382,18 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 			err := l.Bind(source.BindDN, source.BindPassword)
 			if err != nil {
 				log.Debug("Failed to bind as BindDN[%s]: %v", source.BindDN, err)
-				return nil
+				trace.bindResultCode = ldapResultCode(err)
+				trace.reason = "failed_bind_dn"
+				return nil, trace
 			}
 			log.Trace("Bound as BindDN %s", source.BindDN)
 		} else {
 			log.Trace("Proceeding with anonymous LDAP search.")
 		}
 
-		userDN, found = source.findUserDN(l, name)
+		userDN, found = source.findUserDN(l, name, trace)
 		if !found {
-			return nil
+			return nil, trace
 		}
 	}
 
@@ -324,13 +401,15 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 		// binds user (checking password) before looking-up attributes in user context
 		err = bindUser(l, userDN, passwd)
 		if err != nil {
-			return nil
+			trace.userBindFailed(err)
+			return nil, trace
 		}
 	}
 
 	userFilter, ok := source.sanitizedUserQuery(name)
 	if !ok {
-		return nil
+		trace.reason = "refused_invalid_name"
+		return nil, trace
 	}
 
 	isAttributeSSHPublicKeySet := strings.TrimSpace(source.AttributeSSHPublicKey) != ""
@@ -355,16 +434,21 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 	sr, err := l.Search(search)
 	if err != nil {
 		log.Error("LDAP Search failed unexpectedly! (%v)", err)
-		return nil
+		trace.reason = "failed_user_search"
+		return nil, trace
 	} else if len(sr.Entries) < 1 {
+		trace.userEntries = 0
 		if directBind {
 			log.Trace("User filter inhibited user login.")
+			trace.reason = "refused_filter_inhibited"
 		} else {
 			log.Trace("LDAP Search found no matching entries.")
+			trace.reason = "refused_user_not_found"
 		}
 
-		return nil
+		return nil, trace
 	}
+	trace.userEntries = len(sr.Entries)
 
 	var sshPublicKey []string
 	var Avatar []byte
@@ -378,11 +462,13 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 		sshPublicKey = sr.Entries[0].GetAttributeValues(source.AttributeSSHPublicKey)
 	}
 
-	isAdmin := checkAdmin(l, source, userDN)
+	isAdmin, adminEntries, adminFailed := checkAdminTraced(l, source, userDN)
+	trace.adminEntries, trace.adminSearchFailed = adminEntries, adminFailed
 
 	var isRestricted bool
+	trace.restrictedEntries = 0
 	if !isAdmin {
-		isRestricted = checkRestricted(l, source, userDN)
+		isRestricted, trace.restrictedEntries, trace.restrictedFailed = checkRestrictedTraced(l, source, userDN)
 	}
 
 	if isAttributeAvatarSet {
@@ -393,10 +479,12 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 	var usersLdapGroups container.Set[string]
 	if source.GroupsEnabled {
 		userAttributeListedInGroup := source.getUserAttributeListedInGroup(sr.Entries[0])
-		usersLdapGroups = source.listLdapGroupMemberships(l, userAttributeListedInGroup, true)
+		usersLdapGroups, trace.groupsSearchFailed = source.listLdapGroupMembershipsTraced(l, userAttributeListedInGroup, true)
+		trace.groupsFound = len(usersLdapGroups)
 
 		if source.GroupFilter != "" && len(usersLdapGroups) == 0 {
-			return nil
+			trace.reason = "refused_not_in_groups"
+			return nil, trace
 		}
 	}
 
@@ -404,10 +492,12 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 		// binds user (checking password) after looking-up attributes in BindDN context
 		err = bindUser(l, userDN, passwd)
 		if err != nil {
-			return nil
+			trace.userBindFailed(err)
+			return nil, trace
 		}
 	}
 
+	trace.reason = "found"
 	return &SearchResult{
 		LowerName:    strings.ToLower(username),
 		Username:     username,
@@ -419,7 +509,7 @@ func realSearchEntry(source *Source, name, passwd string, directBind bool) *Sear
 		IsRestricted: isRestricted,
 		Avatar:       Avatar,
 		Groups:       usersLdapGroups,
-	}
+	}, trace
 }
 
 // UsePagedSearch returns if need to use paged search

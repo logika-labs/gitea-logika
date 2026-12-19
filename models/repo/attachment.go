@@ -19,6 +19,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -47,12 +49,26 @@ func (a *Attachment) IsLinked() bool {
 }
 
 // IncreaseDownloadCount is update download count + 1
-func (a *Attachment) IncreaseDownloadCount(ctx context.Context) error {
-	// Update download count.
-	if _, err := db.GetEngine(ctx).Exec("UPDATE `attachment` SET download_count=download_count+1 WHERE id=?", a.ID); err != nil {
+func (a *Attachment) IncreaseDownloadCount(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "attachment_download_count", trace.WithAttributes(
+		attribute.Int64("attachment_id", a.ID),
+		attribute.Int64("repo_id", a.RepoID),
+		attribute.Int64("download_count_before", countSQL(ctx, "SELECT download_count FROM `attachment` WHERE id = ?", a.ID)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("download_count_after", countSQL(ctx, "SELECT download_count FROM `attachment` WHERE id = ?", a.ID)))
+		}
+		endSpan(span, outcome, err)
+	}()
+	res, err := db.GetEngine(ctx).Exec("UPDATE `attachment` SET download_count=download_count+1 WHERE id=?", a.ID)
+	if err != nil {
 		return fmt.Errorf("increase attachment count: %w", err)
 	}
-
+	affected, _ := res.RowsAffected()
+	span.SetAttributes(attribute.Int64("attachment_rows_affected", affected))
+	outcome = "done"
 	return nil
 }
 
@@ -189,11 +205,49 @@ func DeleteAttachment(ctx context.Context, a *Attachment, remove bool) error {
 
 // DeleteAttachments deletes the given attachments and optionally the associated files.
 func DeleteAttachments(ctx context.Context, attachments []*Attachment, remove bool) (int, error) {
+	return deleteAttachments(ctx, "ids", 0, func(context.Context) ([]*Attachment, error) { return attachments, nil }, remove)
+}
+
+func deleteAttachments(ctx context.Context, scope string, scopeID int64, load func(context.Context) ([]*Attachment, error), remove bool) (n int, err error) {
+	ctx, span := tracer.Start(ctx, "attachment_delete", trace.WithAttributes(
+		attribute.String("attachment_scope", scope),
+		attribute.Int64("attachment_scope_id", scopeID),
+		attribute.Bool("attachment_remove_files", remove),
+	))
+	outcome := "failed"
+	var ids []int64
+	var filesDeleted, filesMissing int
+	defer func() {
+		if remove {
+			span.SetAttributes(attribute.Int("attachment_files_deleted", filesDeleted), attribute.Int("attachment_files_missing", filesMissing))
+		}
+		if len(ids) > 0 {
+			left, countErr := db.GetEngine(ctx).In("id", ids).Count(new(Attachment))
+			if countErr != nil {
+				left = -1
+			}
+			span.SetAttributes(attribute.Int64("attachment_rows_left", left))
+		}
+		switch scope {
+		case "issue":
+			span.SetAttributes(attribute.Int64("attachment_scope_rows_left", countSQL(ctx, "SELECT COUNT(*) FROM `attachment` WHERE issue_id = ? AND comment_id = 0", scopeID)))
+		case "comment":
+			span.SetAttributes(attribute.Int64("attachment_scope_rows_left", countSQL(ctx, "SELECT COUNT(*) FROM `attachment` WHERE comment_id = ?", scopeID)))
+		}
+		endSpan(span, outcome, err)
+	}()
+
+	attachments, err := load(ctx)
+	if err != nil {
+		return 0, err
+	}
+	span.SetAttributes(attribute.Int("attachments_to_delete", len(attachments)))
 	if len(attachments) == 0 {
+		outcome = "skipped_empty"
 		return 0, nil
 	}
 
-	ids := make([]int64, 0, len(attachments))
+	ids = make([]int64, 0, len(attachments))
 	for _, a := range attachments {
 		ids = append(ids, a.ID)
 	}
@@ -202,38 +256,38 @@ func DeleteAttachments(ctx context.Context, attachments []*Attachment, remove bo
 	if err != nil {
 		return 0, err
 	}
+	span.SetAttributes(attribute.Int64("attachment_rows_deleted", cnt))
 
 	if remove {
 		for i, a := range attachments {
-			if err := storage.Attachments.Delete(a.RelativePath()); err != nil {
+			if err = storage.Attachments.Delete(a.RelativePath()); err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					return i, err
 				}
+				err = nil
+				filesMissing++
 				log.Warn("Attachment file not found when deleting: %s", a.RelativePath())
+				continue
 			}
+			filesDeleted++
 		}
 	}
+	outcome = "done"
 	return int(cnt), nil
 }
 
 // DeleteAttachmentsByIssue deletes all attachments associated with the given issue.
 func DeleteAttachmentsByIssue(ctx context.Context, issueID int64, remove bool) (int, error) {
-	attachments, err := GetAttachmentsByIssueID(ctx, issueID)
-	if err != nil {
-		return 0, err
-	}
-
-	return DeleteAttachments(ctx, attachments, remove)
+	return deleteAttachments(ctx, "issue", issueID, func(ctx context.Context) ([]*Attachment, error) {
+		return GetAttachmentsByIssueID(ctx, issueID)
+	}, remove)
 }
 
 // DeleteAttachmentsByComment deletes all attachments associated with the given comment.
 func DeleteAttachmentsByComment(ctx context.Context, commentID int64, remove bool) (int, error) {
-	attachments, err := GetAttachmentsByCommentID(ctx, commentID)
-	if err != nil {
-		return 0, err
-	}
-
-	return DeleteAttachments(ctx, attachments, remove)
+	return deleteAttachments(ctx, "comment", commentID, func(ctx context.Context) ([]*Attachment, error) {
+		return GetAttachmentsByCommentID(ctx, commentID)
+	}, remove)
 }
 
 // UpdateAttachmentByUUID Updates attachment via uuid
@@ -241,21 +295,71 @@ func UpdateAttachmentByUUID(ctx context.Context, attach *Attachment, cols ...str
 	if attach.UUID == "" {
 		return errors.New("attachment uuid should be not blank")
 	}
-	_, err := db.GetEngine(ctx).Where("uuid=?", attach.UUID).Cols(cols...).Update(attach)
-	return err
+	return updateAttachmentRow(ctx, "uuid", attach, cols, func(ctx context.Context) (int64, error) {
+		return db.GetEngine(ctx).Where("uuid=?", attach.UUID).Cols(cols...).Update(attach)
+	})
 }
 
 // UpdateAttachment updates the given attachment in database
 func UpdateAttachment(ctx context.Context, atta *Attachment) error {
-	sess := db.GetEngine(ctx).Cols("name", "issue_id", "release_id", "comment_id", "download_count")
+	cols := []string{"name", "issue_id", "release_id", "comment_id", "download_count"}
+	sess := db.GetEngine(ctx).Cols(cols...)
+	key := "uuid"
 	if atta.ID != 0 && atta.UUID == "" {
 		sess = sess.ID(atta.ID)
+		key = "id"
 	} else {
 		// Use uuid only if id is not set and uuid is set
 		sess = sess.Where("uuid = ?", atta.UUID)
 	}
-	_, err := sess.Update(atta)
-	return err
+	return updateAttachmentRow(ctx, key, atta, cols, func(context.Context) (int64, error) { return sess.Update(atta) })
+}
+
+func updateAttachmentRow(ctx context.Context, key string, atta *Attachment, cols []string, update func(context.Context) (int64, error)) (err error) {
+	ctx, span := tracer.Start(ctx, "attachment_row_update", trace.WithAttributes(
+		attribute.String("attachment_update_key", key),
+		attribute.Int64("attachment_id", atta.ID),
+		attribute.StringSlice("attachment_columns", cols),
+	))
+	where, arg := "uuid = ?", any(atta.UUID)
+	if key == "id" {
+		where, arg = "id = ?", any(atta.ID)
+	}
+	for _, col := range cols {
+		switch col {
+		case "repo_id":
+			span.SetAttributes(attribute.Int64("attachment_repo_id_requested", atta.RepoID))
+		case "issue_id":
+			span.SetAttributes(attribute.Int64("attachment_issue_id_requested", atta.IssueID))
+		case "release_id":
+			span.SetAttributes(attribute.Int64("attachment_release_id_requested", atta.ReleaseID))
+		case "comment_id":
+			span.SetAttributes(attribute.Int64("attachment_comment_id_requested", atta.CommentID))
+		case "name":
+			span.SetAttributes(attribute.Int("attachment_name_length_requested", len(atta.Name)))
+		}
+	}
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("attachment_rows_for_key_after", countSQL(ctx, "SELECT COUNT(*) FROM `attachment` WHERE "+where, arg)),
+				attribute.Int64("attachment_repo_id_after", countSQL(ctx, "SELECT repo_id FROM `attachment` WHERE "+where, arg)),
+				attribute.Int64("attachment_issue_id_after", countSQL(ctx, "SELECT issue_id FROM `attachment` WHERE "+where, arg)),
+				attribute.Int64("attachment_release_id_after", countSQL(ctx, "SELECT release_id FROM `attachment` WHERE "+where, arg)),
+				attribute.Int64("attachment_comment_id_after", countSQL(ctx, "SELECT comment_id FROM `attachment` WHERE "+where, arg)),
+				attribute.Int("attachment_name_length_after", len(readSQLString(ctx, "SELECT name FROM `attachment` WHERE "+where, arg))),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	n, err := update(ctx)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("attachment_rows_updated", n))
+	outcome = "done"
+	return nil
 }
 
 // DeleteAttachmentsByRelease deletes all attachments associated with the given release.

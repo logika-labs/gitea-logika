@@ -26,10 +26,13 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/web/feed"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/forms"
 	release_service "gitea.dev/services/release"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -156,6 +159,9 @@ func getReleaseInfos(ctx *context.Context, opts *repo_model.FindReleasesOptions)
 
 // Releases render releases list page
 func Releases(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "releases", unit.TypeReleases)
+	defer span.End()
+
 	ctx.Data["PageIsReleaseList"] = true
 	ctx.Data["Title"] = ctx.Tr("repo.release.releases")
 
@@ -199,6 +205,9 @@ func Releases(ctx *context.Context) {
 
 // TagsList render tags list page
 func TagsList(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "tags", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["PageIsTagList"] = true
 	ctx.Data["Title"] = ctx.Tr("repo.release.tags")
 	ctx.Data["CanCreateRelease"] = ctx.Repo.Permission.CanWrite(unit.TypeReleases) && !ctx.Repo.Repository.IsArchived
@@ -270,11 +279,17 @@ func TagsListFeedAtom(ctx *context.Context) {
 }
 
 func releasesOrTagsFeed(ctx *context.Context, isReleasesOnly bool, formatType string) {
+	span := repotrace.StartPageView(ctx, "releases_feed", unit.TypeReleases, unit.TypeCode)
+	defer span.End()
+
 	feed.ShowReleaseFeed(ctx, ctx.Repo.Repository, isReleasesOnly, formatType)
 }
 
 // SingleRelease renders a single release's page
 func SingleRelease(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "release", unit.TypeReleases)
+	defer span.End()
+
 	ctx.Data["PageIsReleaseList"] = true
 
 	writeAccess := ctx.Repo.Permission.CanWrite(unit.TypeReleases)
@@ -316,6 +331,9 @@ func SingleRelease(ctx *context.Context) {
 
 // LatestRelease redirects to the latest release
 func LatestRelease(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "release_latest", unit.TypeReleases)
+	defer span.End()
+
 	release, err := repo_model.GetLatestReleaseByRepoID(ctx, ctx.Repo.Repository.ID)
 	if err != nil {
 		if repo_model.IsErrReleaseNotExist(err) {
@@ -350,6 +368,9 @@ func newReleaseCommon(ctx *context.Context) {
 
 // NewRelease render creating or edit release page
 func NewRelease(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "release_new", unit.TypeReleases)
+	defer span.End()
+
 	newReleaseCommon(ctx)
 	if ctx.Written() {
 		return
@@ -387,6 +408,9 @@ func NewRelease(ctx *context.Context) {
 
 // GenerateReleaseNotes builds release notes content for the given tag and base.
 func GenerateReleaseNotes(ctx *context.Context) {
+	span := repotrace.StartReleaseWrite(ctx, "generate_notes")
+	defer span.End()
+
 	form := web.GetForm[*forms.GenerateReleaseNotesForm](ctx)
 
 	if ctx.HasError() {
@@ -413,12 +437,22 @@ func GenerateReleaseNotes(ctx *context.Context) {
 
 // NewReleasePost response for creating a release
 func NewReleasePost(ctx *context.Context) {
+	span := repotrace.StartReleaseWrite(ctx, "create")
+	defer span.End()
+
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
 
 	form := web.GetForm[*forms.NewReleaseForm](ctx)
+	span.Span.SetAttributes(
+		attribute.String("tag_name", form.TagName),
+		attribute.Bool("release_is_tag_requested", form.TagOnly),
+		attribute.Bool("release_is_draft_requested", form.Draft),
+		attribute.Int("release_title_length", len(form.Title)),
+	)
 
 	// first, check whether the release exists, and prepare "ShowCreateTagOnlyButton"
 	// the logic should be done before the form error check to make the tmpl has correct variables
@@ -437,20 +471,29 @@ func NewReleasePost(ctx *context.Context) {
 	// Such cases are not able to be handled by current code, it needs frontend code to toggle the "tag-only" button if the input changes.
 	// Or another choice is "always show the tag-only button" if error occurs.
 	ctx.Data["ShowCreateTagOnlyButton"] = form.TagOnly || rel == nil
+	if rel != nil {
+		span.Span.SetAttributes(attribute.Int64("release_id", rel.ID), attribute.Bool("release_is_tag", rel.IsTag))
+	}
 
 	form.Target = util.IfZero(form.Target, ctx.Repo.Repository.DefaultBranch)
-	if exist, _ := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, form.Target); !exist {
+	exist, err := git_model.IsBranchExist(ctx, ctx.Repo.Repository.ID, form.Target)
+	span.Fail(err)
+	span.Span.SetAttributes(attribute.Bool("release_target_branch_exists", exist))
+	if !exist {
+		span.Refuse("target_branch_not_found")
 		ctx.JSONError(ctx.Tr("form.target_branch_not_exist"))
 		return
 	}
 
 	if !form.TagOnly && form.Title == "" {
 		// if not "tag only", then the title of the release cannot be empty
+		span.Refuse("empty_title")
 		ctx.JSONError(ctx.Tr("repo.release.title_empty"))
 		return
 	}
 
 	handleTagReleaseError := func(err error) {
+		span.Refuse("tag_not_allowed")
 		switch {
 		case release_service.IsErrTagAlreadyExists(err):
 			ctx.JSONError(ctx.Tr("repo.branch.tag_collision", form.TagName))
@@ -477,6 +520,7 @@ func NewReleasePost(ctx *context.Context) {
 			handleTagReleaseError(err)
 			return
 		}
+		logReleaseStored(ctx, form.TagName)
 		ctx.Flash.Success(ctx.Tr("repo.tag.create_success", form.TagName))
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/src/tag/" + util.PathEscapeSegments(form.TagName))
 		return
@@ -503,6 +547,7 @@ func NewReleasePost(ctx *context.Context) {
 			handleTagReleaseError(err)
 			return
 		}
+		logReleaseStored(ctx, form.TagName)
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/releases")
 		return
 	}
@@ -511,6 +556,7 @@ func NewReleasePost(ctx *context.Context) {
 	// old logic: if the release is not a tag (it is a real release), do not update it on the "new release" page
 	// add new logic: if tag-only, do not convert the tag to a release
 	if form.TagOnly || !rel.IsTag {
+		span.Refuse("release_exists")
 		ctx.JSONError(ctx.Tr("repo.release.tag_name_already_exist"))
 		return
 	}
@@ -527,11 +573,15 @@ func NewReleasePost(ctx *context.Context) {
 		handleTagReleaseError(err)
 		return
 	}
+	logReleaseStored(ctx, form.TagName)
 	ctx.JSONRedirect(ctx.Repo.RepoLink + "/releases")
 }
 
 // EditRelease render release edit page
 func EditRelease(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "release_edit", unit.TypeReleases)
+	defer span.End()
+
 	newReleaseCommon(ctx)
 	if ctx.Written() {
 		return
@@ -574,7 +624,11 @@ func EditRelease(ctx *context.Context) {
 
 // EditReleasePost response for edit release
 func EditReleasePost(ctx *context.Context) {
+	span := repotrace.StartReleaseWrite(ctx, "edit")
+	defer span.End()
+
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
@@ -582,16 +636,20 @@ func EditReleasePost(ctx *context.Context) {
 	form := web.GetForm[*forms.EditReleaseForm](ctx)
 
 	tagName := ctx.PathParam("*")
+	span.Span.SetAttributes(attribute.String("tag_name", tagName))
 	rel, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, tagName)
 	if err != nil {
 		if repo_model.IsErrReleaseNotExist(err) {
+			span.Refuse("not_found")
 			ctx.JSONErrorNotFound(err.Error())
 		} else {
 			ctx.ServerError("GetRelease", err)
 		}
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("release_id", rel.ID), attribute.Int64("release_repo_id", rel.RepoID), attribute.Bool("release_is_tag", rel.IsTag))
 	if rel.IsTag {
+		span.Refuse("bare_tag")
 		ctx.JSONErrorNotFound() // for a pure tag release, don't allow to edit it as a release
 		return
 	}
@@ -621,21 +679,34 @@ func EditReleasePost(ctx *context.Context) {
 	rel.Note = form.Content
 	rel.IsDraft = len(form.Draft) > 0
 	rel.IsPrerelease = form.Prerelease
+	span.Span.SetAttributes(attribute.Bool("release_is_draft_requested", rel.IsDraft), attribute.Bool("release_is_prerelease_requested", rel.IsPrerelease))
 	if err = release_service.UpdateRelease(ctx, ctx.Doer, ctx.Repo.GitRepo,
 		rel, addAttachmentUUIDs, delAttachmentUUIDs, editAttachments); err != nil {
+		if errorUnwrapsForUser(err) {
+			span.Refuse("update_not_allowed")
+		} else {
+			span.Fail(err)
+		}
 		ctx.JSONErrorAuto(err)
 		return
 	}
+	logReleaseStored(ctx, rel.TagName)
 	ctx.JSONRedirect(ctx.Repo.RepoLink + "/releases")
 }
 
 // DeleteRelease deletes a release
 func DeleteRelease(ctx *context.Context) {
+	span := repotrace.StartReleaseWrite(ctx, "delete_release")
+	defer span.End()
+
 	deleteReleaseOrTag(ctx, false)
 }
 
 // DeleteTag deletes a tag
 func DeleteTag(ctx *context.Context) {
+	span := repotrace.StartReleaseWrite(ctx, "delete_tag")
+	defer span.End()
+
 	deleteReleaseOrTag(ctx, true)
 }
 
@@ -649,29 +720,46 @@ func deleteReleaseOrTag(ctx *context.Context, isDelTag bool) {
 		ctx.JSONRedirect(ctx.Repo.RepoLink + "/releases")
 	}
 
-	rel, err := repo_model.GetReleaseForRepoByID(ctx, ctx.Repo.Repository.ID, ctx.FormInt64("id"))
+	span := repotrace.CurrentRepoHandler(ctx)
+	relID := ctx.FormInt64("id")
+	span.Span.SetAttributes(attribute.Int64("release_id", relID))
+	rel, err := repo_model.GetReleaseForRepoByID(ctx, ctx.Repo.Repository.ID, relID)
 	if err != nil {
 		if repo_model.IsErrReleaseNotExist(err) {
+			span.Refuse("not_found")
 			ctx.NotFound(err)
 		} else {
+			span.Fail(err)
 			ctx.Flash.Error("DeleteReleaseByID: " + err.Error())
 			redirect()
 		}
 		return
 	}
 
+	span.Span.SetAttributes(attribute.Int64("release_repo_id", rel.RepoID), attribute.Bool("release_is_tag", rel.IsTag), attribute.String("tag_name", rel.TagName))
 	if isDelTag && !rel.IsTag {
+		span.Refuse("tag_has_release")
 		ctx.HTTPError(http.StatusConflict, "a tag attached to a release cannot be deleted directly")
 		return
 	}
 
 	if err := release_service.DeleteReleaseByID(ctx, ctx.Repo.Repository, rel, ctx.Doer, isDelTag); err != nil {
 		if release_service.IsErrProtectedTagName(err) {
+			span.Refuse("tag_protected")
 			ctx.Flash.Error(ctx.Tr("repo.release.tag_name_protected"))
 		} else {
+			span.Fail(err)
 			ctx.Flash.Error("DeleteReleaseByID: " + err.Error())
 		}
 	} else {
+		stored, errAfter := repo_model.GetReleaseForRepoByID(ctx, ctx.Repo.Repository.ID, rel.ID)
+		if errAfter != nil && !repo_model.IsErrReleaseNotExist(errAfter) {
+			span.Fail(errAfter)
+		}
+		span.Span.SetAttributes(attribute.Bool("release_exists_after", stored != nil))
+		if stored != nil {
+			span.Span.SetAttributes(attribute.Bool("release_is_tag_after", stored.IsTag))
+		}
 		if isDelTag {
 			ctx.Flash.Success(ctx.Tr("repo.release.deletion_tag_success"))
 		} else {

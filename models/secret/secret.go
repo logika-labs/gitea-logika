@@ -19,6 +19,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -65,17 +67,26 @@ func (err ErrSecretNotFound) Unwrap() error {
 }
 
 // InsertEncryptedSecret Creates, encrypts, and validates a new secret with yet unencrypted data and insert into database
-func InsertEncryptedSecret(ctx context.Context, ownerID, repoID int64, name, data, description string) (*Secret, error) {
+func InsertEncryptedSecret(ctx context.Context, ownerID, repoID int64, name, data, description string) (_ *Secret, err error) {
+	ctx, span := tracer.Start(ctx, "secret_create", trace.WithAttributes(
+		attribute.Int64("secret_owner_id_requested", ownerID),
+		attribute.Int64("secret_repo_id_requested", repoID),
+		attribute.Int("secret_data_length", len(data)),
+	))
+	outcome := "failed"
+	defer func() { endOutcome(span, outcome, err) }()
 	if ownerID != 0 && repoID != 0 {
 		// It's trying to create a secret that belongs to a repository, but OwnerID has been set accidentally.
 		// Remove OwnerID to avoid confusion; it's not worth returning an error here.
 		ownerID = 0
 	}
 	if ownerID == 0 && repoID == 0 {
+		outcome = "refused_global"
 		return nil, fmt.Errorf("%w: ownerID and repoID cannot be both zero, global secrets are not supported", util.ErrInvalidArgument)
 	}
 
 	if len(data) > SecretDataMaxLength {
+		outcome = "refused_too_long"
 		return nil, util.NewInvalidArgumentErrorf("data too long")
 	}
 
@@ -93,7 +104,18 @@ func InsertEncryptedSecret(ctx context.Context, ownerID, repoID int64, name, dat
 		Data:        encrypted,
 		Description: description,
 	}
-	return secret, db.Insert(ctx, secret)
+	if err = db.Insert(ctx, secret); err != nil {
+		return secret, err
+	}
+	if stored, has, err := db.GetByID[Secret](ctx, secret.ID); err == nil && has {
+		span.SetAttributes(
+			attribute.Int64("secret_id", stored.ID),
+			attribute.Int64("secret_owner_id_after", stored.OwnerID),
+			attribute.Int64("secret_repo_id_after", stored.RepoID),
+		)
+	}
+	outcome = "created"
+	return secret, nil
 }
 
 func init() {
@@ -134,8 +156,16 @@ func (opts FindSecretsOptions) ToConds() builder.Cond {
 }
 
 // UpdateSecret changes org or user reop secret.
-func UpdateSecret(ctx context.Context, secretID int64, data, description string) error {
+func UpdateSecret(ctx context.Context, secretID int64, data, description string) (err error) {
+	ctx, span := tracer.Start(ctx, "secret_update", trace.WithAttributes(
+		attribute.Int64("secret_id", secretID),
+		attribute.Int("secret_data_length", len(data)),
+	))
+	outcome := "failed"
+	var dbErr error
+	defer func() { endOutcome(span, outcome, util.Iif(dbErr != nil, dbErr, err)) }()
 	if len(data) > SecretDataMaxLength {
+		outcome = "refused_too_long"
 		return util.NewInvalidArgumentErrorf("data too long")
 	}
 
@@ -151,13 +181,35 @@ func UpdateSecret(ctx context.Context, secretID int64, data, description string)
 		Description: description,
 	}
 	affected, err := db.GetEngine(ctx).ID(secretID).Cols("data", "description").Update(s)
+	span.SetAttributes(attribute.Int64("rows_updated", affected))
 	if affected != 1 {
+		if err != nil {
+			dbErr = err // the caller is told not found either way; the span keeps the real cause
+		} else {
+			outcome = "refused_not_found"
+		}
 		return ErrSecretNotFound{}
+	}
+	if err == nil {
+		outcome = "updated"
 	}
 	return err
 }
 
-func GetSecretsOfTask(ctx context.Context, task *actions_model.ActionTask) (map[string]string, error) {
+func GetSecretsOfTask(ctx context.Context, task *actions_model.ActionTask) (secrets map[string]string, err error) {
+	ctx, span := tracer.Start(ctx, "actions_task_secrets", trace.WithAttributes(
+		attribute.Int64("task_id", task.ID),
+		attribute.Int64("run_repo_id", task.Job.Run.RepoID),
+		attribute.Int64("run_repo_owner_id", task.Job.Run.Repo.OwnerID),
+		attribute.Bool("run_is_fork_pr", task.Job.Run.IsForkPullRequest),
+		attribute.String("workflow_trigger_event", task.Job.Run.TriggerEvent),
+		attribute.Int64("job_parent_job_id", task.Job.ParentJobID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.Int("task_secrets_count", len(secrets)))
+		endOutcome(span, outcome, err)
+	}()
 	baseSecrets := map[string]string{}
 
 	baseSecrets["GITHUB_TOKEN"] = task.Token
@@ -167,6 +219,7 @@ func GetSecretsOfTask(ctx context.Context, task *actions_model.ActionTask) (map[
 		// ignore secrets for fork pull request, except GITHUB_TOKEN and GITEA_TOKEN which are automatically generated.
 		// for the tasks triggered by pull_request_target event, they could access the secrets because they will run in the context of the base branch
 		// see the documentation: https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows#pull_request_target
+		outcome = "tokens_only_fork_pr"
 		return baseSecrets, nil
 	}
 
@@ -181,16 +234,28 @@ func GetSecretsOfTask(ctx context.Context, task *actions_model.ActionTask) (map[
 		return nil, err
 	}
 
+	undecryptable := 0
 	for _, secret := range append(ownerSecrets, repoSecrets...) {
 		v, err := secret_module.DecryptSecret(setting.SecretKey, secret.Data)
 		if err != nil {
 			log.Error("Unable to decrypt Actions secret %v %q, maybe SECRET_KEY is wrong: %v", secret.ID, secret.Name, err)
+			undecryptable++
 			continue
 		}
 		baseSecrets[secret.Name] = v
 	}
+	span.SetAttributes(
+		attribute.Int("owner_secrets_found", len(ownerSecrets)),
+		attribute.Int("repo_secrets_found", len(repoSecrets)),
+		attribute.Int("secrets_undecryptable", undecryptable),
+		attribute.Int("task_secrets_base_count", len(baseSecrets)),
+	)
 
-	return getScopedSecretsForJob(ctx, task.Job, baseSecrets)
+	secrets, err = getScopedSecretsForJob(ctx, task.Job, baseSecrets)
+	if err == nil {
+		outcome = util.Iif(task.Job.ParentJobID == 0, "resolved", "resolved_scoped")
+	}
+	return secrets, err
 }
 
 // getScopedSecretsForJob walks up the caller chain (ParentJobID) and applies
@@ -249,10 +314,23 @@ func CountWrongRepoLevelSecrets(ctx context.Context) (int64, error) {
 	return result, err
 }
 
-func UpdateWrongRepoLevelSecrets(ctx context.Context) (int64, error) {
+func UpdateWrongRepoLevelSecrets(ctx context.Context) (n int64, err error) {
+	ctx, span := tracer.Start(ctx, "secret_repo_level_fix")
+	outcome := "failed"
+	defer func() { endOutcome(span, outcome, err) }()
 	result, err := db.GetEngine(ctx).Exec("UPDATE `secret` SET `owner_id` = 0 WHERE `repo_id` > 0 AND `owner_id` > 0")
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	n, err = result.RowsAffected()
+	if err != nil {
+		return n, err
+	}
+	left, err := CountWrongRepoLevelSecrets(ctx)
+	if err != nil {
+		return n, err
+	}
+	span.SetAttributes(attribute.Int64("rows_updated", n), attribute.Int64("secret_wrong_rows_left", left))
+	outcome = "fixed"
+	return n, nil
 }

@@ -123,32 +123,47 @@ func newProcessesCommand() *cli.Command {
 	}
 }
 
-func runShutdown(ctx context.Context, c *cli.Command) error {
+func runShutdown(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "shutdown")
+	var extra private.ResponseExtra
+	defer func() { endManagerSpan(span, extra, err) }()
 	setup(ctx, c.Bool("debug"))
-	extra := private.Shutdown(ctx)
+	extra = private.Shutdown(ctx)
 	return handleCliResponseExtra(extra)
 }
 
-func runRestart(ctx context.Context, c *cli.Command) error {
+func runRestart(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "restart")
+	var extra private.ResponseExtra
+	defer func() { endManagerSpan(span, extra, err) }()
 	setup(ctx, c.Bool("debug"))
-	extra := private.Restart(ctx)
+	extra = private.Restart(ctx)
 	return handleCliResponseExtra(extra)
 }
 
-func runReloadTemplates(ctx context.Context, c *cli.Command) error {
+func runReloadTemplates(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "reload_templates")
+	var extra private.ResponseExtra
+	defer func() { endManagerSpan(span, extra, err) }()
 	setup(ctx, c.Bool("debug"))
-	extra := private.ReloadTemplates(ctx)
+	extra = private.ReloadTemplates(ctx)
 	return handleCliResponseExtra(extra)
 }
 
-func runFlushQueues(ctx context.Context, c *cli.Command) error {
+func runFlushQueues(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "flush_queues")
+	var extra private.ResponseExtra
+	defer func() { endManagerSpan(span, extra, err) }()
 	setup(ctx, c.Bool("debug"))
-	extra := private.FlushQueues(ctx, c.Duration("timeout"), c.Bool("non-blocking"))
+	extra = private.FlushQueues(ctx, c.Duration("timeout"), c.Bool("non-blocking"))
 	return handleCliResponseExtra(extra)
 }
 
-func runProcesses(ctx context.Context, c *cli.Command) error {
+func runProcesses(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "processes")
+	var extra private.ResponseExtra
+	defer func() { endManagerSpan(span, extra, err) }()
 	setup(ctx, c.Bool("debug"))
-	extra := private.Processes(ctx, os.Stdout, c.Bool("flat"), c.Bool("no-system"), c.Bool("stacktraces"), c.Bool("json"), c.String("cancel"))
+	extra = private.Processes(ctx, os.Stdout, c.Bool("flat"), c.Bool("no-system"), c.Bool("stacktraces"), c.Bool("json"), c.String("cancel"))
 	return handleCliResponseExtra(extra)
 }

@@ -11,6 +11,9 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrDependencyExists represents a "DependencyAlreadyExists" kind of error.
@@ -121,14 +124,32 @@ const (
 )
 
 // CreateIssueDependency creates a new dependency for an issue
-func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, dep *Issue) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, dep *Issue) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_dependency_change", trace.WithAttributes(
+		attribute.String("dependency_change_mode", "add"),
+		attribute.Int64("actor_id", actorID(user)),
+		attribute.Int64("dependency_blocked_issue_id", issue.ID),
+		attribute.Int64("dependency_blocker_issue_id", dep.ID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setDependencyLinks(ctx, span, issue.ID, dep.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setDependencyLinks(ctx, span, issue.ID, dep.ID, true)
+			}
+		}()
 		// Check if it already exists
 		exists, err := issueDepExists(ctx, issue.ID, dep.ID)
 		if err != nil {
 			return err
 		}
 		if exists {
+			outcome = "refused_exists"
 			return ErrDependencyExists{issue.ID, dep.ID}
 		}
 		// And if it would be circular
@@ -137,6 +158,7 @@ func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, de
 			return err
 		}
 		if circular {
+			outcome = "refused_circular"
 			return ErrCircularDependency{issue.ID, dep.ID}
 		}
 
@@ -155,7 +177,15 @@ func CreateIssueDependency(ctx context.Context, user *user_model.User, issue, de
 
 // RemoveIssueDependency removes a dependency from an issue
 func RemoveIssueDependency(ctx context.Context, user *user_model.User, issue, dep *Issue, depType DependencyType) (err error) {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "issue_dependency_change", trace.WithAttributes(
+		attribute.String("dependency_change_mode", "remove"),
+		attribute.Int64("actor_id", actorID(user)),
+		attribute.Int64("dependency_type", int64(depType)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
 		var issueDepToDelete IssueDependency
 
 		switch depType {
@@ -164,8 +194,21 @@ func RemoveIssueDependency(ctx context.Context, user *user_model.User, issue, de
 		case DependencyTypeBlocking:
 			issueDepToDelete = IssueDependency{IssueID: dep.ID, DependencyID: issue.ID}
 		default:
+			outcome = "refused_unknown_type"
 			return ErrUnknownDependencyType{depType}
 		}
+		span.SetAttributes(
+			attribute.Int64("dependency_blocked_issue_id", issueDepToDelete.IssueID),
+			attribute.Int64("dependency_blocker_issue_id", issueDepToDelete.DependencyID),
+		)
+		if err = setDependencyLinks(ctx, span, issueDepToDelete.IssueID, issueDepToDelete.DependencyID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setDependencyLinks(ctx, span, issueDepToDelete.IssueID, issueDepToDelete.DependencyID, true)
+			}
+		}()
 
 		affected, err := db.GetEngine(ctx).Delete(&issueDepToDelete)
 		if err != nil {
@@ -174,12 +217,31 @@ func RemoveIssueDependency(ctx context.Context, user *user_model.User, issue, de
 
 		// If we deleted nothing, the dependency did not exist
 		if affected <= 0 {
+			outcome = "refused_not_exists"
 			return ErrDependencyNotExists{issue.ID, dep.ID}
 		}
 
 		// Add comment referencing the removed dependency
 		return createIssueDependencyComment(ctx, user, issue, dep, false)
 	})
+}
+
+// setDependencyLinks logs the stored links between two issues, both ways, before or after a change.
+func setDependencyLinks(ctx context.Context, span trace.Span, blockedID, blockerID int64, after bool) error {
+	links, err := countRows(ctx, "issue_dependency", "issue_id = ? AND dependency_id = ?", blockedID, blockerID)
+	if err != nil {
+		return err
+	}
+	if after {
+		span.SetAttributes(attribute.Int64("dependency_links_after", links))
+		return nil
+	}
+	reverse, err := countRows(ctx, "issue_dependency", "issue_id = ? AND dependency_id = ?", blockerID, blockedID)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("dependency_links_before", links), attribute.Int64("dependency_reverse_links_before", reverse))
+	return nil
 }
 
 // Check if the dependency already exists

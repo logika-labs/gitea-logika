@@ -4,16 +4,23 @@
 package cargo
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"regexp"
 
 	"gitea.dev/modules/json"
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/validation"
 
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/cargo")
 
 const PropertyYanked = "cargo.yanked"
 
@@ -61,8 +68,21 @@ type Dependency struct {
 
 var nameMatch = regexp.MustCompile(`\A[a-zA-Z][a-zA-Z0-9-_]{0,63}\z`)
 
-// ParsePackage reads the metadata and content of a package
-func ParsePackage(r io.Reader) (*Package, error) {
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "cargo")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r)
+}
+
+// doParsePackage reads the metadata and content of a package
+func doParsePackage(r io.Reader) (*Package, error) {
 	var size uint32
 	if err := binary.Read(r, binary.LittleEndian, &size); err != nil {
 		return nil, err

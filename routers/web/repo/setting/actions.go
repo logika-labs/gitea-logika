@@ -13,14 +13,20 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	shared_actions "gitea.dev/routers/web/shared/actions"
 	"gitea.dev/services/context"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const tplRepoActionsGeneralSettings templates.TplName = "repo/settings/actions"
 
 func ActionsGeneralSettings(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_actions")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("actions.general")
 	ctx.Data["PageType"] = "general"
 	ctx.Data["PageIsActionsSettingsGeneral"] = true
@@ -72,9 +78,16 @@ func ActionsGeneralSettings(ctx *context.Context) {
 }
 
 func ActionsUnitPost(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "actions_unit")
+	defer span.End()
+
 	redirectURL := ctx.Repo.RepoLink + "/settings/actions/general"
 	enableActionsUnit := ctx.FormBool("enable_actions")
 	repo := ctx.Repo.Repository
+	span.Span.SetAttributes(
+		attribute.Bool("actions_unit_enabled_requested", enableActionsUnit),
+		attribute.Bool("actions_unit_globally_disabled", unit_model.TypeActions.UnitGlobalDisabled()),
+	)
 
 	var err error
 	if enableActionsUnit && !unit_model.TypeActions.UnitGlobalDisabled() {
@@ -87,15 +100,25 @@ func ActionsUnitPost(ctx *context.Context) {
 		ctx.ServerError("UpdateRepositoryUnits", err)
 		return
 	}
+	if stored, err := repo_model.GetRepositoryByID(ctx, repo.ID); err != nil {
+		span.Fail(err)
+	} else {
+		_, errUnit := stored.GetUnit(ctx, unit_model.TypeActions)
+		span.Span.SetAttributes(attribute.Bool("actions_unit_enabled_after", errUnit == nil))
+	}
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))
 	ctx.Redirect(redirectURL)
 }
 
 func AddCollaborativeOwner(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "actions_collaborative_owner_add")
+	defer span.End()
+
 	collUser, err := user_model.GetUserByName(ctx, ctx.FormString("collaborative_owner"))
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
+			span.Refuse("user_not_found")
 			ctx.JSONError(ctx.Tr("form.user_not_exist"))
 		} else {
 			ctx.ServerError("GetUserByName", err)
@@ -109,18 +132,23 @@ func AddCollaborativeOwner(ctx *context.Context) {
 		return
 	}
 	actionsCfg := actionsUnit.ActionsConfig()
+	span.Span.SetAttributes(attribute.Int64("collaborative_owner_id", collUser.ID))
 	actionsCfg.AddCollaborativeOwner(collUser.ID)
 	if err := repo_model.UpdateRepoUnitConfig(ctx, actionsUnit); err != nil {
 		ctx.ServerError("UpdateRepoUnitConfig", err)
 		return
 	}
+	logCollaborativeOwnerStored(ctx, span, collUser.ID)
 
 	ctx.JSONOK()
 }
 
 func DeleteCollaborativeOwner(ctx *context.Context) {
-	ownerID := ctx.FormInt64("id")
+	span := repotrace.StartSettingWrite(ctx, "actions_collaborative_owner_delete")
+	defer span.End()
 
+	ownerID := ctx.FormInt64("id")
+	span.Span.SetAttributes(attribute.Int64("collaborative_owner_id", ownerID))
 	actionsUnit, err := ctx.Repo.Repository.GetUnit(ctx, unit_model.TypeActions)
 	if err != nil {
 		ctx.ServerError("GetUnit", err)
@@ -128,21 +156,27 @@ func DeleteCollaborativeOwner(ctx *context.Context) {
 	}
 	actionsCfg := actionsUnit.ActionsConfig()
 	if !actionsCfg.IsCollaborativeOwner(ownerID) {
+		span.Refuse("not_collaborative_owner", attribute.Bool("collaborative_owner_listed_before", false))
 		ctx.Flash.Error(ctx.Tr("actions.general.collaborative_owner_not_exist"))
 		ctx.JSONErrorNotFound()
 		return
 	}
+	span.Span.SetAttributes(attribute.Bool("collaborative_owner_listed_before", true))
 	actionsCfg.RemoveCollaborativeOwner(ownerID)
 	if err := repo_model.UpdateRepoUnitConfig(ctx, actionsUnit); err != nil {
 		ctx.ServerError("UpdateRepoUnitConfig", err)
 		return
 	}
+	logCollaborativeOwnerStored(ctx, span, ownerID)
 
 	ctx.JSONOK()
 }
 
 // UpdateTokenPermissions updates the token permission settings for the repository
 func UpdateTokenPermissions(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "actions_token_permissions")
+	defer span.End()
+
 	redirectURL := ctx.Repo.RepoLink + "/settings/actions/general"
 
 	actionsUnit, err := ctx.Repo.Repository.GetUnit(ctx, unit_model.TypeActions)
@@ -156,6 +190,10 @@ func UpdateTokenPermissions(ctx *context.Context) {
 	// Update Override Owner Config (for repos in orgs)
 	// If checked, it means we WANT to override (opt-out of following)
 	actionsCfg.OverrideOwnerConfig = ctx.FormBool("override_owner_config")
+	span.Span.SetAttributes(
+		attribute.Bool("override_owner_config_requested", actionsCfg.OverrideOwnerConfig),
+		attribute.String("token_permission_mode_requested", ctx.FormString("token_permission_mode")),
+	)
 
 	// Update permission mode (only if overriding owner config)
 	shouldUpdate := actionsCfg.OverrideOwnerConfig
@@ -163,6 +201,7 @@ func UpdateTokenPermissions(ctx *context.Context) {
 	if shouldUpdate {
 		permissionMode, permissionModeValid := util.EnumValue(repo_model.ActionsTokenPermissionMode(ctx.FormString("token_permission_mode")))
 		if !permissionModeValid {
+			span.Refuse("invalid_permission_mode")
 			ctx.Flash.Error("Invalid token permission mode")
 			ctx.Redirect(redirectURL)
 			return
@@ -184,6 +223,14 @@ func UpdateTokenPermissions(ctx *context.Context) {
 	if err := repo_model.UpdateRepoUnitConfig(ctx, actionsUnit); err != nil {
 		ctx.ServerError("UpdateRepoUnitConfig", err)
 		return
+	}
+	if stored, err := actionsUnitConfig(ctx); err != nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(
+			attribute.Bool("override_owner_config_after", stored.OverrideOwnerConfig),
+			attribute.String("token_permission_mode_after", string(stored.TokenPermissionMode)),
+		)
 	}
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_settings_success"))

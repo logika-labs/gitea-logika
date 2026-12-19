@@ -6,12 +6,16 @@ package repo
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"gitea.dev/modules/git"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListGitHooks list all Git hooks of a repository
@@ -37,6 +41,8 @@ func ListGitHooks(ctx *context.APIContext) {
 	//     "$ref": "#/responses/GitHookList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListGitHooks"))
+	defer span.End()
 
 	hooks, err := git.ListHooks(ctx.Repo.GitRepo)
 	if err != nil {
@@ -79,6 +85,8 @@ func GetGitHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/GitHook"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetGitHook"))
+	defer span.End()
 
 	hookID := ctx.PathParam("id")
 	hook, err := git.GetHook(ctx.Repo.GitRepo, hookID)
@@ -125,9 +133,14 @@ func EditGitHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/GitHook"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_git_hook")
+	defer span.End()
 
 	form := web.GetForm[*api.EditGitHookOption](ctx)
 	hookID := ctx.PathParam("id")
+	span.LogAPIAttrs(attribute.String("git_hook_name", hookID),
+		attribute.Int64("git_hook_content_length_requested", int64(len(form.Content))),
+		attribute.Bool("git_hook_content_blank_requested", strings.TrimSpace(form.Content) == ""))
 	hook, err := git.GetHook(ctx.Repo.GitRepo, hookID)
 	if err != nil {
 		if errors.Is(err, git.ErrNotValidHook) {
@@ -137,12 +150,14 @@ func EditGitHook(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("git_hook_active_before", hook.IsActive))
 
 	hook.Content = form.Content
 	if err = hook.Update(); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logGitHookAfter(ctx, span, hookID)
 
 	ctx.JSON(http.StatusOK, convert.ToGitHook(hook))
 }
@@ -175,8 +190,11 @@ func DeleteGitHook(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_git_hook")
+	defer span.End()
 
 	hookID := ctx.PathParam("id")
+	span.LogAPIAttrs(attribute.String("git_hook_name", hookID))
 	hook, err := git.GetHook(ctx.Repo.GitRepo, hookID)
 	if err != nil {
 		if errors.Is(err, git.ErrNotValidHook) {
@@ -186,12 +204,24 @@ func DeleteGitHook(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("git_hook_active_before", hook.IsActive))
 
 	hook.Content = ""
 	if err = hook.Update(); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logGitHookAfter(ctx, span, hookID)
 
 	ctx.Status(http.StatusNoContent)
+}
+
+// logGitHookAfter reads the hook back from disk after the write.
+func logGitHookAfter(ctx *context.APIContext, span *utils.APISpan, name string) {
+	after, err := git.GetHook(ctx.Repo.GitRepo, name)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("git_hook_active_after", after.IsActive), attribute.Int64("git_hook_content_length_after", int64(len(after.Content))))
 }

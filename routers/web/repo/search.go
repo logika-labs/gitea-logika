@@ -7,12 +7,14 @@ import (
 	"net/http"
 
 	"gitea.dev/models/db"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
 	code_indexer "gitea.dev/modules/indexer/code"
 	"gitea.dev/modules/indexer/code/gitgrep"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
@@ -20,6 +22,9 @@ const tplSearch templates.TplName = "repo/search"
 
 // Search render repository search page
 func Search(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "search_code", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["PageIsViewCode"] = true
 	prepareSearch := common.PrepareCodeSearch(ctx)
 	if prepareSearch.Keyword == "" {

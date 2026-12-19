@@ -10,8 +10,11 @@ import (
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -62,12 +65,32 @@ func DefaultOrSystemWebhooks(ctx *context.Context) {
 
 // DeleteDefaultOrSystemWebhook handler to delete an admin-defined system or default webhook
 func DeleteDefaultOrSystemWebhook(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "delete_system_webhook"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("webhook_id", ctx.FormInt64("id")))
 	hook, err := webhook.GetWebhookByID(ctx, ctx.FormInt64("id"))
 	if err != nil {
+		if webhook.IsErrWebhookNotExist(err) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.Flash.Error("GetWebhookByID: " + err.Error())
 	} else if err := webhook.DeleteDefaultSystemWebhook(ctx, hook.ID); err != nil {
+		op.SetWebAttrs(attribute.Int64("webhook_repo_id", hook.RepoID), attribute.Int64("webhook_owner_id", hook.OwnerID))
+		if webhook.IsErrWebhookNotExist(err) {
+			op.Outcome("refused_not_system_webhook")
+		} else {
+			op.Fail(err)
+		}
 		ctx.Flash.Error("DeleteDefaultWebhook: " + err.Error())
 	} else {
+		op.SetWebAttrs(attribute.Int64("webhook_repo_id", hook.RepoID), attribute.Int64("webhook_owner_id", hook.OwnerID))
+		op.Outcome("done")
 		audit.RecordScoped(ctx, nil, nil, audit.WebhookRemove, "webhook", hook.URL)
 
 		ctx.Flash.Success(ctx.Tr("repo.settings.webhook_deletion_success"))

@@ -5,7 +5,9 @@ package ldap
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	asymkey_model "gitea.dev/models/asymkey"
 	audit_model "gitea.dev/models/audit"
@@ -18,22 +20,80 @@ import (
 	"gitea.dev/services/audit"
 	source_service "gitea.dev/services/auth/source"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Authenticate queries if login/password is valid against the LDAP directory pool,
 // and create a local user if success when enabled.
-func (source *Source) Authenticate(ctx context.Context, user *user_model.User, userName, password string) (*user_model.User, error) {
+func (source *Source) Authenticate(ctx context.Context, user *user_model.User, userName, password string) (_ *user_model.User, err error) {
 	ctx = audit.WithDoer(ctx, user_model.NewAuthSourceUser())
+
+	ctx, span := tracer.Start(ctx, "ldap_authenticate", trace.WithAttributes(
+		attribute.Int64("auth_source_id", source.AuthSource.ID),
+		attribute.Bool("ldap_admin_filter_set", source.AdminFilter != ""),
+		attribute.Bool("ldap_restricted_filter_set", source.RestrictedFilter != ""),
+		attribute.Bool("ldap_restricted_filter_wildcard", source.RestrictedFilter == "*"),
+		attribute.Bool("ldap_group_filter_set", source.GroupsEnabled && source.GroupFilter != ""),
+		attribute.Bool("ldap_direct_bind", source.AuthSource.Type == auth.DLDAP),
+		attribute.Int64("password_length", int64(utf8.RuneCountInString(password))),
+	))
+	outcome := "failed"
+	var adminFlagSynced, searchFailed bool
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if strings.HasPrefix(outcome, "refused_") || searchFailed {
+			endSpan(span, nil)
+			return
+		}
+		if err == nil && user != nil {
+			span.SetAttributes(
+				attribute.Int64("user_id", user.ID),
+				attribute.Bool("user_is_admin_after", user.IsAdmin),
+				attribute.Bool("user_is_restricted_after", user.IsRestricted),
+				attribute.Bool("ldap_admin_flag_synced", adminFlagSynced),
+			)
+		}
+		endSpan(span, err)
+	}()
 
 	loginName := userName
 	if user != nil {
 		loginName = user.LoginName
 	}
-	sr := source.SearchEntry(loginName, password, source.AuthSource.Type == auth.DLDAP)
+	span.SetAttributes(
+		attribute.String("login_name_kind", loginNameKind(loginName)),
+		attribute.Bool("ldap_login_name_from_account", user != nil),
+	)
+	sr, searched := source.searchEntryTraced(loginName, password, source.AuthSource.Type == auth.DLDAP)
+	span.SetAttributes(
+		attribute.Int64("ldap_bind_result_code", int64(searched.bindResultCode)),
+		attribute.Int64("ldap_user_entries_found", int64(searched.userEntries)),
+		attribute.Int64("ldap_groups_found", int64(searched.groupsFound)),
+		attribute.Bool("ldap_groups_search_failed", searched.groupsSearchFailed),
+	)
 	if sr == nil {
 		// User is not in LDAP database, or password is invalid (direct bind)
-		return nil, user_model.ErrUserNotExist{Name: loginName, ExtraMsg: "not in LDAP database or invalid password"}
+		outcome = searched.reason
+		notExist := user_model.ErrUserNotExist{Name: loginName, ExtraMsg: "not in LDAP database or invalid password"}
+		if !strings.HasPrefix(outcome, "refused_") {
+			// a directory or configuration failure the user sees as a wrong password
+			searchFailed = true
+			span.RecordError(fmt.Errorf("ldap source %d: %s", source.AuthSource.ID, outcome))
+			span.SetStatus(codes.Error, outcome)
+		}
+		return nil, notExist
 	}
+	span.SetAttributes(
+		attribute.Bool("ldap_is_admin", sr.IsAdmin),
+		attribute.Bool("ldap_is_restricted", sr.IsRestricted),
+		attribute.Int64("ldap_admin_entries_found", int64(searched.adminEntries)),
+		attribute.Bool("ldap_admin_search_failed", searched.adminSearchFailed),
+		attribute.Int64("ldap_restricted_entries_found", int64(searched.restrictedEntries)),
+		attribute.Bool("ldap_restricted_search_failed", searched.restrictedFailed),
+	)
 	// Fallback.
 	// FIXME: this fallback would cause problems when the "Username" attribute is not set and a user inputs their email.
 	// In this case, the email would be used as the username, and will cause the "CreateUser" failure for the first login.
@@ -58,7 +118,14 @@ func (source *Source) Authenticate(ctx context.Context, user *user_model.User, u
 				return nil, err
 			}
 		}
+		if user != nil {
+			span.SetAttributes(
+				attribute.Bool("user_is_admin_before", user.IsAdmin),
+				attribute.Bool("user_prohibit_login", user.ProhibitLogin),
+			)
+		}
 		if user != nil && !user.ProhibitLogin {
+			adminFlagSynced = source.AdminFilter != ""
 			opts := &user_service.UpdateOptions{}
 			if source.AdminFilter != "" && user.IsAdmin != sr.IsAdmin {
 				// Change existing admin flag only if AdminFilter option is set
@@ -102,6 +169,8 @@ func (source *Source) Authenticate(ctx context.Context, user *user_model.User, u
 		if err != nil {
 			return user, err
 		}
+		span.SetAttributes(attribute.Bool("user_created", true))
+		adminFlagSynced = true
 
 		audit.Record(ctx, audit_model.UserCreate, user)
 
@@ -125,5 +194,6 @@ func (source *Source) Authenticate(ctx context.Context, user *user_model.User, u
 		}
 	}
 
+	outcome = "authenticated"
 	return user, nil
 }

@@ -5,10 +5,14 @@ package user
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"gitea.dev/models/db"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm/schemas"
 )
@@ -118,7 +122,9 @@ func UpdateBadge(ctx context.Context, badge *Badge) error {
 }
 
 // DeleteBadge deletes a badge and all associated user_badge entries.
-func DeleteBadge(ctx context.Context, badge *Badge) error {
+func DeleteBadge(ctx context.Context, badge *Badge) (err error) {
+	ctx, span := tracer.Start(ctx, "badge_delete", trace.WithAttributes(attribute.Int64("badge_id", badge.ID)))
+	defer func() { endSpan(span, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		// First delete all user_badge entries for this badge
 		if _, err := db.GetEngine(ctx).
@@ -131,6 +137,18 @@ func DeleteBadge(ctx context.Context, badge *Badge) error {
 		if _, err := db.GetEngine(ctx).Where("slug=?", badge.Slug).Delete(badge); err != nil {
 			return err
 		}
+		assignmentsLeft, err := db.GetEngine(ctx).Where("badge_id = ?", badge.ID).Count(new(UserBadge))
+		if err != nil {
+			return err
+		}
+		badgesLeft, err := db.GetEngine(ctx).Where("slug=?", badge.Slug).Count(new(Badge))
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int64("user_badge_rows_left", assignmentsLeft),
+			attribute.Int64("badge_rows_left", badgesLeft),
+		)
 		return nil
 	})
 }
@@ -141,7 +159,35 @@ func AddUserBadge(ctx context.Context, u *User, badge *Badge) error {
 }
 
 // AddUserBadges adds badges to a user.
-func AddUserBadges(ctx context.Context, u *User, badges []*Badge) error {
+func AddUserBadges(ctx context.Context, u *User, badges []*Badge) (err error) {
+	ctx, span := tracer.Start(ctx, "user_badge_add", trace.WithAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.Int64("badges_requested", int64(len(badges))),
+	))
+	outcome := "failed"
+	defer func() {
+		switch {
+		case err == nil:
+			outcome = "added"
+		case errors.Is(err, util.ErrAlreadyExist):
+			outcome = "refused_already_given"
+		case errors.Is(err, util.ErrNotExist):
+			outcome = "refused_badge_not_found"
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err))
+	}()
+	before, err := db.GetEngine(ctx).Where("user_id = ?", u.ID).Count(new(UserBadge))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		after, _ := db.GetEngine(ctx).Where("user_id = ?", u.ID).Count(new(UserBadge))
+		span.SetAttributes(
+			attribute.Int64("user_badges_before", before),
+			attribute.Int64("user_badges_after", after),
+		)
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		for _, badge := range badges {
 			// hydrate badge and check if it exists
@@ -181,7 +227,12 @@ func RemoveUserBadge(ctx context.Context, u *User, badge *Badge) error {
 }
 
 // RemoveUserBadges removes specific badges from a user.
-func RemoveUserBadges(ctx context.Context, u *User, badges []*Badge) error {
+func RemoveUserBadges(ctx context.Context, u *User, badges []*Badge) (err error) {
+	ctx, span := tracer.Start(ctx, "user_badge_remove", trace.WithAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.Int64("badges_requested", int64(len(badges))),
+	))
+	defer func() { endSpan(span, err) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		if len(badges) == 0 {
 			return nil
@@ -202,12 +253,21 @@ func RemoveUserBadges(ctx context.Context, u *User, badges []*Badge) error {
 		for _, ub := range userBadges {
 			userBadgeIDs = append(userBadgeIDs, ub.ID)
 		}
+		span.SetAttributes(attribute.Int64("user_badges_matched", int64(len(userBadgeIDs))))
 		if len(userBadgeIDs) == 0 {
 			return nil
 		}
 		if _, err := db.GetEngine(ctx).Table("user_badge").In("id", userBadgeIDs).Delete(); err != nil {
 			return err
 		}
+		left, err := db.GetEngine(ctx).Table("user_badge").
+			Join("INNER", "badge", "badge.id = `user_badge`.badge_id").
+			Where("`user_badge`.user_id = ?", u.ID).In("`badge`.slug", badgeSlugs).
+			Count()
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("user_badges_requested_left", left))
 		return nil
 	})
 }

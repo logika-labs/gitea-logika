@@ -14,11 +14,13 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"gitea.dev/models/auth"
 	"gitea.dev/models/db"
@@ -39,6 +41,9 @@ import (
 
 	_ "image/jpeg" // Needed for jpeg support
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/text/runes"
 	"golang.org/x/text/transform"
 	"golang.org/x/text/unicode/norm"
@@ -712,7 +717,21 @@ func AdminCreateUser(ctx context.Context, u *User, meta *Meta, overwriteDefault 
 
 // createUser creates record of a new user.
 func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, overwriteDefault ...*CreateUserOverwriteOptions) (err error) {
+	ctx, span := tracer.Start(ctx, "user_create", trace.WithAttributes(
+		attribute.Bool("user_created_by_admin", createdByAdmin),
+		attribute.Int64("user_type", int64(u.Type)),
+		attribute.Int64("user_name_length", int64(len(u.Name))),
+		attribute.Int64("password_length", int64(utf8.RuneCountInString(u.Passwd))),
+		attribute.Bool("user_is_admin_requested", u.IsAdmin),
+		attribute.Bool("register_confirm_required", setting.Service.RegisterEmailConfirm || setting.Service.RegisterManualConfirm),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err))
+	}()
 	if err = IsUsableUsername(u.Name); err != nil {
+		outcome = "refused_name_unusable"
 		return err
 	}
 
@@ -760,17 +779,23 @@ func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, o
 		}
 	}
 
+	overwriteIsActive := len(overwriteDefault) != 0 && overwriteDefault[0] != nil && overwriteDefault[0].IsActive.Has()
+	span.SetAttributes(attribute.Bool("user_is_active_overridden", overwriteIsActive))
+
 	// validate data
 	if err := ValidateUser(u); err != nil {
+		outcome = "refused_invalid_user"
 		return err
 	}
 
 	if createdByAdmin {
 		if err := ValidateEmailForAdmin(u.Email); err != nil {
+			outcome = "refused_invalid_email"
 			return err
 		}
 	} else {
 		if err := ValidateEmail(u.Email); err != nil {
+			outcome = "refused_invalid_email"
 			return err
 		}
 	}
@@ -780,6 +805,7 @@ func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, o
 		if err != nil {
 			return err
 		} else if isExist {
+			outcome = "refused_name_taken"
 			return ErrUserAlreadyExist{u.Name}
 		}
 
@@ -787,6 +813,7 @@ func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, o
 		if err != nil {
 			return err
 		} else if isExist {
+			outcome = "refused_email_used"
 			return ErrEmailAlreadyUsed{
 				Email: u.Email,
 			}
@@ -843,13 +870,45 @@ func createUser(ctx context.Context, u *User, meta *Meta, createdByAdmin bool, o
 		}
 
 		// insert email address
-		return db.Insert(ctx, &EmailAddress{
+		if err := db.Insert(ctx, &EmailAddress{
 			UID:         u.ID,
 			Email:       u.Email,
 			LowerEmail:  strings.ToLower(u.Email),
 			IsActivated: u.IsActive,
 			IsPrimary:   true,
-		})
+		}); err != nil {
+			return err
+		}
+		stored, _, err := db.Get[User](ctx, builder.Eq{"id": u.ID})
+		if err != nil {
+			return err
+		}
+		emails, err := GetEmailAddresses(ctx, u.ID)
+		if err != nil {
+			return err
+		}
+		primaries, primaryActivated := 0, false
+		for _, e := range emails {
+			if e.IsPrimary {
+				primaries++
+				primaryActivated = e.IsActivated
+			}
+		}
+		span.SetAttributes(
+			attribute.Int64("user_id", u.ID),
+			attribute.Int64("email_primary_count", int64(primaries)),
+			attribute.Bool("email_primary_activated", primaryActivated),
+		)
+		if stored != nil {
+			span.SetAttributes(userFlagAttrs(stored, "after")...)
+			span.SetAttributes(
+				attribute.Bool("user_password_set", stored.Passwd != ""),
+				attribute.String("password_hash_algo_stored", stored.PasswdHashAlgo),
+				attribute.String("password_hash_algo_configured", setting.PasswordHashAlgo),
+			)
+		}
+		outcome = "created"
+		return nil
 	})
 }
 
@@ -975,13 +1034,25 @@ func GenerateUserTimeLimitCode(opts *TimeLimitCodeOptions, u *User) string {
 
 // VerifyUserTimeLimitCode verifies the time-limit code
 func VerifyUserTimeLimitCode(ctx context.Context, opts *TimeLimitCodeOptions, code string) (user *User) {
+	ctx, span := tracer.Start(ctx, "user_code_verify", trace.WithAttributes(
+		attribute.String("code_purpose", string(opts.Purpose)),
+		attribute.Int64("code_length", int64(len(code))),
+	))
+	outcome := "refused_no_user"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if user = GetVerifyUser(ctx, code); user != nil {
+		span.SetAttributes(attribute.Int64("user_id", user.ID), attribute.Int64("user_type", int64(user.Type)))
 		// time limit code
 		prefix := code[:base.TimeLimitCodeLength]
 		data := makeTimeLimitCodeHashData(opts, user)
 		if base.VerifyTimeLimitCode(time.Now(), data, setting.Service.ActiveCodeLives, prefix) {
+			outcome = "verified"
 			return user
 		}
+		outcome = "refused_invalid"
 	}
 	return nil
 }
@@ -1002,22 +1073,62 @@ func ValidateUser(u *User, cols ...string) error {
 
 // UpdateUserCols update user according special columns
 func UpdateUserCols(ctx context.Context, u *User, cols ...string) error {
-	if err := ValidateUser(u, cols...); err != nil {
-		return err
-	}
-
-	_, err := db.GetEngine(ctx).ID(u.ID).Cols(cols...).Update(u)
-	return err
+	return updateUserCols(ctx, u, false, cols...)
 }
 
 // UpdateUserColsNoAutoTime update user according special columns
 func UpdateUserColsNoAutoTime(ctx context.Context, u *User, cols ...string) error {
+	return updateUserCols(ctx, u, true, cols...)
+}
+
+func updateUserCols(ctx context.Context, u *User, noAutoTime bool, cols ...string) (err error) {
+	ctx, span := tracer.Start(ctx, "user_update", trace.WithAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.Int64("user_type", int64(u.Type)),
+		attribute.StringSlice("user_columns", cols),
+	))
+	span.SetAttributes(userFlagAttrs(u, "requested")...)
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err))
+	}()
 	if err := ValidateUser(u, cols...); err != nil {
+		outcome = util.Iif(errors.Is(err, ErrBotCanNotBeAdmin), "refused_bot_admin", "refused_visibility_not_allowed")
 		return err
 	}
 
-	_, err := db.GetEngine(ctx).ID(u.ID).Cols(cols...).NoAutoTime().Update(u)
-	return err
+	before, _, err := db.Get[User](ctx, builder.Eq{"id": u.ID})
+	if err != nil {
+		return err
+	}
+	sess := db.GetEngine(ctx).ID(u.ID).Cols(cols...)
+	if noAutoTime {
+		sess = sess.NoAutoTime()
+	}
+	rows, err := sess.Update(u)
+	if err != nil {
+		return err
+	}
+	after, _, err := db.Get[User](ctx, builder.Eq{"id": u.ID})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("rows_updated", rows))
+	if before != nil && after != nil {
+		span.SetAttributes(userFlagAttrs(before, "before")...)
+		span.SetAttributes(userFlagAttrs(after, "after")...)
+		span.SetAttributes(attribute.Bool("user_password_changed", before.Passwd != after.Passwd || before.Salt != after.Salt))
+	}
+	if slices.Contains(cols, "is_admin") {
+		admins, err := db.GetEngine(ctx).Where(builder.Eq{"type": UserTypeIndividual, "is_admin": true}).Count(new(User))
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("admin_count_after", admins))
+	}
+	outcome = "updated"
+	return nil
 }
 
 // GetInactiveUsers gets all inactive users
@@ -1472,7 +1583,23 @@ func isUserVisibleToViewerCond(viewer *User) builder.Cond {
 }
 
 // IsUserVisibleToViewer check if viewer is able to see user profile
-func IsUserVisibleToViewer(ctx context.Context, u, viewer *User) bool {
+func IsUserVisibleToViewer(ctx context.Context, u, viewer *User) (visible bool) {
+	var actorID int64
+	var actorIsAdmin, actorIsRestricted bool
+	if viewer != nil {
+		actorID, actorIsAdmin, actorIsRestricted = viewer.ID, viewer.IsAdmin, viewer.IsRestricted
+	}
+	ctx, span := tracer.Start(ctx, "user_visibility_check", trace.WithAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.String("user_visibility", u.Visibility.String()),
+		attribute.Int64("actor_id", actorID),
+		attribute.Bool("actor_is_admin", actorIsAdmin),
+		attribute.Bool("actor_is_restricted", actorIsRestricted),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", util.Iif(visible, "visible", "hidden")))
+		span.End()
+	}()
 	if viewer != nil && (viewer.IsAdmin || viewer.ID == u.ID) {
 		return true
 	}
@@ -1492,6 +1619,7 @@ func IsUserVisibleToViewer(ctx context.Context, u, viewer *User) bool {
 
 		// If they follow - they see each other
 		follower := IsFollowing(ctx, u.ID, viewer.ID)
+		span.SetAttributes(attribute.Bool("user_follows_actor", follower))
 		if follower {
 			return true
 		}
@@ -1509,8 +1637,11 @@ func IsUserVisibleToViewer(ctx context.Context, u, viewer *User) bool {
 								Where(builder.Eq{"uid": u.ID}))))).
 			Count()
 		if err != nil {
+			span.RecordError(err) // answered as not visible
+			span.SetStatus(codes.Error, err.Error())
 			return false
 		}
+		span.SetAttributes(attribute.Int64("shared_org_team_rows", count))
 
 		if count == 0 {
 			// No common organization

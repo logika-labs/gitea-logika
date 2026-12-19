@@ -24,6 +24,8 @@ import (
 	"gitea.dev/services/convert"
 	packages_service "gitea.dev/services/packages"
 	cargo_service "gitea.dev/services/packages/cargo"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // https://doc.rust-lang.org/cargo/reference/registries.html#web-api
@@ -50,10 +52,12 @@ func apiError(ctx *context.Context, status int, obj any) {
 
 // https://rust-lang.github.io/rfcs/2789-sparse-index.html
 func RepositoryConfig(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeCargo).End()
 	ctx.JSON(http.StatusOK, cargo_service.BuildConfig(ctx.Package.Owner, setting.Service.RequireSignInViewStrict || ctx.Package.Owner.Visibility != structs.VisibleTypePublic))
 }
 
 func EnumeratePackageVersions(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeCargo).End()
 	p, err := packages_model.GetPackageByName(ctx, ctx.Package.Owner.ID, packages_model.TypeCargo, ctx.PathParam("package"))
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
@@ -94,6 +98,7 @@ type SearchResultMeta struct {
 
 // https://doc.rust-lang.org/cargo/reference/registries.html#search
 func SearchPackages(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeCargo).End()
 	page := max(ctx.FormInt("page"), 1)
 	perPage := ctx.FormInt("per_page")
 	paginator := db.ListOptions{
@@ -115,6 +120,8 @@ func SearchPackages(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	skip, take := paginator.GetSkipTake()
+	helper.LogPackageSearch(ctx, ctx.Package.Owner.ID, ctx.FormTrim("q"), skip, take, len(pvs), total)
 
 	pds, err := packages_model.GetPackageDescriptors(ctx, pvs)
 	if err != nil {
@@ -151,6 +158,7 @@ type OwnerUser struct {
 
 // https://doc.rust-lang.org/cargo/reference/registries.html#owners-list
 func ListOwners(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeCargo).End()
 	ctx.JSON(http.StatusOK, Owners{
 		Users: []OwnerUser{
 			{
@@ -164,6 +172,7 @@ func ListOwners(ctx *context.Context) {
 
 // DownloadPackageFile serves the content of a package
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeCargo).End()
 	s, u, pf, err := packages_service.OpenFileForDownloadByPackageNameAndVersion(
 		ctx,
 		&packages_service.PackageInfo{
@@ -187,6 +196,7 @@ func DownloadPackageFile(ctx *context.Context) {
 
 // https://doc.rust-lang.org/cargo/reference/registries.html#publish
 func UploadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeCargo).End()
 	defer ctx.Req.Body.Close()
 
 	cp, err := cargo_module.ParsePackage(ctx.Req.Body)
@@ -201,6 +211,7 @@ func UploadPackage(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	if buf.Size() != cp.ContentSize {
 		apiError(ctx, http.StatusBadRequest, "invalid content size")
@@ -258,11 +269,13 @@ func UploadPackage(ctx *context.Context) {
 
 // https://doc.rust-lang.org/cargo/reference/registries.html#yank
 func YankPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeCargo).End()
 	yankPackage(ctx, true)
 }
 
 // https://doc.rust-lang.org/cargo/reference/registries.html#unyank
 func UnyankPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeCargo).End()
 	yankPackage(ctx, false)
 }
 

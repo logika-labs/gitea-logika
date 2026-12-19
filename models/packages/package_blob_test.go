@@ -4,6 +4,7 @@
 package packages
 
 import (
+	"strings"
 	"testing"
 
 	"gitea.dev/models/unittest"
@@ -19,10 +20,10 @@ func TestGetOrInsertBlobConcurrent(t *testing.T) {
 
 	testBlob := PackageBlob{
 		Size:       123,
-		HashMD5:    "md5",
-		HashSHA1:   "sha1",
-		HashSHA256: "sha256",
-		HashSHA512: "sha512",
+		HashMD5:    strings.Repeat("1", 32),
+		HashSHA1:   strings.Repeat("1", 40),
+		HashSHA256: strings.Repeat("1", 64),
+		HashSHA512: strings.Repeat("1", 128),
 	}
 
 	const numGoroutines = 3
@@ -59,7 +60,7 @@ func TestIsBlobAccessibleForRestrictedUser(t *testing.T) {
 	require.NoError(t, err)
 	version, err := GetOrInsertVersion(t.Context(), &PackageVersion{PackageID: pkg.ID, Version: "1", LowerVersion: "1"})
 	require.NoError(t, err)
-	blob, _, err := GetOrInsertBlob(t.Context(), &PackageBlob{Size: 1, HashMD5: "md5", HashSHA1: "sha1", HashSHA256: "sha256", HashSHA512: "sha512"})
+	blob, _, err := GetOrInsertBlob(t.Context(), &PackageBlob{Size: 1, HashMD5: strings.Repeat("2", 32), HashSHA1: strings.Repeat("2", 40), HashSHA256: strings.Repeat("2", 64), HashSHA512: strings.Repeat("2", 128)})
 	require.NoError(t, err)
 	_, err = TryInsertFile(t.Context(), &PackageFile{VersionID: version.ID, BlobID: blob.ID, Name: "blob", LowerName: "blob"})
 	require.NoError(t, err)

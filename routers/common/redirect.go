@@ -5,8 +5,13 @@ package common
 
 import (
 	"net/http"
+	"net/url"
 
 	"gitea.dev/modules/httplib"
+	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // FetchRedirectDelegate helps the "fetch" requests to redirect to the correct location
@@ -17,10 +22,26 @@ func FetchRedirectDelegate(resp http.ResponseWriter, req *http.Request) {
 	// The typical page is "issue comment" page. The backend responds "/owner/repo/issues/1#comment-2",
 	// then frontend needs this delegate to redirect to the new location with hash correctly.
 	redirect := req.FormValue("redirect")
+	redirectHost, appHost := "", ""
+	if u, err := url.Parse(redirect); err == nil {
+		redirectHost = u.Host
+	}
+	if u, err := url.Parse(setting.AppURL); err == nil {
+		appHost = u.Host
+	}
+	_, span := tracer.Start(req.Context(), "fetch_redirect", trace.WithAttributes(
+		attribute.String("http_method", req.Method),
+		attribute.String("redirect_host", redirectHost),
+		attribute.String("app_url_host", appHost),
+		attribute.String("request_host", req.Host),
+	))
+	defer span.End()
 	if req.Method != http.MethodPost || !httplib.IsCurrentGiteaSiteURL(req.Context(), redirect) {
+		span.SetAttributes(attribute.String("outcome", "refused_invalid"))
 		http.Error(resp, "Bad Request", http.StatusBadRequest)
 		return
 	}
+	span.SetAttributes(attribute.String("outcome", "redirected"))
 	// no OpenRedirect, the "redirect" is validated by "IsCurrentGiteaSiteURL" above
 	resp.Header().Set("Location", redirect)
 	resp.WriteHeader(http.StatusSeeOther)

@@ -8,6 +8,7 @@ import (
 	"archive/zip"
 	"compress/bzip2"
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -17,11 +18,17 @@ import (
 
 	"gitea.dev/modules/charset"
 	"gitea.dev/modules/json"
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/composer")
 
 // TypeProperty is the name of the property for Composer package types
 const TypeProperty = "composer.type"
@@ -214,8 +221,21 @@ func readPackageFile(pkgExt string, r ReadSeekAt, filename string, limit int) ([
 	return nil, util.NewInvalidArgumentErrorf("not a valid package file")
 }
 
-// ParsePackage parses the metadata of a Composer package file
-func ParsePackage(r ReadSeekAt, optVersion ...string) (*PackageInfo, error) {
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r ReadSeekAt, optVersion ...string) (p *PackageInfo, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "composer")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r, optVersion...)
+}
+
+// doParsePackage parses the metadata of a Composer package file
+func doParsePackage(r ReadSeekAt, optVersion ...string) (*PackageInfo, error) {
 	pkgExt, err := detectPackageExtName(r)
 	if err != nil {
 		return nil, err

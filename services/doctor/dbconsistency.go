@@ -16,6 +16,9 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type consistencyCheck struct {
@@ -25,18 +28,34 @@ type consistencyCheck struct {
 	FixedMessage string
 }
 
-func (c *consistencyCheck) Run(ctx context.Context, logger log.Logger, autofix bool) error {
+func (c *consistencyCheck) Run(ctx context.Context, logger log.Logger, autofix bool) (err error) {
+	ctx, span := tracer.Start(ctx, "doctor_consistency_item", trace.WithAttributes(
+		attribute.String("doctor_item", c.Name),
+		attribute.Bool("doctor_fix", autofix),
+	))
+	outcome := "failed"
+	defer func() { endDoctorSpan(span, outcome, err) }()
 	count, err := c.Counter(ctx)
 	if err != nil {
 		logger.Critical("Error: %v whilst counting %s", err, c.Name)
 		return err
 	}
+	span.SetAttributes(attribute.Int64("doctor_found", count))
+	outcome = "clean"
 	if count > 0 {
+		outcome = "found"
 		if autofix {
 			var fixed int64
 			if fixed, err = c.Fixer(ctx); err != nil {
+				outcome = "failed"
 				logger.Critical("Error: %v whilst fixing %s", err, c.Name)
 				return err
+			}
+			outcome = "fixed"
+			span.SetAttributes(attribute.Int64("doctor_fixed", fixed))
+			// counted again apart from the fixer, to show what it left
+			if remaining, countErr := c.Counter(ctx); countErr == nil {
+				span.SetAttributes(attribute.Int64("doctor_remaining", remaining))
 			}
 
 			prompt := "Deleted"

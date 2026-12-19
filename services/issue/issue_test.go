@@ -6,6 +6,7 @@ package issue
 import (
 	"testing"
 
+	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/models/perm"
 	access_model "gitea.dev/models/perm/access"
@@ -125,4 +126,12 @@ func TestIssue_DeleteIssue(t *testing.T) {
 	left, err = issues_model.IssueNoDependenciesLeft(t.Context(), issue1)
 	assert.NoError(t, err)
 	assert.True(t, left)
+}
+
+func TestDeleteOrphanedIssues(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+	_, err := db.GetEngine(t.Context()).Exec("UPDATE issue SET repo_id = ? WHERE id = ?", unittest.NonexistentID, 4)
+	assert.NoError(t, err)
+	assert.NoError(t, DeleteOrphanedIssues(t.Context()))
+	unittest.AssertNotExistsBean(t, &issues_model.Issue{ID: 4})
 }

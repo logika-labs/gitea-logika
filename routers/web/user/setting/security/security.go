@@ -5,8 +5,10 @@
 package security
 
 import (
+	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 
 	audit_model "gitea.dev/models/audit"
 	auth_model "gitea.dev/models/auth"
@@ -15,9 +17,13 @@ import (
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/auth/source/oauth2"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -27,8 +33,17 @@ const (
 
 // Security render change user's password page and 2FA
 func Security(ctx *context.Context) {
+	features := user_model.DisabledFeaturesWithLoginType(ctx.Doer).Values()
+	sort.Strings(features)
+	op := webop.StartWebOp(ctx, "web_settings_page",
+		attribute.String("settings_page", "security"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.StringSlice("actor_disabled_features", features),
+	)
+	defer op.End()
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer,
 		setting.UserFeatureManageMFA, setting.UserFeatureManageCredentials) {
+		op.Outcome("refused_feature_disabled")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
@@ -37,29 +52,42 @@ func Security(ctx *context.Context) {
 	ctx.Data["PageIsSettingsSecurity"] = true
 
 	if ctx.FormString("openid.return_to") != "" {
+		op.Outcome("openid_return")
 		settingsOpenIDVerify(ctx)
 		return
 	}
 
-	loadSecurityData(ctx)
+	loadSecurityData(ctx, op)
+	op.Outcome("shown")
 
 	ctx.HTML(http.StatusOK, tplSettingsSecurity)
 }
 
 // DeleteAccountLink delete a single account link
 func DeleteAccountLink(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_settings_account_link_delete", attribute.Int64("actor_id", ctx.Doer.ID), attribute.Int64("auth_source_id", ctx.FormInt64("id")), attribute.Bool("credentials_management_disabled", user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageCredentials)))
+	defer op.End()
 	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageCredentials) {
+		op.Outcome("refused_feature_disabled")
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
 
 	id := ctx.FormInt64("id")
 	if id <= 0 {
+		op.Outcome("refused_no_id")
 		ctx.Flash.Error("Account link id is not given")
 	} else {
-		if _, err := user_model.RemoveAccountLink(ctx, ctx.Doer, id); err != nil {
+		if removed, err := user_model.RemoveAccountLink(ctx, ctx.Doer, id); err != nil {
+			if errors.Is(err, util.ErrNotExist) {
+				op.Outcome("refused_not_found")
+			} else {
+				op.Fail(err)
+			}
 			ctx.Flash.Error("RemoveAccountLink: " + err.Error())
 		} else {
+			op.SetWebAttrs(attribute.Int64("links_removed", removed))
+			op.Outcome("done")
 			audit.Record(ctx, audit_model.UserExternalLoginRemove, ctx.Doer, "auth_source_id", id)
 
 			ctx.Flash.Success(ctx.Tr("settings.remove_account_link_success"))
@@ -69,7 +97,8 @@ func DeleteAccountLink(ctx *context.Context) {
 	ctx.JSONRedirect(setting.AppSubURL + "/user/settings/security")
 }
 
-func loadSecurityData(ctx *context.Context) {
+// loadSecurityData logs on op, when given, how many account links it found and lists.
+func loadSecurityData(ctx *context.Context, op *webop.Op) {
 	enrolled, err := auth_model.HasTwoFactorByUID(ctx, ctx.Doer.ID)
 	if err != nil {
 		ctx.ServerError("SettingsTwoFactor", err)
@@ -102,8 +131,18 @@ func loadSecurityData(ctx *context.Context) {
 
 	// map the provider display name with the AuthSource
 	sources := make(map[*auth_model.Source]string)
+	var linkSourcesMissing int64
+	var missingSourceIDs []string
 	for _, externalAccount := range accountLinks {
-		if authSource, err := auth_model.GetSourceByID(ctx, externalAccount.LoginSourceID); err == nil {
+		authSource, err := auth_model.GetSourceByID(ctx, externalAccount.LoginSourceID)
+		if err != nil {
+			linkSourcesMissing++
+			missingSourceIDs = append(missingSourceIDs, strconv.FormatInt(externalAccount.LoginSourceID, 10))
+			if !auth_model.IsErrSourceNotExist(err) && op != nil {
+				op.Error(err)
+			}
+		}
+		if err == nil {
 			var providerDisplayName string
 
 			type DisplayNamed interface {
@@ -125,6 +164,9 @@ func loadSecurityData(ctx *context.Context) {
 		}
 	}
 	ctx.Data["AccountLinks"] = sources
+	if op != nil {
+		op.SetWebAttrs(attribute.Int64("account_links_found", int64(len(accountLinks))), attribute.Int64("account_links_listed", int64(len(sources))), attribute.Int64("account_link_sources_missing", linkSourcesMissing), attribute.StringSlice("account_link_missing_source_ids", missingSourceIDs))
+	}
 
 	authSources, err := db.Find[auth_model.Source](ctx, auth_model.FindSourcesOptions{
 		IsActive:  optional.None[bool](),
@@ -150,6 +192,14 @@ func loadSecurityData(ctx *context.Context) {
 	}
 
 	sort.Strings(orderedOAuth2Names)
+	if op != nil {
+		op.SetWebAttrs(attribute.Int64("oauth2_sources_found", int64(len(authSources))), attribute.Int64("oauth2_sources_listed", int64(len(orderedOAuth2Names))))
+		if n, err := db.Count[auth_model.Source](ctx, auth_model.FindSourcesOptions{IsActive: optional.Some(true), LoginType: auth_model.OAuth2}); err != nil {
+			op.Error(err)
+		} else {
+			op.SetWebAttrs(attribute.Int64("oauth2_sources_active", n))
+		}
+	}
 
 	ctx.Data["OrderedOAuth2Names"] = orderedOAuth2Names
 	ctx.Data["OAuth2Providers"] = oauth2Providers

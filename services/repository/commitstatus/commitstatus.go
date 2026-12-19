@@ -20,6 +20,11 @@ import (
 	"gitea.dev/modules/log"
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func getCacheKey(repoID int64, brancheName string) string {
@@ -67,7 +72,27 @@ func deleteCommitStatusCache(repoID int64, branchName string) error {
 // CreateCommitStatus creates a new CommitStatus given a bunch of parameters
 // NOTE: All text-values will be trimmed from whitespaces.
 // Requires: Repo, Creator, SHA
-func CreateCommitStatus(ctx context.Context, repo *repo_model.Repository, creator *user_model.User, sha string, status *git_model.CommitStatus) error {
+var tracer = otel.Tracer("gitea.dev/services/repository/commitstatus")
+
+func failSpan(span trace.Span, err error) {
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+}
+
+func CreateCommitStatus(ctx context.Context, repo *repo_model.Repository, creator *user_model.User, sha string, status *git_model.CommitStatus) (err error) {
+	ctx, span := tracer.Start(ctx, "commit_status_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", creator.ID),
+		attribute.String("commit_sha_requested", sha),
+		attribute.String("status_state", string(status.State)),
+		attribute.String("status_context", status.Context),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	// confirm that commit is exist
 	gitRepo, closer, err := git.RepositoryFromContextOrOpen(ctx, repo)
 	if err != nil {
@@ -100,6 +125,7 @@ func CreateCommitStatus(ctx context.Context, repo *repo_model.Repository, creato
 	}); err != nil {
 		return err
 	}
+	logStatusAfter(ctx, span, repo.ID, commit.ID.String(), status.Context)
 
 	notify.CreateCommitStatus(ctx, repo, repo_module.CommitToPushCommit(commit), creator, status)
 
@@ -111,10 +137,31 @@ func CreateCommitStatus(ctx context.Context, repo *repo_model.Repository, creato
 	if commit.ID.String() == defaultBranchCommit.ID.String() { // since one commit status updated, the combined commit status should be invalid
 		if err := deleteCommitStatusCache(repo.ID, repo.DefaultBranch); err != nil {
 			log.Error("deleteCommitStatusCache[%d:%s] failed: %v", repo.ID, repo.DefaultBranch, err)
+			failSpan(span, err)
 		}
 	}
 
 	return nil
+}
+
+func logStatusAfter(ctx context.Context, span trace.Span, repoID int64, sha, statusContext string) {
+	span.SetAttributes(attribute.String("commit_sha", sha))
+	var latest struct {
+		State string
+		Index int64
+	}
+	if has, err := db.GetEngine(ctx).Table("commit_status").Where("repo_id = ? AND sha = ? AND context = ?", repoID, sha, statusContext).
+		Desc("`index`").Cols("state", "`index`").Get(&latest); err != nil {
+		failSpan(span, err)
+	} else if has {
+		span.SetAttributes(attribute.String("context_latest_state_after", latest.State), attribute.Int64("status_index_after", latest.Index))
+	}
+	var summary string
+	if has, err := db.GetEngine(ctx).Table("commit_status_summary").Where("repo_id = ? AND sha = ?", repoID, sha).Cols("state").Get(&summary); err != nil {
+		failSpan(span, err)
+	} else if has {
+		span.SetAttributes(attribute.String("summary_state_after", summary))
+	}
 }
 
 // FindReposLatestCommitStatuses loading repository default branch latest combined commit status with cache

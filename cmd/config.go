@@ -5,13 +5,16 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func cmdConfig() *cli.Command {
@@ -88,13 +91,41 @@ $ ./gitea config edit-ini --config app.ini --config-keep-keys app-keys.ini --app
 	}
 }
 
-func runConfigEditIni(_ context.Context, c *cli.Command) error {
+func runConfigEditIni(ctx context.Context, c *cli.Command) (err error) {
 	// the config system may change the environment variables, so get a copy first, to be used later
 	env := append([]string{}, os.Environ()...)
+	giteaEnvVars := 0
+	for _, kv := range env {
+		if strings.HasPrefix(kv, setting.EnvConfigKeyPrefixGitea) {
+			giteaEnvVars++
+		}
+	}
+	_, span := tracer.Start(ctx, "config_edit_ini", trace.WithAttributes(
+		attribute.Bool("config_in_place", c.Bool("in-place")),
+		attribute.Bool("config_out_set", c.String("out") != ""),
+		attribute.Bool("config_keep_keys_set", c.String("config-keep-keys") != ""),
+		attribute.Bool("config_apply_env", c.Bool("apply-env")),
+		attribute.Int64("config_env_vars_gitea", int64(giteaEnvVars)),
+	))
+	var outcome, configFileOutWritten string
+	defer func() {
+		span.SetAttributes(attribute.Bool("config_written", configFileOutWritten != ""))
+		if configFileOutWritten != "" {
+			if cfgWritten, readErr := setting.NewConfigProviderFromFile(configFileOutWritten); readErr == nil {
+				span.SetAttributes(attribute.Int64("config_keys_out", countConfigKeys(cfgWritten)))
+			} else {
+				span.RecordError(readErr)
+			}
+		}
+		if err != nil && outcome == "" {
+			outcome = refusalOf(err)
+		}
+		endSpan(span, outcome, err)
+	}()
 
 	// don't use the guessed setting.CustomConf, instead, require the user to provide --config explicitly
 	if !c.IsSet("config") {
-		return errors.New("flag is required but not set: --config")
+		return util.NewInvalidArgumentErrorf("flag is required but not set: --config")
 	}
 	configFileIn := c.String("config")
 
@@ -102,18 +133,20 @@ func runConfigEditIni(_ context.Context, c *cli.Command) error {
 	if err != nil {
 		return fmt.Errorf("failed to load config file %q: %v", configFileIn, err)
 	}
+	span.SetAttributes(attribute.Int64("config_keys_in", countConfigKeys(cfgIn)))
 
 	// determine output config file: use "--out" flag or use "--in-place" flag to overwrite input file
 	inPlace := c.Bool("in-place")
 	configFileOut := c.String("out")
 	if configFileOut == "" {
 		if !inPlace {
-			return errors.New("either --in-place or --out must be specified")
+			return util.NewInvalidArgumentErrorf("either --in-place or --out must be specified")
 		}
 		configFileOut = configFileIn // in-place edit
 	}
 
 	needWriteOut := configFileOut != configFileIn
+	span.SetAttributes(attribute.Bool("config_out_differs", needWriteOut))
 
 	cfgOut := cfgIn
 	configKeepKeys := c.String("config-keep-keys")
@@ -123,6 +156,7 @@ func runConfigEditIni(_ context.Context, c *cli.Command) error {
 		if err != nil {
 			return fmt.Errorf("failed to load config-keep-keys template file %q: %v", configKeepKeys, err)
 		}
+		span.SetAttributes(attribute.Int64("config_keep_template_keys", countConfigKeys(cfgOut)))
 
 		for _, secOut := range cfgOut.Sections() {
 			for _, keyOut := range secOut.Keys() {
@@ -151,6 +185,14 @@ func runConfigEditIni(_ context.Context, c *cli.Command) error {
 		if err != nil {
 			return err
 		}
+		configFileOutWritten = configFileOut
 	}
 	return nil
+}
+
+func countConfigKeys(cfg setting.ConfigProvider) (n int64) {
+	for _, sec := range cfg.Sections() {
+		n += int64(len(sec.Keys()))
+	}
+	return n
 }

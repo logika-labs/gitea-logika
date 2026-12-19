@@ -4,6 +4,7 @@
 package private
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -23,13 +24,17 @@ import (
 	"gitea.dev/services/context"
 	repo_service "gitea.dev/services/repository"
 	wiki_service "gitea.dev/services/wiki"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ServNoCommand returns information about the provided keyid
 func ServNoCommand(ctx *context.PrivateContext) {
 	keyID := ctx.PathParamInt64("keyid")
+	op := startPrivateOp(ctx, "serv_key_info", attribute.Int64("ssh_key_id", keyID))
+	defer op.end()
 	if keyID <= 0 {
-		ctx.PrivateUserErrorf(http.StatusBadRequest, "Bad key id: %d", keyID)
+		op.refusePrivatef("refused_bad_key_id", http.StatusBadRequest, "Bad key id: %d", keyID)
 		return
 	}
 	results := private.KeyAndOwner{}
@@ -37,31 +42,46 @@ func ServNoCommand(ctx *context.PrivateContext) {
 	key, err := asymkey_model.GetPublicKeyByID(ctx, keyID)
 	if err != nil {
 		if asymkey_model.IsErrKeyNotExist(err) {
-			ctx.PrivateUserErrorf(http.StatusUnauthorized, "Cannot find key: %d", keyID)
+			op.refusePrivatef("refused_key_not_found", http.StatusUnauthorized, "Cannot find key: %d", keyID)
 			return
 		}
-		ctx.PrivateInternalErrorf("Unable to get public key: %d Error: %v", keyID, err)
+		op.failPrivatef("Unable to get public key: %d Error: %v", keyID, err)
 		return
 	}
 	results.Key = key
+	op.setPrivateAttrs(attribute.String("ssh_key_kind", sshKeyTypeName(key.Type)), attribute.Int64("ssh_key_owner_id", key.OwnerID))
 
 	if key.Type == asymkey_model.KeyTypeUser || key.Type == asymkey_model.KeyTypePrincipal {
 		user, err := user_model.GetUserByID(ctx, key.OwnerID)
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
-				ctx.PrivateUserErrorf(http.StatusUnauthorized, "Cannot find owner with id: %d for key: %d", key.OwnerID, keyID)
+				op.refusePrivatef("refused_owner_not_found", http.StatusUnauthorized, "Cannot find owner with id: %d for key: %d", key.OwnerID, keyID)
 				return
 			}
-			ctx.PrivateInternalErrorf("Unable to get owner with id: %d for public key: %d Error: %v", key.OwnerID, keyID, err)
+			op.failPrivatef("Unable to get owner with id: %d for public key: %d Error: %v", key.OwnerID, keyID, err)
 			return
 		}
+		op.setPrivateAttrs(attribute.Int64("actor_id", user.ID), attribute.Bool("actor_is_active", user.IsActive), attribute.Bool("actor_prohibit_login", user.ProhibitLogin))
 		if !user.IsActive || user.ProhibitLogin {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Your account is disabled.")
+			op.refusePrivatef("refused_account_disabled", http.StatusForbidden, "Your account is disabled.")
 			return
 		}
 		results.Owner = user
 	}
+	op.setPrivateOutcome("found")
 	ctx.JSON(http.StatusOK, &results)
+}
+
+func sshKeyTypeName(t asymkey_model.KeyType) string {
+	switch t {
+	case asymkey_model.KeyTypeUser:
+		return "user"
+	case asymkey_model.KeyTypeDeploy:
+		return "deploy"
+	case asymkey_model.KeyTypePrincipal:
+		return "principal"
+	}
+	return fmt.Sprintf("unknown_%d", t)
 }
 
 // ServCommand returns information about the provided keyid
@@ -71,6 +91,13 @@ func ServCommand(ctx *context.PrivateContext) {
 	reqRepoName := ctx.PathParam("repo")
 	mode := perm.AccessMode(ctx.FormInt("mode"))
 	verb := ctx.FormString("verb")
+	op := startPrivateOp(ctx, "serv_command",
+		attribute.Int64("ssh_key_id", keyID),
+		attribute.Int("serv_mode_requested", int(mode)),
+		attribute.String("serv_verb", verb),
+		attribute.Bool("require_signin_strict", setting.Service.RequireSignInViewStrict),
+	)
+	defer op.end()
 
 	// Set the basic parts of the results to return
 	results := private.ServCommandResults{
@@ -87,23 +114,26 @@ func ServCommand(ctx *context.PrivateContext) {
 	}
 	unitType := util.Iif(results.IsWiki, unit.TypeWiki, unit.TypeCode)
 	modeString := mode.ToString()
+	op.setPrivateAttrs(attribute.Bool("is_wiki", results.IsWiki))
 
 	owner, err := user_model.GetUserByName(ctx, results.OwnerName)
 	if err != nil {
 		if !user_model.IsErrUserNotExist(err) {
-			ctx.PrivateInternalErrorf("Unable to get repository owner for %s, error: %v", repoLogName, err)
+			op.failPrivatef("Unable to get repository owner for %s, error: %v", repoLogName, err)
 			return
 		}
 
 		// Check if there is a user redirect for the requested owner
 		redirectedUserID, err := user_model.LookupUserRedirect(ctx, results.OwnerName)
 		if err != nil {
-			ctx.PrivateUserErrorf(http.StatusNotFound, "Cannot find repository %s", repoLogName)
+			op.setPrivateAttrs(attribute.Bool("serv_owner_redirected", false))
+			op.refusePrivatef("refused_repo_not_found", http.StatusNotFound, "Cannot find repository %s", repoLogName)
 			return
 		}
+		op.setPrivateAttrs(attribute.Bool("serv_owner_redirected", true))
 		redirectUser, err := user_model.GetUserByID(ctx, redirectedUserID)
 		if err != nil {
-			ctx.PrivateUserErrorf(http.StatusNotFound, "Cannot find repository: %s", repoLogName)
+			op.refusePrivatef("refused_repo_not_found", http.StatusNotFound, "Cannot find repository: %s", repoLogName)
 			return
 		}
 
@@ -116,7 +146,7 @@ func ServCommand(ctx *context.PrivateContext) {
 	repo, err := repo_model.GetRepositoryByName(ctx, owner.ID, results.RepoName)
 	if err != nil {
 		if !repo_model.IsErrRepoNotExist(err) {
-			ctx.PrivateInternalErrorf("Unable to get repository %s, error: %v", repoLogName, err)
+			op.failPrivatef("Unable to get repository %s, error: %v", repoLogName, err)
 			return
 		}
 
@@ -125,9 +155,10 @@ func ServCommand(ctx *context.PrivateContext) {
 			redirectedRepo, err := repo_model.GetRepositoryByID(ctx, redirectedRepoID)
 			if err == nil {
 				log.Info("Repository %s has been redirected to %s/%s", repoLogName, redirectedRepo.OwnerName, redirectedRepo.Name)
+				op.setPrivateAttrs(attribute.Bool("serv_repo_redirected", true))
 				repo = redirectedRepo
 				if err = repo.LoadOwner(ctx); err != nil {
-					ctx.PrivateInternalErrorf("Unable to repository owner %d", repo.OwnerID)
+					op.failPrivatef("Unable to repository owner %d", repo.OwnerID)
 					return
 				}
 				owner = repo.Owner
@@ -142,14 +173,20 @@ func ServCommand(ctx *context.PrivateContext) {
 		if repo == nil {
 			if mode == perm.AccessModeRead {
 				// User is fetching/cloning a non-existent repository
-				ctx.PrivateUserErrorf(http.StatusNotFound, "Cannot find repository %s", repoLogName)
+				op.refusePrivatef("refused_repo_not_found", http.StatusNotFound, "Cannot find repository %s", repoLogName)
 				return
 			}
 		}
 	}
 
+	op.setPrivateAttrs(
+		attribute.Int64("owner_id", owner.ID),
+		attribute.Bool("owner_is_org", owner.IsOrganization()),
+		attribute.Bool("owner_is_active", owner.IsActive),
+		attribute.String("owner_visibility", owner.Visibility.String()),
+	)
 	if !owner.IsOrganization() && !owner.IsActive {
-		ctx.PrivateUserErrorf(http.StatusForbidden, "Repository cannot be accessed, the owner is inactive.")
+		op.refusePrivatef("refused_owner_inactive", http.StatusForbidden, "Repository cannot be accessed, the owner is inactive.")
 		return
 	}
 
@@ -157,69 +194,81 @@ func ServCommand(ctx *context.PrivateContext) {
 		repo.Owner = owner
 		repo.OwnerName = owner.Name
 		results.RepoID = repo.ID
+		op.setPrivateAttrs(
+			attribute.Int64("repo_id", repo.ID),
+			attribute.Bool("repo_is_private", repo.IsPrivate),
+			attribute.Bool("repo_is_mirror", repo.IsMirror),
+			attribute.Bool("repo_is_archived", repo.IsArchived),
+		)
 
 		if repo.IsBeingCreated() {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Repository is being created, you could retry after it finished")
+			op.refusePrivatef("refused_repo_being_created", http.StatusForbidden, "Repository is being created, you could retry after it finished")
 			return
 		}
 
 		if repo.IsBroken() {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Repository is in a broken state")
+			op.refusePrivatef("refused_repo_broken", http.StatusForbidden, "Repository is in a broken state")
 			return
 		}
 
 		// We can shortcut at this point if the repo is a mirror
 		if mode > perm.AccessModeRead && repo.IsMirror {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Mirror Repository %s is read-only", repoLogName)
+			op.refusePrivatef("refused_mirror_read_only", http.StatusForbidden, "Mirror Repository %s is read-only", repoLogName)
 			return
 		}
+	} else {
+		op.setPrivateAttrs(attribute.Int64("repo_id", 0))
 	}
 
 	// Get the Public Key represented by the keyID
 	key, err := asymkey_model.GetPublicKeyByID(ctx, keyID)
 	if err != nil {
 		if asymkey_model.IsErrKeyNotExist(err) {
-			ctx.PrivateUserErrorf(http.StatusNotFound, "Cannot find key: %d", keyID)
+			op.refusePrivatef("refused_key_not_found", http.StatusNotFound, "Cannot find key: %d", keyID)
 			return
 		}
-		ctx.PrivateInternalErrorf("Unable to get key: %d, error: %v", keyID, err)
+		op.failPrivatef("Unable to get key: %d, error: %v", keyID, err)
 		return
 	}
 	results.PublicKeyID = key.ID
+	op.setPrivateAttrs(attribute.String("ssh_key_kind", sshKeyTypeName(key.Type)), attribute.Int64("ssh_key_owner_id", key.OwnerID))
 
 	var deployKey *deploykey_model.DeployKey
 	var user *user_model.User
 	if key.Type == asymkey_model.KeyTypeDeploy {
 		if repo == nil {
-			ctx.PrivateUserErrorf(http.StatusNotFound, "Cannot find repository %s", repoLogName)
+			op.refusePrivatef("refused_repo_not_found", http.StatusNotFound, "Cannot find repository %s", repoLogName)
 			return
 		}
 		deployKey, err = deploykey_model.GetDeployKeyByRepoPublicKey(ctx, repo.ID, key.ID)
 		if err != nil {
 			if deploykey_model.IsErrDeployKeyNotExist(err) {
-				ctx.PrivateUserErrorf(http.StatusNotFound, "Deploy-key %d:%s has no %q permission for %s.", key.ID, key.Name, modeString, repoLogName)
+				op.refusePrivatef("refused_deploy_key_not_on_repo", http.StatusNotFound, "Deploy-key %d:%s has no %q permission for %s.", key.ID, key.Name, modeString, repoLogName)
 				return
 			}
-			ctx.PrivateInternalErrorf("Unable to get deploy for public (deploy) key %d for %s, error: %v", key.ID, repoLogName, err)
+			op.failPrivatef("Unable to get deploy for public (deploy) key %d for %s, error: %v", key.ID, repoLogName, err)
 			return
 		}
+		op.setPrivateAttrs(attribute.Int64("deploy_key_repo_id", deployKey.RepoID), attribute.Int("deploy_key_mode", int(deployKey.Mode)))
 		user = user_model.NewDeployKeyUserWithKeyID(deployKey.ID)
 	} else {
 		// Get the user represented by the Key
 		user, err = user_model.GetUserByID(ctx, key.OwnerID)
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
-				ctx.PrivateUserErrorf(http.StatusUnauthorized, "Public key %d:%s owner %d does not exist.", key.ID, key.Name, key.OwnerID)
+				op.refusePrivatef("refused_key_owner_not_found", http.StatusUnauthorized, "Public key %d:%s owner %d does not exist.", key.ID, key.Name, key.OwnerID)
 				return
 			}
-			ctx.PrivateInternalErrorf("Unable to get key owner %d for public key %d:%s, error: %v", key.OwnerID, key.ID, key.Name, err)
+			op.failPrivatef("Unable to get key owner %d for public key %d:%s, error: %v", key.OwnerID, key.ID, key.Name, err)
 			return
 		}
+		op.setPrivateAttrs(attribute.Bool("actor_is_active", user.IsActive), attribute.Bool("actor_prohibit_login", user.ProhibitLogin))
 		if !user.IsActive || user.ProhibitLogin {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Your account is disabled.")
+			op.refusePrivatef("refused_account_disabled", http.StatusForbidden, "Your account is disabled.")
 			return
 		}
 	}
+	op.setPrivateAttrs(attribute.Int64("actor_id", user.ID), attribute.Bool("actor_is_admin", user.IsAdmin), attribute.Bool("actor_is_restricted", user.IsRestricted))
 
 	results.UserID = user.ID
 	results.UserName = user.Name
@@ -232,7 +281,7 @@ func ServCommand(ctx *context.PrivateContext) {
 
 	// Don't allow pushing if the repo is archived
 	if repo != nil && mode > perm.AccessModeRead && repo.IsArchived {
-		ctx.PrivateUserErrorf(http.StatusUnauthorized, "Repo %s is archived.", repoLogName)
+		op.refusePrivatef("refused_archived", http.StatusUnauthorized, "Repo %s is archived.", repoLogName)
 		return
 	}
 
@@ -250,52 +299,58 @@ func ServCommand(ctx *context.PrivateContext) {
 		if git.DefaultFeatures().SupportProcReceive && unitType == unit.TypeCode && verb == git.CmdVerbReceivePack {
 			mode = perm.AccessModeRead
 		}
+		op.setPrivateAttrs(attribute.Int("serv_mode_checked", int(mode)))
 
 		userPerm, err := access_model.GetDoerRepoPermission(ctx, repo, user)
 		if err != nil {
-			ctx.PrivateInternalErrorf("Unable to get permissions for %-v with key %d in %-v, error: %v", user, key.ID, repo, err)
+			op.failPrivatef("Unable to get permissions for %-v with key %d in %-v, error: %v", user, key.ID, repo, err)
 			return
 		}
 
 		userMode := userPerm.UnitAccessMode(unitType)
+		op.setPrivateAttrs(attribute.Int("actor_unit_access", int(userMode)))
 		if userMode < mode {
-			ctx.PrivateUserErrorf(http.StatusUnauthorized, "User key %d:%s has no %q permission for %s", key.ID, key.Name, modeString, repoLogName)
+			op.refusePrivatef("refused_no_permission", http.StatusUnauthorized, "User key %d:%s has no %q permission for %s", key.ID, key.Name, modeString, repoLogName)
 			return
 		}
 	}
 
+	outcome := "granted"
 	if repo == nil {
+		op.setPrivateAttrs(attribute.Bool("push_create_org_enabled", setting.Repository.EnablePushCreateOrg), attribute.Bool("push_create_user_enabled", setting.Repository.EnablePushCreateUser))
 		if owner.IsOrganization() && !setting.Repository.EnablePushCreateOrg {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Push to create is not enabled for organizations.")
+			op.refusePrivatef("refused_push_create_disabled", http.StatusForbidden, "Push to create is not enabled for organizations.")
 			return
 		}
 		if !owner.IsOrganization() && !setting.Repository.EnablePushCreateUser {
-			ctx.PrivateUserErrorf(http.StatusForbidden, "Push to create is not enabled for users.")
+			op.refusePrivatef("refused_push_create_disabled", http.StatusForbidden, "Push to create is not enabled for users.")
 			return
 		}
 
 		repo, err = repo_service.PushCreateRepo(ctx, user, owner, results.RepoName)
 		if err != nil {
-			ctx.PrivateInternalErrorf("pushCreateRepo: %v", err)
+			op.failPrivatef("pushCreateRepo: %v", err)
 			return
 		}
 		results.RepoID = repo.ID
+		outcome = "granted_push_create"
+		op.setPrivateAttrs(attribute.Int64("created_repo_id", repo.ID))
 	}
 
 	if results.IsWiki {
 		// Ensure the wiki is enabled before we allow access to it
 		if _, err := repo.GetUnit(ctx, unit.TypeWiki); err != nil {
 			if repo_model.IsErrUnitTypeNotExist(err) {
-				ctx.PrivateUserErrorf(http.StatusForbidden, "repository wiki is disabled")
+				op.refusePrivatef("refused_wiki_disabled", http.StatusForbidden, "repository wiki is disabled")
 				return
 			}
-			ctx.PrivateInternalErrorf("Failed to get the wiki unit in %-v, error: %v", repo, err)
+			op.failPrivatef("Failed to get the wiki unit in %-v, error: %v", repo, err)
 			return
 		}
 
 		// Finally if we're trying to touch the wiki we should init it
 		if err = wiki_service.InitWiki(ctx, repo); err != nil {
-			ctx.PrivateInternalErrorf("Failed to initialize the wiki in %-v, error: %v", repo, err)
+			op.failPrivatef("Failed to initialize the wiki in %-v, error: %v", repo, err)
 			return
 		}
 	}
@@ -303,6 +358,7 @@ func ServCommand(ctx *context.PrivateContext) {
 	gitRepo := util.Iif(results.IsWiki, repo.WikiStorageRepo(), repo.CodeStorageRepo())
 	results.RepoStoragePath = gitrepo.RepoLocalPath(gitRepo)
 	log.Debug("Serv Results: %+v", results)
+	op.setPrivateOutcome(outcome)
 	ctx.JSON(http.StatusOK, results)
 	// We will update the keys in a different call.
 }

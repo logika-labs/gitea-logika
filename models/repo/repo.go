@@ -31,6 +31,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -923,9 +925,30 @@ func FixNullArchivedRepository(ctx context.Context) (int64, error) {
 }
 
 // UpdateRepositoryOwnerName updates the owner name of all repositories owned by the user
-func UpdateRepositoryOwnerName(ctx context.Context, oldUserName, newUserName string) error {
-	if _, err := db.GetEngine(ctx).Exec("UPDATE `repository` SET owner_name=? WHERE owner_name=?", newUserName, oldUserName); err != nil {
+func UpdateRepositoryOwnerName(ctx context.Context, oldUserName, newUserName string) (err error) {
+	countNamed := func(ctx context.Context, name string) int64 {
+		return countSQL(ctx, "SELECT COUNT(*) FROM `repository` WHERE owner_name = ?", name)
+	}
+	ctx, span := tracer.Start(ctx, "repo_owner_name_rename", trace.WithAttributes(
+		attribute.Int64("repo_rows_old_owner_name_before", countNamed(ctx, oldUserName)),
+		attribute.Int64("repo_rows_new_owner_name_before", countNamed(ctx, newUserName)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("repo_rows_old_owner_name_after", countNamed(ctx, oldUserName)),
+				attribute.Int64("repo_rows_new_owner_name_after", countNamed(ctx, newUserName)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	res, err := db.GetEngine(ctx).Exec("UPDATE `repository` SET owner_name=? WHERE owner_name=?", newUserName, oldUserName)
+	if err != nil {
 		return fmt.Errorf("change repo owner name: %w", err)
 	}
+	affected, _ := res.RowsAffected()
+	span.SetAttributes(attribute.Int64("repo_rows_affected", affected))
+	outcome = "done"
 	return nil
 }

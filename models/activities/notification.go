@@ -17,6 +17,8 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm/schemas"
 )
@@ -116,7 +118,19 @@ func init() {
 }
 
 // CreateRepoTransferNotification creates  notification for the user a repository was transferred to
-func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_model.User, repo *repo_model.Repository) error {
+func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_model.User, repo *repo_model.Repository) (err error) {
+	ctx, span := tracer.Start(ctx, "notification_repo_transfer", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("owner_id", newOwner.ID),
+		attribute.Bool("owner_is_org", newOwner.IsOrganization()),
+		attribute.Bool("owner_is_bot", newOwner.IsTypeBot()),
+	))
+	var recipients int
+	defer func() {
+		span.SetAttributes(attribute.Int("notification_recipients", recipients))
+		endSpan(span, err, "done")
+	}()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		var notify []*Notification
 
@@ -150,6 +164,7 @@ func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_mo
 		if len(notify) == 0 {
 			return nil
 		}
+		recipients = len(notify)
 		return db.Insert(ctx, notify)
 	})
 }
@@ -372,19 +387,36 @@ func SetRepoReadBy(ctx context.Context, userID, repoID int64) error {
 }
 
 // SetNotificationStatus change the notification status
-func SetNotificationStatus(ctx context.Context, notificationID int64, user *user_model.User, status NotificationStatus) (*Notification, error) {
+func SetNotificationStatus(ctx context.Context, notificationID int64, user *user_model.User, status NotificationStatus) (_ *Notification, err error) {
+	ctx, span := tracer.Start(ctx, "notification_status_set", trace.WithAttributes(
+		attribute.Int64("notification_id", notificationID),
+		attribute.Int64("actor_id", user.ID),
+		attribute.String("notification_status_requested", notificationStatusName(status)),
+	))
+	outcome := "failed"
+	defer func() { endSpan(span, err, outcome) }()
 	notification, err := GetNotificationByID(ctx, notificationID)
 	if err != nil {
+		if db.IsErrNotExist(err) {
+			outcome = "refused_not_found"
+		}
 		return notification, err
 	}
+	span.SetAttributes(
+		attribute.Int64("notification_user_id", notification.UserID),
+		attribute.String("notification_status_before", notificationStatusName(notification.Status)),
+	)
 
 	if notification.UserID != user.ID {
+		outcome = "refused_not_owner"
 		return nil, fmt.Errorf("Can't change notification of another user: %d, %d", notification.UserID, user.ID)
 	}
 
 	notification.Status = status
 
-	_, err = db.GetEngine(ctx).ID(notificationID).Cols("status").Update(notification)
+	affected, err := db.GetEngine(ctx).ID(notificationID).Cols("status").Update(notification)
+	span.SetAttributes(attribute.Int64("notification_rows_affected", affected))
+	outcome = "updated"
 	return notification, err
 }
 
@@ -415,10 +447,23 @@ func GetNotificationsByIDs(ctx context.Context, ids []int64, userID int64) (ret 
 // UpdateNotificationStatuses updates the statuses of all of a user's notifications
 // that are of the currentStatus type to the desiredStatus. Returns the number of
 // rows actually changed so callers can skip downstream work on a no-op.
-func UpdateNotificationStatuses(ctx context.Context, user *user_model.User, currentStatus, desiredStatus NotificationStatus) (int64, error) {
+func UpdateNotificationStatuses(ctx context.Context, user *user_model.User, currentStatus, desiredStatus NotificationStatus) (affected int64, err error) {
+	ctx, span := tracer.Start(ctx, "notification_status_bulk_set", trace.WithAttributes(
+		attribute.Int64("actor_id", user.ID),
+		attribute.String("notification_status_before", notificationStatusName(currentStatus)),
+		attribute.String("notification_status_requested", notificationStatusName(desiredStatus)),
+	))
+	defer func() { endSpan(span, err, "done") }()
 	n := &Notification{Status: desiredStatus, UpdatedBy: user.ID}
-	return db.GetEngine(ctx).
+	affected, err = db.GetEngine(ctx).
 		Where("user_id = ? AND status = ?", user.ID, currentStatus).
 		Cols("status", "updated_by", "updated_unix").
 		Update(n)
+	if err != nil {
+		return affected, err
+	}
+	// counted apart from the update: the actor's notifications still in the status asked to move away from
+	left, err := db.GetEngine(ctx).Table("notification").Where("user_id = ? AND status = ?", user.ID, currentStatus).Count()
+	span.SetAttributes(attribute.Int64("notification_rows_affected", affected), attribute.Int64("notifications_left_in_status", left))
+	return affected, err
 }

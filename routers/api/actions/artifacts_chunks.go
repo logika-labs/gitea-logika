@@ -22,6 +22,8 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type saveUploadChunkOptions struct {
@@ -93,11 +95,13 @@ func saveUploadChunkV3(st storage.ObjectStorage, ctx *ArtifactContext, artifact 
 		hasher = md5.New()
 		r = io.TeeReader(r, hasher)
 	}
+	ctx.setArtifactAttrs(attribute.Int64("chunk_start", opts.start), attribute.Int64("chunk_size_declared", contentSize))
 	// save chunk to storage
 	writtenSize, err := st.Save(storagePath, r, contentSize)
 	if err != nil {
 		return 0, fmt.Errorf("save chunk to storage error: %v", err)
 	}
+	ctx.setArtifactAttrs(attribute.Int64("chunk_written_size", writtenSize))
 
 	defer func() {
 		if retErr != nil {
@@ -108,6 +112,7 @@ func saveUploadChunkV3(st storage.ObjectStorage, ctx *ArtifactContext, artifact 
 	}()
 
 	if contentSize != -1 && writtenSize != contentSize {
+		ctx.artifactOutcome("refused_chunk_size_mismatch")
 		return writtenSize, fmt.Errorf("writtenSize %d does not match contentSize %d", writtenSize, contentSize)
 	}
 	if opts.checkMd5 {
@@ -117,6 +122,7 @@ func saveUploadChunkV3(st storage.ObjectStorage, ctx *ArtifactContext, artifact 
 		log.Debug("[artifact] check chunk md5, sum: %s, header: %s", chunkMd5String, reqMd5String)
 		// if md5 not match, delete the chunk
 		if reqMd5String != chunkMd5String {
+			ctx.artifactOutcome("refused_md5_mismatch")
 			return writtenSize, errors.New("md5 not match")
 		}
 	}
@@ -129,6 +135,7 @@ func saveUploadChunkV3GetTotalSize(st storage.ObjectStorage, ctx *ArtifactContex
 	contentRange := ctx.Req.Header.Get("Content-Range")
 	var start, end int64
 	if _, err := fmt.Sscanf(contentRange, "bytes %d-%d/%d", &start, &end, &totalSize); err != nil {
+		ctx.artifactOutcome("refused_bad_content_range")
 		return 0, fmt.Errorf("parse content range error: %v", err)
 	}
 	_, err := saveUploadChunkV3(st, ctx, artifact, runID, saveUploadChunkOptions{start: start, end: &end, checkMd5: true})
@@ -258,6 +265,7 @@ func listOrderedChunksForArtifact(st storage.ObjectStorage, runID, artifactID in
 }
 
 func mergeChunksForRun(ctx *ArtifactContext, st storage.ObjectStorage, runID, runAttemptID int64, artifactName string) error {
+	ctx.setArtifactAttrs(attribute.Int64("run_id", runID), attribute.Int64("run_attempt_id", runAttemptID), attribute.Int("artifact_name_length", len(artifactName)))
 	// read all db artifacts by name
 	artifacts, err := db.Find[actions.ActionArtifact](ctx, actions.FindArtifactsOptions{
 		RunID:         runID,
@@ -272,10 +280,20 @@ func mergeChunksForRun(ctx *ArtifactContext, st storage.ObjectStorage, runID, ru
 	if err != nil {
 		return err
 	}
+	merged, noChunks, incomplete := 0, 0, 0
+	defer func() {
+		ctx.setArtifactAttrs(
+			attribute.Int("artifacts_found", len(artifacts)),
+			attribute.Int("artifacts_merged", merged),
+			attribute.Int("artifacts_without_chunks", noChunks),
+			attribute.Int("artifacts_incomplete", incomplete),
+		)
+	}()
 	// range db artifacts to merge chunks
 	for _, art := range artifacts {
 		chunks, ok := unorderedChunksMap[art.ID]
 		if !ok {
+			noChunks++
 			log.Debug("artifact %d chunks not found", art.ID)
 			continue
 		}
@@ -284,8 +302,10 @@ func mergeChunksForRun(ctx *ArtifactContext, st storage.ObjectStorage, runID, ru
 			return err
 		}
 		if storagePath == "" {
+			incomplete++
 			continue
 		}
+		merged++
 		art.StoragePath = storagePath
 		art.Status = actions.ArtifactStatusUploadConfirmed
 		if err := actions.UpdateArtifact(ctx, art, "storage_path", "status"); err != nil {
@@ -308,6 +328,8 @@ func generateArtifactStoragePath(artifact *actions.ActionArtifact) string {
 
 // mergeChunksForArtifact merges the uploaded chunks into one stored object and returns its path.
 // An empty path means the chunks are not complete yet and nothing was merged.
+var errArtifactChecksumMismatch = errors.New("checksum is invalid")
+
 func mergeChunksForArtifact(chunks []*chunkFileItem, st storage.ObjectStorage, artifact *actions.ActionArtifact, checksum string) (string, error) {
 	sort.Slice(chunks, func(i, j int) bool {
 		return chunks[i].Start < chunks[j].Start
@@ -382,7 +404,7 @@ func mergeChunksForArtifact(chunks []*chunkFileItem, st storage.ObjectStorage, a
 		rawChecksum := hashSha256.Sum(nil)
 		actualChecksum := hex.EncodeToString(rawChecksum)
 		if !strings.HasSuffix(checksum, actualChecksum) {
-			return "", fmt.Errorf("update artifact error checksum is invalid %v vs %v", checksum, actualChecksum)
+			return "", fmt.Errorf("update artifact error %w %v vs %v", errArtifactChecksumMismatch, checksum, actualChecksum)
 		}
 	}
 

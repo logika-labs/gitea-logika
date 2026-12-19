@@ -23,6 +23,8 @@ import (
 	"gitea.dev/modules/util"
 
 	"github.com/pquerna/otp/totp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/pbkdf2"
 	"xorm.io/builder"
 )
@@ -141,8 +143,19 @@ const (
 // return TwoFactorResultInvalid; exhausted attempts return TwoFactorResultTooManyAttempts.
 // All TOTP login surfaces must go through this helper.
 func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string) (result TwoFactorResult, err error) {
+	ctx, span := tracer.Start(ctx, "twofa_totp_validate", trace.WithAttributes(
+		attribute.Int64("user_id", t.UID),
+		attribute.Int64("passcode_length", int64(len(passcode))),
+		attribute.Int64("attempts_max", totpMaxAttempts),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, err)
+	}()
 	if passcode == "" {
 		// password-only Basic auth clients must not use up the attempts
+		outcome = "refused_empty"
 		return TwoFactorResultInvalid, nil
 	}
 	// the lock spans check, validation and counting so that concurrent requests cannot exceed the limit
@@ -150,8 +163,10 @@ func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string)
 	err = globallock.LockAndDo(ctx, attemptsKey, func(ctx context.Context) error {
 		value, _ := cache.GetCache().Get(attemptsKey)
 		attempts, _ := strconv.Atoi(value)
+		span.SetAttributes(attribute.Int64("attempts_before", int64(attempts)))
 		if attempts >= totpMaxAttempts {
 			result = TwoFactorResultTooManyAttempts
+			outcome = "refused_too_many_attempts"
 			return nil
 		}
 
@@ -159,6 +174,7 @@ func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("passcode_matches_secret", valid))
 		if valid {
 			// Conditional update: only a row whose stored passcode differs from this one is updated, so a
 			// replay (or a concurrent duplicate) matches zero rows and is rejected. The row lock taken by
@@ -170,28 +186,68 @@ func (t *TwoFactor) ValidateAndConsumeTOTP(ctx context.Context, passcode string)
 			if err != nil {
 				return err
 			}
+			span.SetAttributes(attribute.Int64("rows_updated", n))
 			valid = n == 1
 		}
 		if !valid {
 			result = TwoFactorResultInvalid
-			return cache.GetCache().Put(attemptsKey, strconv.Itoa(attempts+1), totpAttemptsTTL)
+			outcome = "refused_invalid"
+			if err := cache.GetCache().Put(attemptsKey, strconv.Itoa(attempts+1), totpAttemptsTTL); err != nil {
+				return err
+			}
+			after, _ := cache.GetCache().Get(attemptsKey)
+			attemptsAfter, _ := strconv.Atoi(after)
+			span.SetAttributes(attribute.Int64("attempts_after", int64(attemptsAfter)))
+			return nil
 		}
 		cache.Remove(attemptsKey)
 		result = TwoFactorResultValid
+		outcome = "valid"
 		return nil
 	})
 	return result, err
 }
 
 // NewTwoFactor creates a new two-factor authentication token.
-func NewTwoFactor(ctx context.Context, t *TwoFactor) error {
-	_, err := db.GetEngine(ctx).Insert(t)
+func NewTwoFactor(ctx context.Context, t *TwoFactor) (err error) {
+	ctx, span := tracer.Start(ctx, "twofa_enroll", trace.WithAttributes(
+		attribute.Int64("user_id", t.UID),
+		attribute.Int64("twofa_secret_length", int64(len(t.Secret))),
+		attribute.Int64("scratch_hash_length", int64(len(t.ScratchHash))),
+	))
+	defer func() { endSpan(span, err) }()
+	rows, err := db.GetEngine(ctx).Insert(t)
+	if err != nil {
+		return err
+	}
+	cnt, err := db.GetEngine(ctx).Where("uid=?", t.UID).Count(&TwoFactor{})
+	span.SetAttributes(
+		attribute.Int64("rows_inserted", rows),
+		attribute.Int64("twofa_rows_after", cnt),
+	)
 	return err
 }
 
 // UpdateTwoFactor updates a two-factor authentication token.
-func UpdateTwoFactor(ctx context.Context, t *TwoFactor) error {
-	_, err := db.GetEngine(ctx).ID(t.ID).AllCols().Update(t)
+func UpdateTwoFactor(ctx context.Context, t *TwoFactor) (err error) {
+	ctx, span := tracer.Start(ctx, "twofa_update", trace.WithAttributes(
+		attribute.Int64("twofa_id", t.ID),
+		attribute.Int64("user_id", t.UID),
+	))
+	defer func() { endSpan(span, err) }()
+	before, _, err := db.Get[TwoFactor](ctx, builder.Eq{"id": t.ID})
+	if err != nil {
+		return err
+	}
+	if before != nil {
+		span.SetAttributes(
+			attribute.Int64("twofa_owner_id_before", before.UID),
+			attribute.Bool("twofa_secret_changed", before.Secret != t.Secret),
+			attribute.Bool("scratch_hash_changed", before.ScratchHash != t.ScratchHash),
+		)
+	}
+	rows, err := db.GetEngine(ctx).ID(t.ID).AllCols().Update(t)
+	span.SetAttributes(attribute.Int64("rows_updated", rows))
 	return err
 }
 
@@ -215,15 +271,42 @@ func HasTwoFactorByUID(ctx context.Context, uid int64) (bool, error) {
 }
 
 // DeleteTwoFactorByID deletes two-factor authentication token by given ID.
-func DeleteTwoFactorByID(ctx context.Context, id, userID int64) error {
+func DeleteTwoFactorByID(ctx context.Context, id, userID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "twofa_delete", trace.WithAttributes(
+		attribute.Int64("twofa_id", id),
+		attribute.Int64("user_id", userID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_not_found", nil, err))
+	}()
+	before, _, err := db.Get[TwoFactor](ctx, builder.Eq{"id": id})
+	if err != nil {
+		return err
+	}
+	if before != nil {
+		span.SetAttributes(attribute.Int64("twofa_owner_id_before", before.UID))
+	}
 	cnt, err := db.GetEngine(ctx).ID(id).Delete(&TwoFactor{
 		UID: userID,
 	})
 	if err != nil {
 		return err
-	} else if cnt != 1 {
+	}
+	left, err := db.GetEngine(ctx).ID(id).Count(&TwoFactor{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", cnt),
+		attribute.Int64("twofa_rows_left", left),
+	)
+	if cnt != 1 {
+		outcome = "refused_not_found"
 		return ErrTwoFactorNotEnrolled{userID}
 	}
+	outcome = "deleted"
 	return nil
 }
 
@@ -241,6 +324,8 @@ func HasTwoFactorOrWebAuthn(ctx context.Context, id int64) (bool, error) {
 // returning the number of TOTP records and WebAuthn credentials removed.
 // It is a no-op for a user that has no 2FA enrolled.
 func DisableTwoFactor(ctx context.Context, uid int64) (totp, webAuthn int64, err error) {
+	ctx, span := tracer.Start(ctx, "twofa_disable", trace.WithAttributes(attribute.Int64("user_id", uid)))
+	defer func() { endSpan(span, err) }()
 	err = db.WithTx(ctx, func(ctx context.Context) error {
 		var e error
 		if totp, e = db.GetEngine(ctx).Where("uid = ?", uid).Delete(&TwoFactor{}); e != nil {
@@ -249,5 +334,14 @@ func DisableTwoFactor(ctx context.Context, uid int64) (totp, webAuthn int64, err
 		webAuthn, e = db.GetEngine(ctx).Where("user_id = ?", uid).Delete(&WebAuthnCredential{})
 		return e
 	})
+	if err != nil {
+		return totp, webAuthn, err
+	}
+	has, err := HasTwoFactorOrWebAuthn(ctx, uid)
+	span.SetAttributes(
+		attribute.Int64("twofa_rows_deleted", totp),
+		attribute.Int64("webauthn_rows_deleted", webAuthn),
+		attribute.Bool("twofa_method_left", has),
+	)
 	return totp, webAuthn, err
 }

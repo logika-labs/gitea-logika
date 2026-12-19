@@ -13,6 +13,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -45,7 +47,18 @@ func (pv *PackageVersion) IsPrerelease() bool {
 }
 
 // GetOrInsertVersion inserts a version. If the same version exist already ErrDuplicatePackageVersion is returned
-func GetOrInsertVersion(ctx context.Context, pv *PackageVersion) (*PackageVersion, error) {
+func GetOrInsertVersion(ctx context.Context, pv *PackageVersion) (_ *PackageVersion, err error) {
+	ctx, span := tracer.Start(ctx, "package_version_insert", trace.WithAttributes(
+		attribute.Int64("package_id", pv.PackageID),
+		attribute.String("package_version", pv.Version),
+		attribute.String("package_lower_version", pv.LowerVersion),
+		attribute.Bool("package_version_internal", pv.IsInternal),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.Int64("version_id", pv.ID))
+		endSpan(span, err, outcome)
+	}()
 	e := db.GetEngine(ctx)
 
 	existing := &PackageVersion{}
@@ -58,11 +71,14 @@ func GetOrInsertVersion(ctx context.Context, pv *PackageVersion) (*PackageVersio
 		return nil, err
 	}
 	if has {
+		outcome = "skipped_duplicate"
+		span.SetAttributes(attribute.Int64("version_existing_id", existing.ID))
 		return existing, ErrDuplicatePackageVersion
 	}
 	if _, err = e.Insert(pv); err != nil {
 		return nil, err
 	}
+	outcome = "inserted"
 	return pv, nil
 }
 
@@ -151,15 +167,30 @@ func GetVersionsByPackageName(ctx context.Context, ownerID int64, packageType Ty
 }
 
 // DeleteVersionByID deletes a version by id
-func DeleteVersionByID(ctx context.Context, versionID int64) error {
-	_, err := db.GetEngine(ctx).ID(versionID).Delete(&PackageVersion{})
-	return err
+func DeleteVersionByID(ctx context.Context, versionID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "package_version_delete", trace.WithAttributes(attribute.Int64("version_id", versionID)))
+	defer func() { endSpan(span, err, "done") }()
+	deleted, err := db.GetEngine(ctx).ID(versionID).Delete(&PackageVersion{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("version_rows_deleted", deleted))
+	return setCount(ctx, span, "version_files_remaining", "package_file", "version_id = ?", versionID)
 }
 
 // DeleteVersionsByPackageID deletes all versions of a specific package
-func DeleteVersionsByPackageID(ctx context.Context, packageID int64) error {
-	_, err := db.GetEngine(ctx).Where(builder.Eq{"package_id": packageID}).Delete(&PackageVersion{})
-	return err
+func DeleteVersionsByPackageID(ctx context.Context, packageID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "package_versions_delete", trace.WithAttributes(attribute.Int64("package_id", packageID)))
+	defer func() { endSpan(span, err, "done") }()
+	if err := setCount(ctx, span, "package_files_before", "package_file", "version_id IN (SELECT id FROM package_version WHERE package_id = ?)", packageID); err != nil {
+		return err
+	}
+	deleted, err := db.GetEngine(ctx).Where(builder.Eq{"package_id": packageID}).Delete(&PackageVersion{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("versions_deleted", deleted))
+	return setCount(ctx, span, "package_versions_remaining", "package_version", "package_id = ?", packageID)
 }
 
 // HasVersionFileReferences checks if there are associated files

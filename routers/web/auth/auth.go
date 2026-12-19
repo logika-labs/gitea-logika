@@ -28,6 +28,7 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/modules/web/middleware"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	auth_service "gitea.dev/services/auth"
 	"gitea.dev/services/auth/source/oauth2"
@@ -39,6 +40,7 @@ import (
 	websocket_service "gitea.dev/services/websocket"
 
 	"github.com/markbates/goth"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -76,35 +78,54 @@ func prepareCommonAuthPageData(ctx *context.Context, opt CommonAuthOptions) {
 }
 
 // autoSignIn reads cookie and try to auto-login.
-func autoSignIn(ctx *context.Context) (bool, error) {
+func autoSignIn(ctx *context.Context) (signedIn bool, err error) {
+	cookie := ctx.GetSiteCookie(setting.CookieRememberName)
+	op := webop.StartWebOp(ctx, "auth_remember_me_signin", attribute.Bool("remember_cookie_present", cookie != ""))
 	keepRememberCookie := false
 	defer func() {
 		if !keepRememberCookie {
 			ctx.DeleteSiteCookie(setting.CookieRememberName)
 		}
+		switch {
+		case err != nil && errors.Is(err, auth_service.ErrAuthTokenInvalidHash):
+			op.Outcome("refused_token_hash_mismatch")
+		case err != nil:
+			op.Fail(err)
+		case signedIn:
+			op.Outcome("signed_in")
+		}
+		op.SetWebAttrs(attribute.Int64("session_user_id_after", sessionUserID(ctx)))
+		op.End()
 	}()
 
 	if err := auth.DeleteExpiredAuthTokens(ctx); err != nil {
 		log.Error("Failed to delete expired auth tokens: %v", err)
 	}
 
-	t, err := auth_service.CheckAuthToken(ctx, ctx.GetSiteCookie(setting.CookieRememberName))
+	t, err := auth_service.CheckAuthToken(ctx, cookie)
 	if err != nil {
 		switch err {
-		case auth_service.ErrAuthTokenInvalidFormat, auth_service.ErrAuthTokenExpired:
+		case auth_service.ErrAuthTokenInvalidFormat:
+			op.Outcome("refused_token_invalid_format")
+			return false, nil
+		case auth_service.ErrAuthTokenExpired:
+			op.Outcome("refused_token_expired")
 			return false, nil
 		}
 		return false, err
 	}
 	if t == nil {
+		op.Outcome("skipped_no_cookie")
 		return false, nil
 	}
+	op.SetWebAttrs(attribute.Int64("token_user_id", t.UserID))
 
 	u, err := user_model.GetUserByID(ctx, t.UserID)
 	if err != nil {
 		if !user_model.IsErrUserNotExist(err) {
 			return false, fmt.Errorf("GetUserByID: %w", err)
 		}
+		op.Outcome("refused_user_gone")
 		return false, nil
 	}
 	userHasTwoFactorAuth, err := auth.HasTwoFactorOrWebAuthn(ctx, u.ID)
@@ -115,9 +136,11 @@ func autoSignIn(ctx *context.Context) (bool, error) {
 	nt, token, err := auth_service.RegenerateAuthToken(ctx, t)
 	if errors.Is(err, auth_service.ErrAuthTokenRotationConflict) {
 		keepRememberCookie = true // A late response must not clear the winner's cookie.
+		op.Outcome("skipped_rotation_conflict")
 		return false, nil
 	}
 	if errors.Is(err, auth_service.ErrAuthTokenExpired) {
+		op.Outcome("refused_token_expired")
 		return false, nil
 	}
 	if err != nil {
@@ -180,29 +203,66 @@ func rememberAuthRedirectLink(ctx *context.Context) {
 	}
 }
 
-func consumeAuthRedirectLink(ctx *context.Context) string {
-	redirects := []string{ctx.FormString("redirect_to"), middleware.GetRedirectToCookie(ctx.Req)}
+func consumeAuthRedirectLink(ctx *context.Context) (link string) {
+	formLink, cookieLink := ctx.FormString("redirect_to"), middleware.GetRedirectToCookie(ctx.Req)
+	op := startAuthRedirectOp(ctx, false, formLink != "", cookieLink != "")
+	defer func() {
+		op.SetWebAttrs(attribute.String("redirect_host", urlHostLower(link)))
+		op.End()
+	}()
+	redirects := []string{formLink, cookieLink}
 	middleware.DeleteRedirectToCookie(ctx.Resp)
 	if setting.LandingPageURL == setting.LandingPageLogin {
 		redirects = append(redirects, setting.AppSubURL+"/") // do not cycle-redirect to the login page
 	} else {
 		redirects = append(redirects, setting.AppSubURL+string(setting.LandingPageURL))
 	}
-	for _, link := range redirects {
-		if link != "" && httplib.IsCurrentGiteaSiteURL(ctx, link) {
+	var refused int64
+	for i, link := range redirects {
+		if link == "" {
+			continue
+		}
+		if httplib.IsCurrentGiteaSiteURL(ctx, link) {
+			op.SetWebAttrs(attribute.Int64("redirect_candidates_refused", refused))
+			op.Outcome([]string{"chosen_form", "chosen_cookie", "chosen_landing"}[i])
 			return link
 		}
+		refused++
 	}
+	op.SetWebAttrs(attribute.Int64("redirect_candidates_refused", refused))
+	op.Outcome("fallback_root")
 	return setting.AppSubURL + "/"
 }
 
 func redirectAfterAuth(ctx *context.Context) {
 	if setting.Config().Instance.MaintenanceMode.Value(ctx).IsActive() {
+		op := startAuthRedirectOp(ctx, true, ctx.FormString("redirect_to") != "", middleware.GetRedirectToCookie(ctx.Req) != "")
+		op.SetWebAttrs(attribute.String("redirect_host", ""))
+		op.Outcome("maintenance_admin")
+		op.End()
 		// in maintenance mode, redirect to admin dashboard, it is the only accessible page
 		ctx.Redirect(setting.AppSubURL + "/-/admin")
 		return
 	}
 	ctx.RedirectToCurrentSite(consumeAuthRedirectLink(ctx))
+}
+
+func startAuthRedirectOp(ctx *context.Context, maintenance, formGiven, cookieGiven bool) *webop.Op {
+	return webop.StartWebOp(ctx, "auth_redirect_target",
+		attribute.Bool("maintenance_mode", maintenance),
+		attribute.Bool("redirect_to_given", formGiven),
+		attribute.Bool("redirect_cookie_given", cookieGiven),
+		attribute.String("site_host", urlHostLower(setting.AppURL)),
+		attribute.String("current_site_host", urlHostLower(httplib.GuessCurrentHostURL(ctx))),
+	)
+}
+
+func urlHostLower(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return "unparsable"
+	}
+	return strings.ToLower(u.Host)
 }
 
 func performAutoLogin(ctx *context.Context) bool {
@@ -226,7 +286,14 @@ func performAutoLogin(ctx *context.Context) bool {
 	return false
 }
 
-func performAutoLoginOAuth2(ctx *context.Context, data *preparedSignInData) bool {
+func performAutoLoginOAuth2(ctx *context.Context, data *preparedSignInData, op *webop.Op) bool {
+	op.SetWebAttrs(
+		attribute.Int64("oauth2_providers_listed", int64(len(data.oauth2Providers))),
+		attribute.Bool("password_sign_in_enabled", setting.Service.EnablePasswordSignInForm),
+		attribute.Bool("openid_sign_in_enabled", setting.Service.EnableOpenIDSignIn),
+		attribute.Bool("passkey_auth_enabled", setting.Service.EnablePasskeyAuth),
+		attribute.Bool("sspi_enabled", data.enableSSPI),
+	)
 	// If only 1 OAuth provider is present and other login methods are disabled, redirect to the OAuth provider.
 	onlySingleOAuth2 := len(data.oauth2Providers) == 1 &&
 		!setting.Service.EnablePasswordSignInForm &&
@@ -274,38 +341,62 @@ func prepareSignInPageData(ctx *context.Context) (ret preparedSignInData) {
 
 // SignIn render sign in page
 func SignIn(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "auth_signin_page", attribute.Int64("session_user_id_before", sessionUserID(ctx)))
+	defer func() {
+		op.SetWebAttrs(attribute.Int64("session_user_id_after", sessionUserID(ctx)))
+		op.End()
+	}()
 	if performAutoLogin(ctx) {
+		op.Outcome("remember_me_handled")
 		return
 	}
 	if ctx.IsSigned {
+		op.SetWebAttrs(attribute.Int64("actor_id", ctx.Doer.ID))
+		op.Outcome("redirected_signed_in")
 		redirectAfterAuth(ctx)
 		return
 	}
 	data := prepareSignInPageData(ctx)
-	if performAutoLoginOAuth2(ctx, &data) {
+	if performAutoLoginOAuth2(ctx, &data, op) {
+		op.Outcome("redirected_single_oauth2")
 		return
 	}
+	op.Outcome("shown")
 	ctx.HTML(http.StatusOK, tplSignIn)
 }
 
 // SignInPost response for sign in request
 func SignInPost(ctx *context.Context) {
+	form := web.GetForm[*forms.SignInForm](ctx)
+	captchaRequired := setting.Service.EnableCaptcha && setting.Service.RequireCaptchaForLogin
+	op := webop.StartWebOp(ctx, "auth_signin",
+		attribute.Bool("password_sign_in_enabled", setting.Service.EnablePasswordSignInForm),
+		attribute.Bool("captcha_required", captchaRequired),
+		attribute.String("login_name_kind", loginNameKind(form.UserName)),
+		attribute.Int64("password_length", int64(len(form.Password))),
+		attribute.Bool("remember", form.Remember),
+	)
+	defer func() {
+		op.SetWebAttrs(attribute.Int64("session_user_id_after", sessionUserID(ctx)))
+		op.End()
+	}()
 	if !setting.Service.EnablePasswordSignInForm {
+		op.Outcome("refused_password_sign_in_disabled")
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	prepareSignInPageData(ctx)
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplSignIn)
 		return
 	}
 
-	form := web.GetForm[*forms.SignInForm](ctx)
-
-	if setting.Service.EnableCaptcha && setting.Service.RequireCaptchaForLogin {
+	if captchaRequired {
 		context.VerifyCaptcha(ctx, tplSignIn, form)
 		if ctx.Written() {
+			op.Outcome("refused_captcha")
 			return
 		}
 	}
@@ -313,25 +404,44 @@ func SignInPost(ctx *context.Context) {
 	u, source, err := auth_service.UserSignIn(ctx, form.UserName, form.Password)
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) || errors.Is(err, util.ErrInvalidArgument) {
+			op.Outcome("refused_bad_credentials")
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.username_password_incorrect"), tplSignIn, &form)
 			log.Warn("Failed authentication attempt for %s from %s: %v", form.UserName, ctx.RemoteAddr(), err)
 		} else if user_model.IsErrEmailAlreadyUsed(err) {
+			op.Outcome("refused_email_used")
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.email_been_used"), tplSignIn, &form)
 			log.Warn("Failed authentication attempt for %s from %s: %v", form.UserName, ctx.RemoteAddr(), err)
 		} else if user_model.IsErrUserProhibitLogin(err) {
+			op.Outcome("refused_login_prohibited")
+			var errProhibit user_model.ErrUserProhibitLogin
+			if errors.As(err, &errProhibit) {
+				op.SetWebAttrs(attribute.Int64("user_id", errProhibit.UID))
+				if pu, perr := user_model.GetUserByID(ctx, errProhibit.UID); perr == nil {
+					op.SetWebAttrs(attribute.Bool("user_prohibit_login", pu.ProhibitLogin))
+				}
+			}
 			log.Warn("Failed authentication attempt for %s from %s: %v", form.UserName, ctx.RemoteAddr(), err)
 			ctx.Data["Title"] = ctx.Tr("auth.prohibit_login")
 			ctx.HTML(http.StatusOK, "user/auth/prohibit_login")
 		} else {
+			op.Fail(err)
 			ctx.ServerError("UserSignIn", err)
 		}
 		return
 	}
+	op.SetWebAttrs(
+		attribute.Int64("user_id", u.ID),
+		attribute.Bool("user_prohibit_login", u.ProhibitLogin),
+		attribute.Int64("auth_source_id", source.ID),
+		attribute.Int64("auth_source_type", int64(source.Type)),
+		attribute.Bool("source_skips_two_factor", source.TwoFactorShouldSkip()),
+	)
 
 	// Now handle 2FA:
 	// First of all if the source can skip local two fa we're done
 	if source.TwoFactorShouldSkip() {
 		handleSignIn(ctx, u, form.Remember)
+		op.Outcome("signed_in")
 		return
 	}
 
@@ -339,15 +449,19 @@ func SignInPost(ctx *context.Context) {
 	// Instead, redirect them to the 2FA authentication page.
 	hasTwoFactor, err := auth.HasTwoFactorOrWebAuthn(ctx, u.ID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("HasTwoFactorOrWebAuthn", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Bool("user_has_two_factor", hasTwoFactor))
 	if !hasTwoFactor {
 		handleSignIn(ctx, u, form.Remember)
+		op.Outcome("signed_in")
 		return
 	}
 
 	handleTwoFactorRequired(ctx, u, form.Remember, nil)
+	op.Outcome("two_factor_required")
 }
 
 func handleTwoFactorRequired(ctx *context.Context, u *user_model.User, remember bool, extra map[string]any) {
@@ -447,12 +561,15 @@ func extractUserNameFromOAuth2(gothUser *goth.User) (string, error) {
 	}
 }
 
-func oauth2IdentityMatchesUser(gothUser *goth.User, u *user_model.User) bool {
+// oauth2IdentityMatchesUser returns what of the identity matched the account: "email", "username" or "" for nothing
+func oauth2IdentityMatchesUser(gothUser *goth.User, u *user_model.User) string {
 	if gothUser.Email != "" && strings.EqualFold(gothUser.Email, u.Email) {
-		return true
+		return "email"
 	}
-	uname, err := extractUserNameFromOAuth2(gothUser)
-	return err == nil && uname != "" && strings.EqualFold(uname, u.Name)
+	if uname, err := extractUserNameFromOAuth2(gothUser); err == nil && uname != "" && strings.EqualFold(uname, u.Name) {
+		return "username"
+	}
+	return ""
 }
 
 // HandleSignOut resets the session and sets the cookies
@@ -465,18 +582,26 @@ func HandleSignOut(ctx *context.Context) {
 
 // SignOut sign out from login status
 func SignOut(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "auth_signout", attribute.Int64("session_user_id_before", sessionUserID(ctx)))
+	defer func() {
+		op.SetWebAttrs(attribute.Int64("session_user_id_after", sessionUserID(ctx)))
+		op.End()
+	}()
 	if ctx.Doer != nil {
+		op.SetWebAttrs(attribute.Int64("actor_id", ctx.Doer.ID))
 		websocket_service.PublishLogout(ctx.Doer.ID, ctx.Session.ID())
 	}
 
 	impersonator := audit.ImpersonatorFromContext(ctx)
 
-	exitedImpersonated, err := auth_service.ExitImpersonatedUser(ctx.Session)
+	exitedImpersonated, err := auth_service.ExitImpersonatedUserContext(ctx, ctx.Session)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("ExitImpersonatedUser", err)
 		return
 	}
 	if exitedImpersonated {
+		op.Outcome("exited_impersonation")
 		audit.RecordAs(ctx, impersonator, audit_model.UserImpersonationExit, ctx.Doer)
 		ctx.Redirect(setting.AppSubURL + "/-/admin")
 		return
@@ -485,6 +610,7 @@ func SignOut(ctx *context.Context) {
 	// prepare the sign-out URL before destroying the session
 	redirectTo := buildSignOutRedirectURL(ctx)
 	HandleSignOut(ctx)
+	op.Outcome("signed_out")
 	ctx.Redirect(redirectTo)
 }
 
@@ -550,51 +676,72 @@ func SignUp(ctx *context.Context) {
 
 // SignUpPost response for sign up information submission
 func SignUpPost(ctx *context.Context) {
+	form := web.GetForm[*forms.RegisterForm](ctx)
+	op := webop.StartWebOp(ctx, "auth_signup",
+		attribute.Bool("registration_disabled", setting.Service.DisableRegistration),
+		attribute.Bool("external_registration_only", setting.Service.AllowOnlyExternalRegistration),
+		attribute.Int64("email_domain_allowlist_size", int64(len(setting.Service.EmailDomainAllowList))),
+		attribute.Int64("email_domain_blocklist_size", int64(len(setting.Service.EmailDomainBlockList))),
+		attribute.Int64("password_length", int64(len(form.Password))),
+		attribute.Int64("min_password_length", int64(setting.MinPasswordLength)),
+		attribute.Bool("password_retype_matches", form.Password == form.Retype),
+	)
+	defer func() {
+		op.SetWebAttrs(attribute.Int64("session_user_id_after", sessionUserID(ctx)))
+		op.End()
+	}()
 	if !prepareSignUpPageData(ctx) {
 		return
 	}
 
-	form := web.GetForm[*forms.RegisterForm](ctx)
-
 	// Permission denied if DisableRegistration or AllowOnlyExternalRegistration options are true
 	if setting.Service.DisableRegistration || setting.Service.AllowOnlyExternalRegistration {
+		op.Outcome("refused_registration_disabled")
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplSignUp)
 		return
 	}
 
 	context.VerifyCaptcha(ctx, tplSignUp, form)
 	if ctx.Written() {
+		op.Outcome("refused_captcha")
 		return
 	}
 
 	if !form.IsEmailDomainAllowed() {
+		op.Outcome("refused_email_domain")
 		ctx.RenderWithErrDeprecated(ctx.Tr("auth.email_domain_blacklisted"), tplSignUp, &form)
 		return
 	}
 
 	if form.Password != form.Retype {
+		op.Outcome("refused_password_mismatch")
 		ctx.Data["Err_Password"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("form.password_not_match"), tplSignUp, &form)
 		return
 	}
 	if len(form.Password) < setting.MinPasswordLength {
+		op.Outcome("refused_password_too_short")
 		ctx.Data["Err_Password"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("auth.password_too_short", setting.MinPasswordLength), tplSignUp, &form)
 		return
 	}
 	if !password.IsComplexEnough(form.Password) {
+		op.Outcome("refused_password_complexity")
 		ctx.Data["Err_Password"] = true
 		ctx.RenderWithErrDeprecated(password.BuildComplexityError(ctx.Locale), tplSignUp, &form)
 		return
 	}
 	if err := password.IsPwned(ctx, form.Password); err != nil {
+		op.Outcome("refused_password_pwned")
 		errMsg := ctx.Tr("auth.password_pwned", "https://haveibeenpwned.com/Passwords")
 		if password.IsErrIsPwnedRequest(err) {
+			op.Fail(err)
 			log.Error(err.Error())
 			errMsg = ctx.Tr("auth.password_pwned_err")
 		}
@@ -609,13 +756,19 @@ func SignUpPost(ctx *context.Context) {
 		Passwd: form.Password,
 	}
 
-	if !createAndHandleCreatedUser(ctx, tplSignUp, form, u, nil, nil) {
-		// error already handled
+	if !createUserInContext(ctx, tplSignUp, form, u, nil, nil) {
+		op.Outcome("refused_account_create")
+		return
+	}
+	op.SetWebAttrs(attribute.Int64("user_id", u.ID))
+	if !handleUserCreated(ctx, u, nil) {
+		op.Outcome("created_pending_activation")
 		return
 	}
 
 	ctx.Flash.Success(ctx.Tr("auth.sign_up_successful"))
 	handleSignIn(ctx, u, false)
+	op.Outcome("signed_in")
 }
 
 // createAndHandleCreatedUser calls createUserInContext and
@@ -630,6 +783,16 @@ func createAndHandleCreatedUser(ctx *context.Context, tpl templates.TplName, for
 // createUserInContext creates a user and handles errors within a given context.
 // Optionally, a template can be specified.
 func createUserInContext(ctx *context.Context, tpl templates.TplName, form any, u *user_model.User, overwrites *user_model.CreateUserOverwriteOptions, possibleLinkAccountData *LinkAccountData) (ok bool) {
+	op := webop.StartWebOp(ctx, "auth_account_create",
+		attribute.Bool("register_email_confirm", setting.Service.RegisterEmailConfirm),
+		attribute.Bool("register_manual_confirm", setting.Service.RegisterManualConfirm),
+		attribute.Bool("active_overwritten", overwrites != nil && overwrites.IsActive.Has()),
+		attribute.Bool("from_external_account", possibleLinkAccountData != nil),
+	)
+	defer op.End()
+	if possibleLinkAccountData != nil {
+		op.SetWebAttrs(attribute.Int64("auth_source_id", possibleLinkAccountData.AuthSourceID), attribute.String("account_linking_mode", string(setting.OAuth2Client.AccountLinking)))
+	}
 	meta := &user_model.Meta{
 		InitialIP:        ctx.RemoteAddr(),
 		InitialUserAgent: ctx.Req.UserAgent(),
@@ -641,26 +804,34 @@ func createUserInContext(ctx *context.Context, tpl templates.TplName, form any, 
 				user, err := user_model.GetIndividualUserByName(ctx, u.Name)
 				if err != nil {
 					if !user_model.IsErrUserNotExist(err) {
+						op.Fail(err)
 						ctx.ServerError("GetIndividualUserByName", err)
 						return false
 					}
 					user, err = user_model.GetIndividualUserByPrimaryEmail(ctx, u.Email)
 					if err != nil {
 						if !user_model.IsErrUserNotExist(err) {
+							op.Fail(err)
 							ctx.ServerError("GetIndividualUserByPrimaryEmail", err)
 						} else {
+							op.Outcome("refused_existing_account_not_found")
 							ctx.NotFound(err)
 						}
 						return false
 					}
 				}
-				if !oauth2IdentityMatchesUser(&possibleLinkAccountData.GothUser, user) {
+				matchedBy := oauth2IdentityMatchesUser(&possibleLinkAccountData.GothUser, user)
+				op.SetWebAttrs(attribute.Int64("existing_user_id", user.ID), attribute.Bool("external_identity_matches_existing", matchedBy != ""),
+					attribute.String("external_identity_matched_by", matchedBy), attribute.Bool("external_identity_email_given", possibleLinkAccountData.GothUser.Email != ""))
+				if matchedBy == "" {
 					break // name or email came from the sign-up form, report the conflict instead of linking
 				}
 				// TODO: probably we should respect 'remember' user's choice...
+				op.Outcome("linked_existing_account")
 				oauth2LinkAccount(ctx, user, possibleLinkAccountData, true)
 				return false // user is already created here, all redirects are handled
 			case setting.OAuth2AccountLinkingLogin:
+				op.Outcome("link_sign_in_required")
 				showLinkingLogin(ctx, possibleLinkAccountData.AuthSourceID, possibleLinkAccountData.GothUser)
 				return false // user will be created only after linking login
 			}
@@ -668,6 +839,7 @@ func createUserInContext(ctx *context.Context, tpl templates.TplName, form any, 
 
 		// handle error without a template
 		if len(tpl) == 0 {
+			op.Fail(err)
 			ctx.ServerError("CreateUser", err)
 			return false
 		}
@@ -679,28 +851,41 @@ func createUserInContext(ctx *context.Context, tpl templates.TplName, form any, 
 		var errEmailInvalid user_model.ErrEmailInvalid
 		switch {
 		case user_model.IsErrUserAlreadyExist(err):
+			op.Outcome("refused_name_taken")
 			ctx.Data["Err_UserName"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.username_been_taken"), tpl, form)
 		case user_model.IsErrEmailAlreadyUsed(err):
+			op.Outcome("refused_email_taken")
 			ctx.Data["Err_Email"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.email_been_used"), tpl, form)
 		case errors.As(err, &errEmailInvalid):
+			op.Outcome("refused_email_invalid")
 			ctx.Data["Err_Email"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.email_invalid"), tpl, form)
 		case errors.As(err, &errNameReserved):
+			op.Outcome("refused_name_reserved")
 			ctx.Data["Err_UserName"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("user.form.name_reserved", errNameReserved.Name), tpl, form)
 		case errors.As(err, &errNamePatternNotAllowed):
+			op.Outcome("refused_name_pattern")
 			ctx.Data["Err_UserName"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("user.form.name_pattern_not_allowed", errNamePatternNotAllowed.Pattern), tpl, form)
 		case errors.As(err, &errNameCharsNotAllowed):
+			op.Outcome("refused_name_chars")
 			ctx.Data["Err_UserName"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("user.form.name_chars_not_allowed", errNameCharsNotAllowed.Name), tpl, form)
 		default:
+			op.Fail(err)
 			ctx.ServerError("CreateUser", err)
 		}
 		return false
 	}
+	op.SetWebAttrs(
+		attribute.Int64("user_id", u.ID),
+		attribute.Bool("user_is_active_after", u.IsActive),
+		attribute.Bool("user_is_admin_after", u.IsAdmin),
+	)
+	op.Outcome("created")
 	log.Trace("Account created: %s", u.Name)
 	return true
 }
@@ -709,12 +894,25 @@ func createUserInContext(ctx *context.Context, tpl templates.TplName, form any, 
 // It auto-sets admin for the only user, updates the optional external user and
 // sends a confirmation email if required.
 func handleUserCreated(ctx *context.Context, u *user_model.User, possibleLinkAccountData *LinkAccountData) (ok bool) {
+	op := webop.StartWebOp(ctx, "auth_account_setup",
+		attribute.Int64("user_id", u.ID),
+		attribute.Bool("user_is_admin_before", u.IsAdmin),
+		attribute.Bool("user_is_active_before", u.IsActive),
+		attribute.Bool("register_manual_confirm", setting.Service.RegisterManualConfirm),
+		attribute.Int64("user_login_type", int64(u.LoginType)),
+	)
+	defer func() {
+		op.SetWebAttrs(attribute.Bool("user_is_admin_after", u.IsAdmin), attribute.Bool("user_is_active_after", u.IsActive))
+		op.End()
+	}()
 	// Auto-set admin for the only user.
 	hasUsers, err := user_model.HasUsers(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("HasUsers", err)
 		return false
 	}
+	op.SetWebAttrs(attribute.Bool("user_is_only_user", hasUsers.HasOnlyOneUser), attribute.Int64("individual_users_count", user_model.CountUsers(ctx, nil)))
 	if hasUsers.HasOnlyOneUser {
 		// the only user is the one just created, will set it as admin
 		opts := &user_service.UpdateOptions{
@@ -723,29 +921,43 @@ func handleUserCreated(ctx *context.Context, u *user_model.User, possibleLinkAcc
 			SetLastLogin: true,
 		}
 		if err := user_service.UpdateUser(ctx, u, opts); err != nil {
+			op.Fail(err)
 			ctx.ServerError("UpdateUser", err)
 			return false
 		}
 	}
 
 	// update external user information
+	op.SetWebAttrs(attribute.Bool("external_link_requested", possibleLinkAccountData != nil))
 	if possibleLinkAccountData != nil {
 		if err := externalaccount.EnsureLinkExternalToUser(ctx, possibleLinkAccountData.AuthSourceID, u, possibleLinkAccountData.GothUser); err != nil {
+			op.Fail(err) // the account stands, unlinked from its external identity
 			log.Error("EnsureLinkExternalToUser failed: %v", err)
 		}
+		_, linked, err := user_model.GetExternalLogin(ctx, possibleLinkAccountData.AuthSourceID, possibleLinkAccountData.GothUser.UserID)
+		if err != nil {
+			op.Error(err)
+		}
+		op.SetWebAttrs(attribute.Bool("external_link_exists_after", linked))
 	}
 
 	// for active user or the first (admin) user, we don't need to send confirmation email
 	if u.IsActive || u.ID == 1 {
+		op.Outcome("active")
 		return true
 	}
 
 	if setting.Service.RegisterManualConfirm {
+		op.Outcome("pending_manual_confirm")
 		renderActivationPromptMessage(ctx, ctx.Locale.Tr("auth.manual_activation_only"))
 		return false
 	}
 
-	sendActivateEmail(ctx, u)
+	outcome, err := sendActivateEmail(ctx, u, op)
+	if err != nil {
+		op.Fail(err)
+	}
+	op.Outcome(outcome)
 	return false
 }
 
@@ -754,16 +966,19 @@ func renderActivationPromptMessage(ctx *context.Context, msg template.HTML) {
 	ctx.HTML(http.StatusOK, TplActivatePrompt)
 }
 
-func sendActivateEmail(ctx *context.Context, u *user_model.User) {
-	if ctx.Cache.IsExist("MailResendLimit_" + u.LowerName) {
+// sendActivateEmail returns the outcome for its caller's event.
+func sendActivateEmail(ctx *context.Context, u *user_model.User, op *webop.Op) (string, error) {
+	limited := ctx.Cache.IsExist("MailResendLimit_" + u.LowerName)
+	op.SetWebAttrs(attribute.Bool("mail_resend_limited", limited), attribute.Bool("mail_service_enabled", setting.MailService != nil))
+	if limited {
 		renderActivationPromptMessage(ctx, ctx.Locale.Tr("auth.resent_limit_prompt"))
-		return
+		return "refused_resend_limit", nil
 	}
 
 	if err := ctx.Cache.Put("MailResendLimit_"+u.LowerName, u.LowerName, 180); err != nil {
 		log.Error("Set cache(MailResendLimit) fail: %v", err)
 		renderActivationPromptMessage(ctx, ctx.Locale.Tr("auth.resent_limit_prompt"))
-		return
+		return "failed", fmt.Errorf("set resend limit: %w", err)
 	}
 
 	mailer.SendActivateAccountMail(ctx.Locale, u)
@@ -771,6 +986,7 @@ func sendActivateEmail(ctx *context.Context, u *user_model.User) {
 	activeCodeLives := timeutil.MinutesToFriendly(setting.Service.ActiveCodeLives, ctx.Locale)
 	msgHTML := ctx.Locale.Tr("auth.confirmation_mail_sent_prompt_ex", u.Email, activeCodeLives)
 	renderActivationPromptMessage(ctx, msgHTML)
+	return "activation_mail_queued", nil
 }
 
 func renderActivationVerifyPassword(ctx *context.Context, code string) {
@@ -786,64 +1002,100 @@ func renderActivationChangeEmail(ctx *context.Context) {
 // Activate render activate user page
 func Activate(ctx *context.Context) {
 	code := ctx.FormString("code")
+	op := startActivateOp(ctx, code)
+	defer func() {
+		op.SetWebAttrs(attribute.Int64("session_user_id_after", sessionUserID(ctx)))
+		op.End()
+	}()
 
 	if code == "" {
 		if ctx.Doer == nil {
+			op.Outcome("redirected_sign_in")
 			ctx.Redirect(setting.AppSubURL + "/user/login")
 			return
 		} else if ctx.Doer.IsActive {
+			op.Outcome("skipped_already_active")
 			ctx.Redirect(setting.AppSubURL + "/")
 			return
 		}
 
 		if setting.MailService == nil || !setting.Service.RegisterEmailConfirm {
+			op.Outcome("refused_mail_confirm_disabled")
 			renderActivationPromptMessage(ctx, ctx.Tr("auth.disable_register_mail"))
 			return
 		}
 
 		// Resend confirmation email. FIXME: ideally this should be in a POST request
-		sendActivateEmail(ctx, ctx.Doer)
+		outcome, err := sendActivateEmail(ctx, ctx.Doer, op)
+		if err != nil {
+			op.Fail(err)
+		}
+		op.Outcome(outcome)
 		return
 	}
 
 	// TODO: ctx.Doer/ctx.Data["SignedUser"] could be nil or not the same user as the one being activated
 	user := user_model.VerifyUserTimeLimitCode(ctx, &user_model.TimeLimitCodeOptions{Purpose: user_model.TimeLimitCodeActivateAccount}, code)
 	if user == nil { // if code is wrong
+		op.Outcome("refused_invalid_code")
 		renderActivationPromptMessage(ctx, ctx.Locale.Tr("auth.invalid_code"))
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("user_id", user.ID), attribute.Bool("user_is_local", user.LoginSource == 0), attribute.Bool("user_is_active_before", user.IsActive))
 
 	// if account is local account, verify password
 	if user.LoginSource == 0 {
+		op.Outcome("password_required")
 		renderActivationVerifyPassword(ctx, code)
 		return
 	}
 
-	handleAccountActivation(ctx, user)
+	handleAccountActivation(ctx, op, user)
+}
+
+func startActivateOp(ctx *context.Context, code string) *webop.Op {
+	op := webop.StartWebOp(ctx, "auth_activate",
+		attribute.Bool("code_present", code != ""),
+		attribute.Bool("password_given", ctx.FormString("password") != ""),
+	)
+	if ctx.Doer != nil {
+		op.SetWebAttrs(attribute.Int64("actor_id", ctx.Doer.ID), attribute.Bool("actor_is_active", ctx.Doer.IsActive))
+	}
+	return op
 }
 
 // ActivatePost handles account activation with password check
 func ActivatePost(ctx *context.Context) {
 	code := ctx.FormString("code")
+	op := startActivateOp(ctx, code)
+	defer func() {
+		op.SetWebAttrs(attribute.Int64("session_user_id_after", sessionUserID(ctx)))
+		op.End()
+	}()
 	if ctx.Doer != nil && ctx.Doer.IsActive {
+		op.Outcome("skipped_already_active")
 		ctx.Redirect(setting.AppSubURL + "/user/activate") // it will redirect again to the correct page
 		return
 	}
 
 	if code == "" {
+		op.Outcome("redirected_resend")
 		newEmail := strings.TrimSpace(ctx.FormString("change_email"))
 		if ctx.Doer != nil && newEmail != "" && !strings.EqualFold(ctx.Doer.Email, newEmail) {
 			if user_model.ValidateEmail(newEmail) != nil {
+				op.Outcome("refused_email_invalid")
 				ctx.Flash.Error(ctx.Locale.Tr("form.email_invalid"), true)
 				renderActivationChangeEmail(ctx)
 				return
 			}
 			err := user_model.ChangeInactivePrimaryEmail(ctx, ctx.Doer.ID, ctx.Doer.Email, newEmail)
 			if err != nil {
+				op.Fail(err)
 				ctx.Flash.Error(ctx.Locale.Tr("admin.emails.not_updated", newEmail), true)
 				renderActivationChangeEmail(ctx)
 				return
 			}
+			op.Outcome("changed_email")
 			ctx.Doer.Email = newEmail
 		}
 		// FIXME: at the moment, GET request handles the "send confirmation email" action. But the old code does this redirect and then send a confirmation email.
@@ -854,44 +1106,53 @@ func ActivatePost(ctx *context.Context) {
 	// TODO: ctx.Doer/ctx.Data["SignedUser"] could be nil or not the same user as the one being activated
 	user := user_model.VerifyUserTimeLimitCode(ctx, &user_model.TimeLimitCodeOptions{Purpose: user_model.TimeLimitCodeActivateAccount}, code)
 	if user == nil { // if code is wrong
+		op.Outcome("refused_invalid_code")
 		renderActivationPromptMessage(ctx, ctx.Locale.Tr("auth.invalid_code"))
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("user_id", user.ID), attribute.Bool("user_is_local", user.LoginSource == 0), attribute.Bool("user_is_active_before", user.IsActive))
 
 	// if account is local account, verify password
 	if user.LoginSource == 0 {
 		password := ctx.FormString("password")
 		if password == "" {
+			op.Outcome("password_required")
 			renderActivationVerifyPassword(ctx, code)
 			return
 		}
 		if !user.ValidatePassword(password) {
+			op.Outcome("refused_wrong_password")
 			ctx.Flash.Error(ctx.Locale.Tr("auth.invalid_password"), true)
 			renderActivationVerifyPassword(ctx, code)
 			return
 		}
 	}
 
-	handleAccountActivation(ctx, user)
+	handleAccountActivation(ctx, op, user)
 }
 
-func handleAccountActivation(ctx *context.Context, user *user_model.User) {
+func handleAccountActivation(ctx *context.Context, op *webop.Op, user *user_model.User) {
 	user.IsActive = true
 	var err error
 	if user.Rands, err = user_model.GetUserSalt(); err != nil {
+		op.Fail(err)
 		ctx.ServerError("UpdateUser", err)
 		return
 	}
 	if err := user_model.UpdateUserCols(ctx, user, "is_active", "rands"); err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			op.Outcome("refused_user_gone")
 			ctx.NotFound(err)
 		} else {
+			op.Fail(err)
 			ctx.ServerError("UpdateUser", err)
 		}
 		return
 	}
+	op.SetWebAttrs(attribute.Bool("user_is_active_after", user.IsActive))
 
 	if err := user_model.ActivateUserEmail(ctx, user.ID, user.Email, true); err != nil {
+		op.Fail(err)
 		log.Error("Unable to activate email for user: %-v with email: %s: %v", user, user.Email, err)
 		ctx.ServerError("ActivateUserEmail", err)
 		return
@@ -900,21 +1161,25 @@ func handleAccountActivation(ctx *context.Context, user *user_model.User) {
 	log.Trace("User activated: %s", user.Name)
 
 	if err := regenerateSession(ctx, map[string]any{session.KeyUID: user.ID}); err != nil {
+		op.Fail(err)
 		log.Error("Unable to regenerate session for user: %-v with email: %s: %v", user, user.Email, err)
 		ctx.ServerError("ActivateUserEmail", err)
 		return
 	}
 
 	if err := resetLocale(ctx, user); err != nil {
+		op.Fail(err)
 		ctx.ServerError("resetLocale", err)
 		return
 	}
 
 	if err := user_service.UpdateUser(ctx, user, &user_service.UpdateOptions{SetLastLogin: true}); err != nil {
+		op.Fail(err)
 		ctx.ServerError("UpdateUser", err)
 		return
 	}
 
+	op.Outcome("activated")
 	ctx.Flash.Success(ctx.Tr("auth.account_activated"))
 	redirectAfterAuth(ctx)
 }
@@ -923,13 +1188,20 @@ func handleAccountActivation(ctx *context.Context, user *user_model.User) {
 func ActivateEmail(ctx *context.Context) {
 	code := ctx.FormString("code")
 	emailStr := ctx.FormString("email")
+	op := webop.StartWebOp(ctx, "auth_email_activate", attribute.Bool("code_present", code != ""))
+	defer op.End()
+	op.Outcome("refused_invalid_code")
 
 	// Verify code.
 	if email := user_model.VerifyActiveEmailCode(ctx, code, emailStr); email != nil {
+		op.SetWebAttrs(attribute.Int64("email_id", email.ID), attribute.Int64("user_id", email.UID), attribute.Bool("email_is_activated_before", email.IsActivated))
 		if err := user_model.ActivateEmail(ctx, email); err != nil {
+			op.Fail(err)
 			ctx.ServerError("ActivateEmail", err)
 			return
 		}
+		op.SetWebAttrs(attribute.Bool("email_is_activated_after", email.IsActivated))
+		op.Outcome("activated")
 
 		log.Trace("Email activated: %s", email.Email)
 		ctx.Flash.Success(ctx.Tr("settings.add_email_success"))

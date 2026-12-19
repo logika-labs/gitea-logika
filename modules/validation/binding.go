@@ -6,7 +6,6 @@ package validation
 import (
 	"context"
 	"io"
-	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,6 +17,9 @@ import (
 	"gitea.dev/modules/util"
 
 	"gitea.com/go-chi/binding" //nolint:depguard // this package wraps it
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -44,8 +46,17 @@ func (j jsonProvider) NewEncoder(writer io.Writer) binding.JSONEncoder {
 	return json.NewEncoder(writer)
 }
 
-func newFieldError(field reflect.StructField, cls, msg string) *BindingError {
-	return &BindingError{FieldNames: []string{field.Name}, Classification: cls, Message: msg}
+var tracer = otel.Tracer("gitea.dev/modules/validation")
+
+// newFieldError refuses a filled field that failed a format rule
+func newFieldError(ctx context.Context, rule string, f *binding.ValidationField, cls, msg string) *BindingError {
+	_, span := tracer.Start(ctx, "form_field_refused", trace.WithAttributes(
+		attribute.String("form_field", f.StructField.Name),
+		attribute.String("form_rule", rule),
+		attribute.Int64("form_value_length", int64(len(f.ValueMustString()))),
+	))
+	span.End()
+	return &BindingError{FieldNames: []string{f.StructField.Name}, Classification: cls, Message: msg}
 }
 
 func AddValidationError(errs BindingErrors, fieldName, errorMsg string) BindingErrors {
@@ -56,48 +67,48 @@ func AddValidationError(errs BindingErrors, fieldName, errorMsg string) BindingE
 // AddBindingRules adds additional binding rules
 func AddBindingRules(b *binding.Binder) {
 	b.ClearRules("Email")
-	b.AddRuleNonZero("Email", func(_ context.Context, f *binding.ValidationField) *binding.Error {
+	b.AddRuleNonZero("Email", func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		if !IsEmailAddressValid(f.ValueMustString()) {
-			return newFieldError(f.StructField, binding.ERR_EMAIL, "invalid email")
+			return newFieldError(ctx, "Email", f, binding.ERR_EMAIL, "invalid email")
 		}
 		return nil
 	})
 
 	b.AddRuleNonZero("GitRefName", func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		if !git.IsValidRefPattern(f.ValueMustString()) {
-			return newFieldError(f.StructField, ErrGitRefName, "GitRefName")
+			return newFieldError(ctx, "GitRefName", f, ErrGitRefName, "GitRefName")
 		}
 		return nil
 	})
 	b.AddRuleNonZero("ValidUrl", func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		if !IsValidURL(f.ValueMustString()) {
-			return newFieldError(f.StructField, binding.ERR_URL, "Url")
+			return newFieldError(ctx, "ValidUrl", f, binding.ERR_URL, "Url")
 		}
 		return nil
 	})
 	b.AddRuleNonZero("ValidSiteUrl", func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		if !IsValidSiteURL(f.ValueMustString()) {
-			return newFieldError(f.StructField, binding.ERR_URL, "Url")
+			return newFieldError(ctx, "ValidSiteUrl", f, binding.ERR_URL, "Url")
 		}
 		return nil
 	})
 	b.AddRuleNonZero("BadgeSlug", func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		if !IsValidBadgeSlug(f.ValueMustString()) {
-			return newFieldError(f.StructField, ErrInvalidBadgeSlug, "invalid badge slug")
+			return newFieldError(ctx, "BadgeSlug", f, ErrInvalidBadgeSlug, "invalid badge slug")
 		}
 		return nil
 	})
 
-	ruleGlobPattern := func(_ context.Context, f *binding.ValidationField) *binding.Error {
+	ruleGlobPattern := func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		if _, err := glob.Compile(f.ValueMustString()); err != nil {
-			return newFieldError(f.StructField, ErrGlobPattern, err.Error())
+			return newFieldError(ctx, "GlobPattern", f, ErrGlobPattern, err.Error())
 		}
 		return nil
 	}
 	b.AddRuleNonZero("GlobPattern", ruleGlobPattern)
-	ruleRegexPattern := func(_ context.Context, f *binding.ValidationField, val string) *binding.Error {
+	ruleRegexPattern := func(ctx context.Context, f *binding.ValidationField, val string) *binding.Error {
 		if _, err := regexp.Compile(val); err != nil {
-			return newFieldError(f.StructField, ErrRegexPattern, err.Error())
+			return newFieldError(ctx, "RegexPattern", f, ErrRegexPattern, err.Error())
 		}
 		return nil
 	}
@@ -114,7 +125,7 @@ func AddBindingRules(b *binding.Binder) {
 
 	b.AddRuleNonZero("Username", func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		if !IsValidUsername(f.ValueMustString()) {
-			return newFieldError(f.StructField, ErrUsername, "invalid username")
+			return newFieldError(ctx, "Username", f, ErrUsername, "invalid username")
 		}
 		return nil
 	})
@@ -122,7 +133,7 @@ func AddBindingRules(b *binding.Binder) {
 	b.AddRuleNonZero("ValidGroupTeamMap", func(ctx context.Context, f *binding.ValidationField) *binding.Error {
 		_, err := auth.UnmarshalGroupTeamMapping(f.ValueMustString())
 		if err != nil {
-			return newFieldError(f.StructField, ErrInvalidGroupTeamMap, err.Error())
+			return newFieldError(ctx, "ValidGroupTeamMap", f, ErrInvalidGroupTeamMap, err.Error())
 		}
 		return nil
 	})

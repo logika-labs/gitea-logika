@@ -11,7 +11,12 @@ import (
 	"gitea.dev/modules/setting"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/metrics")
 
 const namespace = "gitea_"
 
@@ -233,7 +238,20 @@ func (c Collector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect returns the metrics with values
 func (c Collector) Collect(ch chan<- prometheus.Metric) {
-	stats := activities_model.GetStatistic(graceful.GetManager().ShutdownContext())
+	ctx, span := tracer.Start(graceful.GetManager().ShutdownContext(), "metrics_collect", trace.WithAttributes(
+		attribute.Bool("metrics_issue_by_repository_enabled", setting.Metrics.EnabledIssueByRepository),
+	))
+	stats := activities_model.GetStatistic(ctx)
+	var byRepositorySum int64
+	for _, c := range stats.Counter.IssueByRepository {
+		byRepositorySum += c.Count
+	}
+	span.SetAttributes(
+		attribute.Int64("metrics_issues_open", stats.Counter.IssueOpen),
+		attribute.Int64("metrics_issues_closed", stats.Counter.IssueClosed),
+		attribute.Int64("metrics_issues_by_repository_sum", byRepositorySum),
+	)
+	span.End()
 
 	ch <- prometheus.MustNewConstMetric(
 		c.Accesses,

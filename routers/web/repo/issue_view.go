@@ -33,6 +33,7 @@ import (
 	"gitea.dev/modules/templates/vars"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web/middleware"
+	"gitea.dev/routers/web/repo/repotrace"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
@@ -300,6 +301,9 @@ func handleViewIssueRedirectExternal(ctx *context.Context) {
 
 // ViewIssue render issue view page
 func ViewIssue(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "issue", unit.TypeIssues, unit.TypePullRequests)
+	defer span.End()
+
 	handleViewIssueRedirectExternal(ctx)
 	if ctx.Written() {
 		return
@@ -426,6 +430,9 @@ func ViewIssue(ctx *context.Context) {
 }
 
 func ViewPullMergeBox(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "pull_merge_box", unit.TypePullRequests)
+	defer span.End()
+
 	issue := prepareIssueViewLoad(ctx)
 	if ctx.Written() {
 		return

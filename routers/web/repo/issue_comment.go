@@ -22,30 +22,42 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/forms"
 	issue_service "gitea.dev/services/issue"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // NewComment create a comment for issue
 func NewComment(ctx *context.Context) {
+	span := startCommentWrite(ctx, "create")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if issue == nil {
 		return
 	}
 
-	if issue_service.IsLockedForDoer(issue, ctx.Repo.Permission) {
+	if issueLockedForDoer(ctx, issue) {
+		span.Refuse("locked")
 		ctx.JSONError(ctx.Tr("repo.issues.comment_on_locked"))
 		return
 	}
 
 	form := web.GetForm[*forms.CreateCommentForm](ctx)
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return
 	}
+	span.Span.SetAttributes(attribute.String("issue_status_requested", form.Status), attribute.Int64("content_length", int64(len(form.Content))))
+	defer func() {
+		span.Span.SetAttributes(attribute.Bool("issue_closed_after", issue.IsClosed))
+	}()
 
 	issueType := util.Iif(issue.IsPull, "pulls", "issues")
 	redirect := fmt.Sprintf("%s/%s/%d", ctx.Repo.RepoLink, issueType, issue.Index)
@@ -56,17 +68,21 @@ func NewComment(ctx *context.Context) {
 		comment, err := issue_service.CreateIssueComment(ctx, ctx.Doer, ctx.Repo.Repository, issue, form.Content, attachments)
 		if err != nil {
 			if errors.Is(err, user_model.ErrBlockedUser) {
+				span.Refuse("blocked_user")
 				ctx.JSONError(ctx.Tr("repo.issues.comment.blocked_user"))
 			} else {
+				span.Fail(err)
 				ctx.ServerError("CreateIssueComment", err)
 			}
 			return
 		}
+		span.Span.SetAttributes(attribute.Int64("comment_id", comment.ID), attribute.Int64("comment_poster_id", comment.PosterID))
 		// redirect to the comment's hashtag
 		redirect += "#" + comment.HashTag()
 	} else if form.Status == "" {
 		// if no status change (close, reopen), it is a plain comment, and content is required
 		// "approve/reject" are handled differently in SubmitReview
+		span.Refuse("no_content")
 		ctx.JSONError(ctx.Tr("repo.issues.comment_no_content"))
 		return
 	}
@@ -87,11 +103,13 @@ func NewComment(ctx *context.Context) {
 			branchOtherUnmergedPR, err = issues_model.GetUnmergedPullRequest(ctx, pull.HeadRepoID, pull.BaseRepoID, pull.HeadBranch, pull.BaseBranch, pull.Flow)
 			if err != nil {
 				if !issues_model.IsErrPullRequestNotExist(err) {
+					span.Fail(err)
 					ctx.Flash.Error(ctx.Tr("repo.issues.dependency.pr_close_blocked"))
 				}
 			}
 
 			if branchOtherUnmergedPR != nil {
+				span.Outcome("done_reopen_refused_open_pull_exists")
 				ctx.Flash.Error(ctx.Tr("repo.pulls.open_unmerged_pull_exists", branchOtherUnmergedPR.Index))
 			} else {
 				// Regenerate patch and test conflict.
@@ -104,33 +122,39 @@ func NewComment(ctx *context.Context) {
 			if branchOtherUnmergedPR != nil && pull.Flow == issues_model.PullRequestFlowGithub {
 				prHeadRef := pull.GetGitHeadRefName()
 				if err := pull.LoadBaseRepo(ctx); err != nil {
+					span.Fail(err)
 					ctx.ServerError("Unable to load base repo", err)
 					return
 				}
 				prHeadCommitID, err := git.GetFullCommitID(ctx, pull.BaseRepo, prHeadRef)
 				if err != nil {
+					span.Fail(err)
 					ctx.ServerError("Get head commit Id of pr fail", err)
 					return
 				}
 
 				// get head commit of branch in the head repo
 				if err := pull.LoadHeadRepo(ctx); err != nil {
+					span.Fail(err)
 					ctx.ServerError("Unable to load head repo", err)
 					return
 				}
 				if exist, _ := git_model.IsBranchExist(ctx, pull.HeadRepo.ID, pull.BaseBranch); !exist {
+					span.Outcome("done_reopen_refused_branch_deleted")
 					ctx.Flash.Error("The origin branch is delete, cannot reopen.")
 					return
 				}
 				headBranchRef := git.RefNameFromBranch(pull.HeadBranch)
 				headBranchCommitID, err := git.GetFullCommitID(ctx, pull.HeadRepo, headBranchRef.String())
 				if err != nil {
+					span.Fail(err)
 					ctx.ServerError("Get head commit Id of head branch fail", err)
 					return
 				}
 
 				if prHeadCommitID != headBranchCommitID {
 					if err := pull_service.PushToBaseRepo(ctx, pull); err != nil {
+						span.Fail(err)
 						ctx.ServerError("PushToBaseRepo", err)
 						return
 					}
@@ -142,14 +166,18 @@ func NewComment(ctx *context.Context) {
 			if err := issue_service.CloseIssue(ctx, issue, ctx.Doer, ""); err != nil {
 				log.Error("CloseIssue: %v", err)
 				if issues_model.IsErrDependenciesLeft(err) {
+					span.Outcome("done_close_refused_dependencies")
 					if issue.IsPull {
 						ctx.Flash.Error(ctx.Tr("repo.issues.dependency.pr_close_blocked"))
 					} else {
 						ctx.Flash.Error(ctx.Tr("repo.issues.dependency.issue_close_blocked"))
 					}
+				} else {
+					span.Fail(err)
 				}
 			} else {
 				if err := stopTimerIfAvailable(ctx, ctx.Doer, issue); err != nil {
+					span.Fail(err)
 					ctx.ServerError("stopTimerIfAvailable", err)
 					return
 				}
@@ -157,6 +185,7 @@ func NewComment(ctx *context.Context) {
 			}
 		} else if form.Status == "reopen" && issue.IsClosed && branchOtherUnmergedPR == nil {
 			if err := issue_service.ReopenIssue(ctx, issue, ctx.Doer, ""); err != nil {
+				span.Fail(err)
 				log.Error("ReopenIssue: %v", err)
 				ctx.Flash.Error("Unable to reopen.")
 			}
@@ -169,10 +198,16 @@ func NewComment(ctx *context.Context) {
 func getRepoIssueComment(ctx *context.Context, commentID int64) *issues_model.Comment {
 	comment, err := issues_model.GetCommentWithRepoID(ctx, ctx.Repo.Repository.ID, commentID)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			repotrace.CurrentRepoHandler(ctx).Refuse("comment_not_found")
+		}
 		ctx.ServerError("GetCommentWithRepoID", err)
 		return nil
 	}
+	setIssueSpanAttrs(ctx, comment.Issue)
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("comment_id", comment.ID), attribute.Int64("comment_poster_id", comment.PosterID))
 	if !ctx.Repo.Permission.CanReadIssuesOrPulls(comment.Issue.IsPull) {
+		repotrace.CurrentRepoHandler(ctx).Refuse("unit_not_readable")
 		ctx.NotFound(nil)
 		return nil
 	}
@@ -188,6 +223,7 @@ func getRepoIssueCommentForSelfWriteOrAccess(ctx *context.Context, commentID int
 		return nil
 	}
 	if !comment.Type.HasContentSupport() {
+		repotrace.CurrentRepoHandler(ctx).Refuse("no_content_support", attribute.Bool("comment_has_content_support", false))
 		ctx.HTTPError(http.StatusBadRequest)
 		return nil
 	}
@@ -196,6 +232,8 @@ func getRepoIssueCommentForSelfWriteOrAccess(ctx *context.Context, commentID int
 
 // UpdateCommentContent change comment of issue's content
 func UpdateCommentContent(ctx *context.Context) {
+	span := startCommentWrite(ctx, "edit")
+	defer span.End()
 	comment := getRepoIssueCommentForSelfWriteOrAccess(ctx, ctx.PathParamInt64("id"), perm.AccessModeWrite)
 	if comment == nil {
 		return
@@ -204,6 +242,7 @@ func UpdateCommentContent(ctx *context.Context) {
 	newContent := ctx.FormString("content")
 	contentVersion := ctx.FormInt("content_version")
 	if contentVersion != comment.ContentVersion {
+		span.Refuse("content_changed_meanwhile")
 		ctx.JSONError(ctx.Tr("repo.comments.edit.already_changed"))
 		return
 	}
@@ -215,10 +254,13 @@ func UpdateCommentContent(ctx *context.Context) {
 
 		if err := issue_service.UpdateComment(ctx, comment, contentVersion, ctx.Doer, oldContent); err != nil {
 			if errors.Is(err, user_model.ErrBlockedUser) {
+				span.Refuse("blocked_user")
 				ctx.JSONError(ctx.Tr("repo.issues.comment.blocked_user"))
 			} else if errors.Is(err, issues_model.ErrCommentAlreadyChanged) {
+				span.Refuse("content_changed_meanwhile")
 				ctx.JSONError(ctx.Tr("repo.comments.edit.already_changed"))
 			} else {
+				span.Fail(err)
 				ctx.ServerError("UpdateComment", err)
 			}
 			return
@@ -226,6 +268,7 @@ func UpdateCommentContent(ctx *context.Context) {
 	}
 
 	if err := comment.LoadAttachments(ctx); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LoadAttachments", err)
 		return
 	}
@@ -233,6 +276,7 @@ func UpdateCommentContent(ctx *context.Context) {
 	// when the update request doesn't intend to update attachments (eg: change checkbox state), ignore attachment updates
 	if !ctx.FormBool("ignore_attachments") {
 		if err := updateAttachments(ctx, comment, ctx.FormStrings("files[]")); err != nil {
+			span.Fail(err)
 			ctx.ServerError("UpdateAttachments", err)
 			return
 		}
@@ -260,12 +304,15 @@ func UpdateCommentContent(ctx *context.Context) {
 
 // DeleteComment delete comment of issue
 func DeleteComment(ctx *context.Context) {
+	span := startCommentWrite(ctx, "delete")
+	defer span.End()
 	comment := getRepoIssueCommentForSelfWriteOrAccess(ctx, ctx.PathParamInt64("id"), perm.AccessModeWrite)
 	if comment == nil {
 		return
 	}
 
 	if err := issue_service.DeleteComment(ctx, ctx.Doer, comment); err != nil {
+		span.Fail(err)
 		ctx.ServerError("DeleteComment", err)
 		return
 	}
@@ -275,6 +322,8 @@ func DeleteComment(ctx *context.Context) {
 
 // ChangeCommentReaction create a reaction for comment
 func ChangeCommentReaction(ctx *context.Context) {
+	span := startCommentWrite(ctx, "reaction")
+	defer span.End()
 	comment := getRepoIssueCommentForSelfWriteOrAccess(ctx, ctx.PathParamInt64("id"), perm.AccessModeRead)
 	if comment == nil {
 		return
@@ -286,15 +335,18 @@ func ChangeCommentReaction(ctx *context.Context) {
 		reaction, err := issue_service.CreateCommentReaction(ctx, ctx.Doer, comment, form.Content)
 		if err != nil {
 			if issues_model.IsErrForbiddenIssueReaction(err) || errors.Is(err, user_model.ErrBlockedUser) {
+				span.Refuse(util.Iif(errors.Is(err, user_model.ErrBlockedUser), "blocked_user", "reaction_not_allowed"))
 				ctx.ServerError("ChangeIssueReaction", err)
 				return
 			}
+			span.Fail(err)
 			log.Info("CreateCommentReaction: %s", err)
 			break
 		}
 		// Reload new reactions
 		comment.Reactions = nil
 		if err = comment.LoadReactions(ctx, ctx.Repo.Repository); err != nil {
+			span.Fail(err)
 			log.Info("comment.LoadReactions: %s", err)
 			break
 		}
@@ -302,6 +354,7 @@ func ChangeCommentReaction(ctx *context.Context) {
 		log.Trace("Reaction for comment created: %d/%d/%d/%d", ctx.Repo.Repository.ID, comment.Issue.ID, comment.ID, reaction.ID)
 	case "unreact":
 		if err := issues_model.DeleteCommentReaction(ctx, ctx.Doer.ID, comment.Issue.ID, comment.ID, form.Content); err != nil {
+			span.Fail(err)
 			ctx.ServerError("DeleteCommentReaction", err)
 			return
 		}
@@ -309,6 +362,7 @@ func ChangeCommentReaction(ctx *context.Context) {
 		// Reload new reactions
 		comment.Reactions = nil
 		if err := comment.LoadReactions(ctx, ctx.Repo.Repository); err != nil {
+			span.Fail(err)
 			log.Info("comment.LoadReactions: %s", err)
 			break
 		}
@@ -342,6 +396,8 @@ func ChangeCommentReaction(ctx *context.Context) {
 
 // GetCommentAttachments returns attachments for the comment
 func GetCommentAttachments(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "repo_page_view", attribute.String("repo_page", "comment_attachments"))
+	defer span.End()
 	comment := getRepoIssueComment(ctx, ctx.PathParamInt64("id"))
 	if comment == nil {
 		return

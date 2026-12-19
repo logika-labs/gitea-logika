@@ -36,6 +36,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	"gitea.dev/services/versioned_migration"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -117,6 +119,7 @@ func Install(ctx *context.Context) {
 func checkDatabase(ctx *context.Context, form *forms.InstallForm) bool {
 	if setting.Database.Type.IsSQLite3() && setting.Database.Path == "" {
 		ctx.Data["Err_DbPath"] = true
+		installOutcome(ctx, "refused_db_path")
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.err_empty_db_path"), tplInstall, form)
 		return false
 	}
@@ -126,6 +129,7 @@ func checkDatabase(ctx *context.Context, form *forms.InstallForm) bool {
 	defer db.UnsetDefaultEngine()
 
 	if err := db.InitEngine(ctx); err != nil {
+		installOutcome(ctx, "refused_db_setting")
 		ctx.Data["Err_DbSetting"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.invalid_db_setting", err), tplInstall, form)
 		return false
@@ -133,6 +137,7 @@ func checkDatabase(ctx *context.Context, form *forms.InstallForm) bool {
 
 	err := db_install.CheckDatabaseConnection(ctx)
 	if err != nil {
+		installOutcome(ctx, "refused_db_setting")
 		ctx.Data["Err_DbSetting"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.invalid_db_setting", err), tplInstall, form)
 		return false
@@ -140,21 +145,26 @@ func checkDatabase(ctx *context.Context, form *forms.InstallForm) bool {
 
 	hasPostInstallationUser, err := db_install.HasPostInstallationUsers(ctx)
 	if err != nil {
+		installOutcome(ctx, "refused_db_setting")
 		ctx.Data["Err_DbSetting"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.invalid_db_table", "user", err), tplInstall, form)
 		return false
 	}
 	dbMigrationVersion, err := db_install.GetMigrationVersion(ctx)
 	if err != nil {
+		installOutcome(ctx, "refused_db_setting")
 		ctx.Data["Err_DbSetting"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.invalid_db_table", "version", err), tplInstall, form)
 		return false
 	}
 
+	setInstallAttrs(ctx, attribute.Bool("db_has_users", hasPostInstallationUser), attribute.Int64("db_migration_version", dbMigrationVersion))
 	if hasPostInstallationUser && dbMigrationVersion > 0 {
 		log.Error("The database is likely to have been used by Gitea before, database migration version=%d", dbMigrationVersion)
 		confirmed := form.ReinstallConfirmFirst && form.ReinstallConfirmSecond && form.ReinstallConfirmThird
+		setInstallAttrs(ctx, attribute.Bool("install_reinstall_confirmed", confirmed))
 		if !confirmed {
+			installOutcome(ctx, "refused_reinstall_unconfirmed")
 			ctx.Data["Err_DbInstalledBefore"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.reinstall_error"), tplInstall, form)
 			return false
@@ -166,6 +176,7 @@ func checkDatabase(ctx *context.Context, form *forms.InstallForm) bool {
 	if hasPostInstallationUser {
 		// non-empty user table
 		if form.AdminName != "" {
+			installOutcome(ctx, "refused_admin_recreation")
 			ctx.Data["Err_Admin"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.admin_user_recreation_disallowed"), tplInstall, form)
 			return false
@@ -173,6 +184,7 @@ func checkDatabase(ctx *context.Context, form *forms.InstallForm) bool {
 	} else {
 		// empty user table, check logic loophole between disable self-registration and no admin account.
 		if form.DisableRegistration && form.AdminName == "" {
+			installOutcome(ctx, "refused_no_admin")
 			ctx.Data["Err_Admin"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.no_admin_and_disable_registration"), tplInstall, form)
 			return false
@@ -188,12 +200,21 @@ func checkDatabase(ctx *context.Context, form *forms.InstallForm) bool {
 
 // SubmitInstall response for submit install items
 func SubmitInstall(ctx *context.Context) {
+	op := startInstallOp(ctx)
+	defer op.end()
+	op.span.SetAttributes(attribute.Bool("install_locked", setting.InstallLock))
 	if setting.InstallLock {
+		op.outcome = "already_installed"
 		InstallDone(ctx)
 		return
 	}
 
 	form := web.GetForm[*forms.InstallForm](ctx)
+	op.span.SetAttributes(
+		attribute.String("db_type", form.DbType),
+		attribute.Bool("install_admin_requested", form.AdminName != ""),
+		attribute.Bool("install_disable_registration", form.DisableRegistration),
+	)
 
 	// fix form values
 	if form.AppURL != "" && form.AppURL[len(form.AppURL)-1] != '/' {
@@ -205,11 +226,13 @@ func SubmitInstall(ctx *context.Context) {
 	if ctx.HasError() {
 		ctx.Data["Err_SMTP"] = ctx.Data["Err_SMTPUser"] != nil
 		ctx.Data["Err_Admin"] = ctx.Data["Err_AdminName"] != nil || ctx.Data["Err_AdminPasswd"] != nil || ctx.Data["Err_AdminEmail"] != nil
+		op.outcome = "refused_form"
 		ctx.HTML(http.StatusOK, tplInstall)
 		return
 	}
 
 	if _, err := exec.LookPath("git"); err != nil {
+		op.outcome = "refused_git_missing"
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.test_git_failed", err), tplInstall, form)
 		return
 	}
@@ -232,6 +255,7 @@ func SubmitInstall(ctx *context.Context) {
 	form.AppDataPath = strings.ReplaceAll(form.AppDataPath, "\\", "/")
 	setting.AppDataPath = form.AppDataPath
 	if err := setting.PrepareAppDataPath(); err != nil {
+		op.outcome = "refused_app_data_path"
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.invalid_app_data_path", err), tplInstall, form)
 		return
 	}
@@ -244,6 +268,7 @@ func SubmitInstall(ctx *context.Context) {
 	if form.AdminName != "" {
 		// Ensure AdminName is valid
 		if err := user_model.IsUsableUsername(form.AdminName); err != nil {
+			op.outcome = "refused_admin_invalid"
 			ctx.Data["Err_Admin"] = true
 			ctx.Data["Err_AdminName"] = true
 			if db.IsErrNameReserved(err) {
@@ -258,6 +283,7 @@ func SubmitInstall(ctx *context.Context) {
 		}
 		// Check Admin email
 		if len(form.AdminEmail) == 0 {
+			op.outcome = "refused_admin_invalid"
 			ctx.Data["Err_Admin"] = true
 			ctx.Data["Err_AdminEmail"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.err_empty_admin_email"), tplInstall, form)
@@ -265,12 +291,14 @@ func SubmitInstall(ctx *context.Context) {
 		}
 		// Check admin password.
 		if len(form.AdminPasswd) == 0 {
+			op.outcome = "refused_admin_invalid"
 			ctx.Data["Err_Admin"] = true
 			ctx.Data["Err_AdminPasswd"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.err_empty_admin_password"), tplInstall, form)
 			return
 		}
 		if form.AdminPasswd != form.AdminConfirmPasswd {
+			op.outcome = "refused_admin_invalid"
 			ctx.Data["Err_Admin"] = true
 			ctx.Data["Err_AdminPasswd"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("form.password_not_match"), tplInstall, form)
@@ -280,6 +308,8 @@ func SubmitInstall(ctx *context.Context) {
 
 	// Init the engine with migration
 	if err := db.InitEngineWithMigration(ctx, versioned_migration.Migrate); err != nil {
+		op.outcome = "refused_db_setting"
+		op.span.RecordError(err)
 		db.UnsetDefaultEngine()
 		ctx.Data["Err_DbSetting"] = true
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.invalid_db_setting", err), tplInstall, form)
@@ -296,6 +326,7 @@ func SubmitInstall(ctx *context.Context) {
 	if !initAdminUser(ctx, form) {
 		return
 	}
+	op.outcome = "installed"
 
 	InstallDone(ctx) // render the "install done" page
 	restartServer(ctx)
@@ -344,6 +375,7 @@ func fillInstallConfig(ctx *context.Context, envs []string, form *forms.InstallF
 
 	if form.SMTPAddr != "" {
 		if _, err := mail.ParseAddress(form.SMTPFrom); err != nil {
+			installOutcome(ctx, "refused_smtp_from")
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.smtp_from_invalid"), tplInstall, form)
 			return nil
 		}
@@ -376,6 +408,7 @@ func fillInstallConfig(ctx *context.Context, envs []string, form *forms.InstallF
 	if setting.InternalToken == "" {
 		var internalToken string
 		if internalToken, err = generate.NewInternalToken(); err != nil {
+			installFailed(ctx, err)
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.internal_token_failed", err), tplInstall, form)
 			return nil
 		}
@@ -393,6 +426,7 @@ func fillInstallConfig(ctx *context.Context, envs []string, form *forms.InstallF
 	if setting.SecretKey == "" {
 		var secretKey string
 		if secretKey, err = generate.NewSecretKey(); err != nil {
+			installFailed(ctx, err)
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.secret_key_failed", err), tplInstall, form)
 			return nil
 		}
@@ -422,11 +456,13 @@ func saveConfigReinitDB(ctx *context.Context, cfg setting.ConfigProvider, form *
 
 	err := os.MkdirAll(filepath.Dir(setting.CustomConf), os.ModePerm)
 	if err != nil {
+		installFailed(ctx, err)
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.save_config_failed", err), tplInstall, form)
 		return false
 	}
 
 	if err := cfg.SaveTo(setting.CustomConf); err != nil {
+		installFailed(ctx, err)
 		ctx.RenderWithErrDeprecated(ctx.Tr("install.save_config_failed", err), tplInstall, form)
 		return false
 	}
@@ -469,17 +505,21 @@ func initAdminUser(ctx *context.Context, form *forms.InstallForm) bool {
 		ctx.Data["Err_AdminName"] = true
 		ctx.Data["Err_AdminEmail"] = true
 		if user_model.IsErrUserAlreadyExist(err) {
+			installOutcome(ctx, "refused_admin_recreation")
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.admin_user_recreation_disallowed"), tplInstall, form)
 		} else {
+			installOutcome(ctx, "refused_admin_invalid")
 			ctx.RenderWithErrDeprecated(ctx.Tr("install.invalid_admin_setting", err), tplInstall, form)
 		}
 		return false
 	}
+	setInstallAttrs(ctx, attribute.Int64("admin_user_id", adminUser.ID), attribute.Bool("admin_user_is_admin", adminUser.IsAdmin), attribute.Bool("admin_user_is_active", adminUser.IsActive))
 
 	audit.RecordAs(ctx, adminUser, audit_model.UserCreate, adminUser)
 
 	nt, token, err := auth_service.CreateAuthTokenForUserID(ctx, adminUser.ID)
 	if err != nil {
+		installFailed(ctx, err)
 		ctx.ServerError("CreateAuthTokenForUserID", err)
 		return false
 	}

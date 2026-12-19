@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
@@ -21,6 +22,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -48,8 +51,27 @@ func (err ErrIssueIsClosed) Error() string {
 	return fmt.Sprintf("%s [id: %d, repo_id: %d, index: %d] is already closed", util.Iif(err.IsPull, "Pull Request", "Issue"), err.ID, err.RepoID, err.Index)
 }
 
-func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, isMergePull bool) (*Comment, error) {
+func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, isMergePull bool) (_ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "issue_status_change", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("milestone_id", issue.MilestoneID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Bool("issue_close_requested", true),
+		attribute.Bool("issue_closed_by_merge", isMergePull),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	before, err := readIssueCounters(ctx, issue.ID, issue.RepoID, issue.MilestoneID, issue.IsPull)
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(before.beforeAttrs()...)
+
 	if issue.IsClosed {
+		outcome = "refused_already_closed"
 		return nil, ErrIssueIsClosed{
 			ID:     issue.ID,
 			RepoID: issue.RepoID,
@@ -59,7 +81,9 @@ func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, 
 	}
 
 	// Check for open dependencies
-	if issue.Repo.IsDependenciesEnabled(ctx) {
+	dependenciesEnabled := issue.Repo.IsDependenciesEnabled(ctx)
+	span.SetAttributes(attribute.Bool("repo_dependencies_enabled", dependenciesEnabled))
+	if dependenciesEnabled {
 		// only check if dependencies are enabled and we're about to close an issue, otherwise reopening an issue would fail when there are unsatisfied dependencies
 		noDeps, err := IssueNoDependenciesLeft(ctx, issue)
 		if err != nil {
@@ -67,6 +91,7 @@ func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, 
 		}
 
 		if !noDeps {
+			outcome = "refused_dependencies_left"
 			return nil, ErrDependenciesLeft{issue.ID}
 		}
 	}
@@ -79,10 +104,21 @@ func SetIssueAsClosed(ctx context.Context, issue *Issue, doer *user_model.User, 
 		Update(issue); err != nil {
 		return nil, err
 	} else if cnt != 1 {
+		outcome = "refused_changed_concurrently"
 		return nil, ErrIssueAlreadyChanged
 	}
 
-	return updateIssueNumbers(ctx, issue, doer, util.Iif(isMergePull, CommentTypeMergePull, CommentTypeClose))
+	comment, err := updateIssueNumbers(ctx, issue, doer, util.Iif(isMergePull, CommentTypeMergePull, CommentTypeClose))
+	if err != nil {
+		return nil, err
+	}
+	after, err := readIssueCounters(ctx, issue.ID, issue.RepoID, issue.MilestoneID, issue.IsPull)
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(after.afterAttrs()...)
+	outcome = "closed"
+	return comment, nil
 }
 
 // ErrIssueIsOpen is used when reopen an opened issue
@@ -97,8 +133,27 @@ func (err ErrIssueIsOpen) Error() string {
 	return fmt.Sprintf("%s [id: %d, repo_id: %d, index: %d] is already open", util.Iif(err.IsPull, "Pull Request", "Issue"), err.ID, err.RepoID, err.Index)
 }
 
-func setIssueAsReopen(ctx context.Context, issue *Issue, doer *user_model.User) (*Comment, error) {
+func setIssueAsReopen(ctx context.Context, issue *Issue, doer *user_model.User) (_ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "issue_status_change", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("repo_id", issue.RepoID),
+		attribute.Bool("issue_is_pull", issue.IsPull),
+		attribute.Int64("milestone_id", issue.MilestoneID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Bool("issue_close_requested", false),
+		attribute.Bool("issue_closed_by_merge", false),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	before, err := readIssueCounters(ctx, issue.ID, issue.RepoID, issue.MilestoneID, issue.IsPull)
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(before.beforeAttrs()...)
+
 	if !issue.IsClosed {
+		outcome = "refused_already_open"
 		return nil, ErrIssueIsOpen{
 			ID:     issue.ID,
 			RepoID: issue.RepoID,
@@ -115,10 +170,21 @@ func setIssueAsReopen(ctx context.Context, issue *Issue, doer *user_model.User) 
 		Update(issue); err != nil {
 		return nil, err
 	} else if cnt != 1 {
+		outcome = "refused_changed_concurrently"
 		return nil, ErrIssueAlreadyChanged
 	}
 
-	return updateIssueNumbers(ctx, issue, doer, CommentTypeReopen)
+	comment, err := updateIssueNumbers(ctx, issue, doer, CommentTypeReopen)
+	if err != nil {
+		return nil, err
+	}
+	after, err := readIssueCounters(ctx, issue.ID, issue.RepoID, issue.MilestoneID, issue.IsPull)
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(after.afterAttrs()...)
+	outcome = "reopened"
+	return comment, nil
 }
 
 func updateIssueNumbers(ctx context.Context, issue *Issue, doer *user_model.User, cmtType CommentType) (*Comment, error) {
@@ -193,7 +259,23 @@ func ReopenIssue(ctx context.Context, issue *Issue, doer *user_model.User) (*Com
 
 // ChangeIssueTitle changes the title of this issue, as the given user.
 func ChangeIssueTitle(ctx context.Context, issue *Issue, doer *user_model.User, oldTitle string) (err error) {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "issue_field_update", trace.WithAttributes(
+		attribute.String("issue_field", "title"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("issue_title_length_requested", int64(utf8.RuneCountInString(issue.Title))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setIssueFields(ctx, span, issue.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setIssueFields(ctx, span, issue.ID, true)
+			}
+		}()
 		issue.Title = util.EllipsisDisplayString(issue.Title, 255)
 		if err = UpdateIssueCols(ctx, issue, "name"); err != nil {
 			return fmt.Errorf("updateIssueCols: %w", err)
@@ -220,7 +302,23 @@ func ChangeIssueTitle(ctx context.Context, issue *Issue, doer *user_model.User, 
 
 // ChangeIssueRef changes the branch of this issue, as the given user.
 func ChangeIssueRef(ctx context.Context, issue *Issue, doer *user_model.User, oldRef string) (err error) {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "issue_field_update", trace.WithAttributes(
+		attribute.String("issue_field", "ref"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.String("issue_ref_requested", issue.Ref),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setIssueFields(ctx, span, issue.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setIssueFields(ctx, span, issue.ID, true)
+			}
+		}()
 		if err = UpdateIssueCols(ctx, issue, "ref"); err != nil {
 			return fmt.Errorf("updateIssueCols: %w", err)
 		}
@@ -290,17 +388,36 @@ func UpdateIssueAttachments(ctx context.Context, issueID int64, uuids []string) 
 	if len(uuids) == 0 {
 		return nil
 	}
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "attachments_link", trace.WithAttributes(
+		attribute.Int64("issue_id", issueID),
+		attribute.Int64("comment_id", 0),
+		attribute.Int64("attachments_requested", int64(len(uuids))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
 		issue, err := GetIssueByID(ctx, issueID)
 		if err != nil {
 			return err
 		}
+		if err = setAttachmentsBefore(ctx, span, issue, uuids); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setAttachmentsAfter(ctx, span, issueID, 0, uuids)
+			}
+		}()
 		attachments, err := repo_model.GetAttachmentsByUUIDs(ctx, uuids)
 		if err != nil {
 			return fmt.Errorf("getAttachmentsByUUIDs [uuids: %v]: %w", uuids, err)
 		}
 		for i := range attachments {
 			if err := validateAttachmentForIssue(ctx, issue, attachments[i]); err != nil {
+				if errors.Is(err, util.ErrPermissionDenied) {
+					outcome = "refused_not_allowed"
+				}
 				return err
 			}
 			attachments[i].IssueID = issueID
@@ -314,7 +431,23 @@ func UpdateIssueAttachments(ctx context.Context, issueID int64, uuids []string) 
 
 // ChangeIssueContent changes issue content, as the given user.
 func ChangeIssueContent(ctx context.Context, issue *Issue, doer *user_model.User, content string, contentVersion int) (err error) {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "issue_field_update", trace.WithAttributes(
+		attribute.String("issue_field", "content"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("content_version_requested", int64(contentVersion)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setIssueFields(ctx, span, issue.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setIssueFields(ctx, span, issue.ID, true)
+			}
+		}()
 		hasContentHistory, err := HasIssueContentHistory(ctx, issue.ID, 0)
 		if err != nil {
 			return fmt.Errorf("HasIssueContentHistory: %w", err)
@@ -334,6 +467,7 @@ func ChangeIssueContent(ctx context.Context, issue *Issue, doer *user_model.User
 			return err
 		}
 		if affected == 0 {
+			outcome = "refused_changed_concurrently"
 			return ErrIssueAlreadyChanged
 		}
 
@@ -359,8 +493,66 @@ type NewIssueOptions struct {
 
 // NewIssueWithIndex creates issue with given index
 func NewIssueWithIndex(ctx context.Context, doer *user_model.User, opts NewIssueOptions) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_record_create", trace.WithAttributes(
+		attribute.Int64("repo_id", opts.Repo.ID),
+		attribute.Int64("owner_id", opts.Repo.OwnerID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Bool("issue_is_pull", opts.Issue.IsPull),
+		attribute.Int64("issue_index", opts.Issue.Index),
+		attribute.Int64("milestone_id_requested", opts.Issue.MilestoneID),
+		attribute.Int64("labels_requested", int64(len(opts.LabelIDs))),
+		attribute.Int64("attachments_requested", int64(len(opts.Attachments))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	labelsAdded := int64(0)
+
 	e := db.GetEngine(ctx)
 	opts.Issue.Title = strings.TrimSpace(opts.Issue.Title)
+
+	milestoneInRepo := false
+	if opts.Issue.MilestoneID > 0 {
+		if milestoneInRepo, err = e.Table("milestone").Where("id = ? AND repo_id = ?", opts.Issue.MilestoneID, opts.Repo.ID).Exist(); err != nil {
+			return err
+		}
+	}
+	labelsInScope := int64(0)
+	if len(opts.LabelIDs) > 0 {
+		if labelsInScope, err = e.Table("label").In("id", opts.LabelIDs).And("repo_id = ? OR org_id = ?", opts.Repo.ID, opts.Repo.OwnerID).Count(); err != nil {
+			return err
+		}
+	}
+	before, err := readIssueCounters(ctx, 0, opts.Repo.ID, 0, opts.Issue.IsPull)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Bool("milestone_requested_in_repo", milestoneInRepo),
+		attribute.Int64("labels_requested_in_scope", labelsInScope),
+		attribute.Int64("repo_issue_total_before", before.repoTotal),
+		attribute.Int64("repo_issue_closed_before", before.repoClosed),
+	)
+	defer func() {
+		if errors.Is(err, util.ErrPermissionDenied) {
+			outcome = "refused_attachment_not_allowed"
+		}
+		if err != nil {
+			return
+		}
+		after, aerr := readIssueCounters(ctx, opts.Issue.ID, opts.Repo.ID, 0, opts.Issue.IsPull)
+		if aerr != nil {
+			err = aerr
+			return
+		}
+		span.SetAttributes(
+			attribute.Int64("issue_id", opts.Issue.ID),
+			attribute.Int64("milestone_id", opts.Issue.MilestoneID),
+			attribute.Int64("labels_added", labelsAdded),
+			attribute.Bool("issue_closed_after", after.closed),
+			attribute.Int64("repo_issue_total_after", after.repoTotal),
+			attribute.Int64("repo_issue_closed_after", after.repoClosed),
+		)
+	}()
 
 	if opts.Issue.MilestoneID > 0 {
 		milestone, err := GetMilestoneByRepoID(ctx, opts.Issue.RepoID, opts.Issue.MilestoneID)
@@ -431,6 +623,7 @@ func NewIssueWithIndex(ctx context.Context, doer *user_model.User, opts NewIssue
 			if err = newIssueLabel(ctx, opts.Issue, label, opts.Issue.Poster); err != nil {
 				return fmt.Errorf("addLabel [id: %d]: %w", label.ID, err)
 			}
+			labelsAdded++
 		}
 	}
 
@@ -529,12 +722,29 @@ func UpdateIssueMentions(ctx context.Context, issueID int64, mentions []*user_mo
 
 // UpdateIssueDeadline updates an issue deadline and adds comments. Setting a deadline to 0 means deleting it.
 func UpdateIssueDeadline(ctx context.Context, issue *Issue, deadlineUnix timeutil.TimeStamp, doer *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_field_update", trace.WithAttributes(
+		attribute.String("issue_field", "deadline"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("issue_deadline_requested", int64(deadlineUnix)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 	// if the deadline hasn't changed do nothing
 	if issue.DeadlineUnix == deadlineUnix {
-		return nil
+		outcome = "skipped_unchanged"
+		return setIssueFields(ctx, span, issue.ID, true)
 	}
 
-	return db.WithTx(ctx, func(ctx context.Context) error {
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setIssueFields(ctx, span, issue.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setIssueFields(ctx, span, issue.ID, true)
+			}
+		}()
 		// Update the deadline
 		if err = UpdateIssueCols(ctx, &Issue{ID: issue.ID, DeadlineUnix: deadlineUnix}, "deadline_unix"); err != nil {
 			return err
@@ -550,6 +760,13 @@ func UpdateIssueDeadline(ctx context.Context, issue *Issue, deadlineUnix timeuti
 
 // FindAndUpdateIssueMentions finds users mentioned in the given content string, and saves them in the database.
 func FindAndUpdateIssueMentions(ctx context.Context, issue *Issue, doer *user_model.User, content string) (mentions []*user_model.User, err error) {
+	ctx, span := tracer.Start(ctx, "issue_mentions_update", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	rawMentions := references.FindAllMentionsMarkdown(content)
 	mentions, err = ResolveIssueMentionsByVisibility(ctx, issue, doer, rawMentions)
 	if err != nil {
@@ -562,10 +779,28 @@ func FindAndUpdateIssueMentions(ctx context.Context, issue *Issue, doer *user_mo
 			notBlocked = append(notBlocked, user)
 		}
 	}
+	span.SetAttributes(
+		attribute.Int64("mentions_written", int64(len(rawMentions))),
+		attribute.Int64("mentions_resolved", int64(len(mentions))),
+		attribute.Int64("mentions_blocked", int64(len(mentions)-len(notBlocked))),
+	)
 	mentions = notBlocked
 
 	if err = UpdateIssueMentions(ctx, issue.ID, mentions); err != nil {
 		return nil, fmt.Errorf("UpdateIssueMentions [%d]: %w", issue.ID, err)
+	}
+	if len(mentions) > 0 {
+		ids := make([]int64, 0, len(mentions))
+		for _, u := range mentions {
+			ids = append(ids, u.ID)
+		}
+		stored, err := db.GetEngine(ctx).Table("issue_user").Where("issue_id = ? AND is_mentioned = ?", issue.ID, true).In("uid", ids).Count()
+		if err != nil {
+			return nil, err
+		}
+		span.SetAttributes(attribute.Int64("mentions_stored", stored))
+	} else {
+		span.SetAttributes(attribute.Int64("mentions_stored", 0))
 	}
 	return mentions, err
 }
@@ -696,8 +931,13 @@ func ResolveIssueMentionsByVisibility(ctx context.Context, issue *Issue, doer *u
 }
 
 // UpdateIssuesMigrationsByType updates all migrated repositories' issues from gitServiceType to replace originalAuthorID to posterID
-func UpdateIssuesMigrationsByType(ctx context.Context, gitServiceType api.GitServiceType, originalAuthorID string, posterID int64) error {
-	_, err := db.GetEngine(ctx).Table("issue").
+func UpdateIssuesMigrationsByType(ctx context.Context, gitServiceType api.GitServiceType, originalAuthorID string, posterID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "remap_issue_authors"),
+		attribute.String("git_service_type", gitServiceType.Name()),
+		attribute.Int64("user_id", posterID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	affected, err := db.GetEngine(ctx).Table("issue").
 		Where("repo_id IN (SELECT id FROM repository WHERE original_service_type = ?)", gitServiceType).
 		And("original_author_id = ?", originalAuthorID).
 		Update(map[string]any{
@@ -705,12 +945,20 @@ func UpdateIssuesMigrationsByType(ctx context.Context, gitServiceType api.GitSer
 			"original_author":    "",
 			"original_author_id": 0,
 		})
-	return err
+	if err != nil {
+		return err
+	}
+	return setBulkResult(ctx, span, affected, "SELECT count(*) FROM issue WHERE original_author_id = ? AND repo_id IN (SELECT id FROM repository WHERE original_service_type = ?)", originalAuthorID, gitServiceType)
 }
 
 // UpdateReactionsMigrationsByType updates all migrated repositories' reactions from gitServiceType to replace originalAuthorID to posterID
-func UpdateReactionsMigrationsByType(ctx context.Context, gitServiceType api.GitServiceType, originalAuthorID string, userID int64) error {
-	_, err := db.GetEngine(ctx).Table("reaction").
+func UpdateReactionsMigrationsByType(ctx context.Context, gitServiceType api.GitServiceType, originalAuthorID string, userID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "remap_reaction_authors"),
+		attribute.String("git_service_type", gitServiceType.Name()),
+		attribute.Int64("user_id", userID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	affected, err := db.GetEngine(ctx).Table("reaction").
 		Where("original_author_id = ?", originalAuthorID).
 		And(migratedIssueCond(gitServiceType)).
 		Update(map[string]any{
@@ -718,7 +966,10 @@ func UpdateReactionsMigrationsByType(ctx context.Context, gitServiceType api.Git
 			"original_author":    "",
 			"original_author_id": 0,
 		})
-	return err
+	if err != nil {
+		return err
+	}
+	return setBulkResult(ctx, span, affected, "SELECT count(*) FROM reaction WHERE original_author_id = ? AND issue_id IN (SELECT issue.id FROM issue INNER JOIN repository ON issue.repo_id = repository.id WHERE repository.original_service_type = ?)", originalAuthorID, gitServiceType)
 }
 
 func GetOrphanedIssueRepoIDs(ctx context.Context) ([]int64, error) {

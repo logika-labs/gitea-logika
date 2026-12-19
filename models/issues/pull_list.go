@@ -17,6 +17,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -71,7 +73,17 @@ func GetUnmergedPullRequestsByHeadInfo(ctx context.Context, repoID int64, branch
 
 // CanMaintainerWriteToBranch check whether user is a maintainer and could write to the branch
 func CanMaintainerWriteToBranch(ctx context.Context, headPerm access_model.Permission, headBranch string, doer *user_model.User) bool {
+	ctx, span := tracer.Start(ctx, "pull_maintainer_write_check", trace.WithAttributes(
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Bool("actor_can_write_head", headPerm.CanWrite(unit.TypeCode)),
+		attribute.Int64("pull_head_repo_id", headPerm.GetFirstUnitRepoID()),
+	))
 	can, err := canMaintainerWriteToBranch(ctx, headPerm, headBranch, doer)
+	outcome := "refused"
+	if can {
+		outcome = "allowed"
+	}
+	defer func() { endSpan(span, err, outcome) }()
 	if err != nil {
 		log.Error("CanMaintainerWriteToBranch: %v", err)
 		return false
@@ -80,6 +92,7 @@ func CanMaintainerWriteToBranch(ctx context.Context, headPerm access_model.Permi
 }
 
 func canMaintainerWriteToBranch(ctx context.Context, headPerm access_model.Permission, headBranch string, doer *user_model.User) (bool, error) {
+	span := trace.SpanFromContext(ctx)
 	if headPerm.CanWrite(unit.TypeCode) {
 		return true, nil
 	}
@@ -97,6 +110,7 @@ func canMaintainerWriteToBranch(ctx context.Context, headPerm access_model.Permi
 	if _, err := prs.LoadIssues(ctx); err != nil {
 		return false, err
 	}
+	span.SetAttributes(attribute.Int64("pulls_considered", int64(len(prs))))
 	for _, pr := range prs {
 		if !pr.AllowMaintainerEdit {
 			continue
@@ -129,6 +143,20 @@ func canMaintainerWriteToBranch(ctx context.Context, headPerm access_model.Permi
 			return false, err
 		}
 		if doerBasePerm.CanWrite(unit.TypeCode) {
+			var stored struct {
+				HeadRepoID          int64
+				HasMerged           bool
+				AllowMaintainerEdit bool
+			}
+			if _, err := db.GetEngine(ctx).Table("pull_request").Where("id = ?", pr.ID).Cols("head_repo_id", "has_merged", "allow_maintainer_edit").Get(&stored.HeadRepoID, &stored.HasMerged, &stored.AllowMaintainerEdit); err != nil {
+				return false, err
+			}
+			span.SetAttributes(
+				attribute.Int64("pull_id", pr.ID),
+				attribute.Int64("granting_pull_head_repo_id", stored.HeadRepoID),
+				attribute.Bool("granting_pull_merged", stored.HasMerged),
+				attribute.Bool("granting_pull_allows_maintainer_edit", stored.AllowMaintainerEdit),
+			)
 			return true, nil
 		}
 	}

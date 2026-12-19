@@ -23,6 +23,9 @@ import (
 	"gitea.dev/modules/translation"
 	"gitea.dev/modules/util"
 	sender_service "gitea.dev/services/mailer/sender"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const tplWorkflowRun templates.TplName = "mail/repo/actions/workflow_run"
@@ -66,6 +69,7 @@ func composeAndSendActionsWorkflowRunStatusEmail(ctx context.Context, repo *repo
 	}
 	for _, job := range jobs {
 		if !job.Status.IsDone() {
+			mailStatsFrom(ctx).outcome = "skipped_jobs_running"
 			log.Debug("composeAndSendActionsWorkflowRunStatusEmail: A job is not done. Will not compose and send actions email.")
 			return nil
 		}
@@ -144,19 +148,36 @@ func composeAndSendActionsWorkflowRunStatusEmail(ctx context.Context, repo *repo
 		msg.SetHeader(key, value)
 	}
 	msg.SetHeader("Message-ID", fmt.Sprintf("<%s/actions/runs/%d@%s>", repo.FullName(), run.Index, setting.AppDomain))
+	mailStatsFrom(ctx).queued([]*sender_service.Message{msg})
 	SendAsync(msg)
 
 	return nil
 }
 
-func MailActionsTrigger(ctx context.Context, recipient *user_model.User, repo *repo_model.Repository, run *actions_model.ActionRun) error {
+func MailActionsTrigger(ctx context.Context, recipient *user_model.User, repo *repo_model.Repository, run *actions_model.ActionRun) (err error) {
 	if setting.MailService == nil {
 		return nil
 	}
+	ctx, span := tracer.Start(ctx, "mail_compose", trace.WithAttributes(
+		attribute.String("mail_kind", "workflow_run"),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("user_id", recipient.ID),
+		attribute.String("mail_run_status", run.Status.String()),
+	))
+	stats := newMailStats()
+	stats.candidates = 1
+	ctx = context.WithValue(ctx, mailStatsKey{}, stats)
+	defer func() {
+		stats.finish(err)
+		stats.end(span)
+	}()
 	if !run.Status.IsDone() || run.Status.IsSkipped() {
+		stats.outcome = "skipped_run_not_done"
 		return nil
 	}
 	if !recipient.IsMailable() {
+		stats.outcome = "skipped_not_mailable"
+		stats.notMailable++
 		return nil
 	}
 
@@ -165,15 +186,21 @@ func MailActionsTrigger(ctx context.Context, recipient *user_model.User, repo *r
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.String("mail_actions_preference", notifyPref))
 	// "disabled" never sends
 	if notifyPref == user_model.SettingEmailNotificationGiteaActionsDisabled {
+		stats.outcome = "skipped_preference"
+		stats.preference++
 		return nil
 	}
 	// "failure-only" skips non-failure runs
 	if notifyPref != user_model.SettingEmailNotificationGiteaActionsAll && !run.Status.IsFailure() {
+		stats.outcome = "skipped_preference"
+		stats.preference++
 		return nil
 	}
 
 	log.Debug("MailActionsTrigger: Initiate email composition")
+	stats.accept(recipient.ID)
 	return composeAndSendActionsWorkflowRunStatusEmail(ctx, repo, run, recipient)
 }

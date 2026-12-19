@@ -17,6 +17,9 @@ import (
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // GarbageCollectLFSMetaObjectsOptions provides options for GarbageCollectLFSMetaObjects function
@@ -60,9 +63,25 @@ func GarbageCollectLFSMetaObjects(ctx context.Context, opts GarbageCollectLFSMet
 }
 
 // GarbageCollectLFSMetaObjectsForRepo garbage collects LFS objects for a specific repository
-func GarbageCollectLFSMetaObjectsForRepo(ctx context.Context, repo *repo_model.Repository, opts GarbageCollectLFSMetaObjectsOptions) error {
+func GarbageCollectLFSMetaObjectsForRepo(ctx context.Context, repo *repo_model.Repository, opts GarbageCollectLFSMetaObjectsOptions) (err error) {
 	opts.LogDetail("Checking %-v", repo)
-	total, orphaned, collected, deleted := int64(0), 0, 0, 0
+	total, orphaned, collected, deleted, storageFailures := int64(0), 0, 0, 0, 0
+	ctx, span := tracer.Start(ctx, "repo_lfs_gc", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Bool("auto_fix", opts.AutoFix),
+		attribute.Int64("lfs_check_limit", opts.NumberToCheckPerRepo),
+	))
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.Int64("lfs_objects_checked", total), attribute.Int("lfs_objects_orphaned", orphaned),
+			attribute.Int("lfs_objects_collected", collected), attribute.Int("lfs_files_deleted", deleted),
+			attribute.Int("storage_delete_failures", storageFailures),
+		)
+		span.End()
+	}()
 	defer func() {
 		if orphaned == 0 {
 			opts.LogDetail("Found %d total LFSMetaObjects in %-v", total, repo)
@@ -107,6 +126,8 @@ func GarbageCollectLFSMetaObjectsForRepo(ctx context.Context, repo *repo_model.R
 
 			if err := store.ObjectStorage.Delete(metaObject.RelativePath()); err != nil {
 				log.Error("Unable to remove lfs metaobject %s from store: %v", metaObject.Oid, err)
+				failSpan(span, err)
+				storageFailures++
 			}
 			deleted++
 			return nil

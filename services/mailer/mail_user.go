@@ -5,6 +5,7 @@ package mailer
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 
 	user_model "gitea.dev/models/user"
@@ -14,7 +15,20 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/translation"
 	sender_service "gitea.dev/services/mailer/sender"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+func startUserMail(kind string, u *user_model.User) (trace.Span, *mailStats) {
+	_, span := tracer.Start(context.Background(), "mail_compose", trace.WithAttributes(
+		attribute.String("mail_kind", kind),
+		attribute.Int64("user_id", u.ID),
+	))
+	stats := newMailStats()
+	stats.candidates = 1
+	return span, stats
+}
 
 const (
 	mailAuthActivate       templates.TplName = "mail/user/auth/activate"
@@ -25,6 +39,12 @@ const (
 
 // sendUserMail sends a mail to the user
 func sendUserMail(language string, u *user_model.User, tpl templates.TplName, code, subject, info string) {
+	span, stats := startUserMail(string(tpl), u)
+	var err error
+	defer func() {
+		stats.finish(err)
+		stats.end(span)
+	}()
 	locale := translation.NewLocale(language)
 	data := map[string]any{
 		"locale":            locale,
@@ -37,7 +57,7 @@ func sendUserMail(language string, u *user_model.User, tpl templates.TplName, co
 
 	var content bytes.Buffer
 
-	if err := LoadedTemplates().BodyTemplates.ExecuteTemplate(&content, string(tpl), data); err != nil {
+	if err = LoadedTemplates().BodyTemplates.ExecuteTemplate(&content, string(tpl), data); err != nil {
 		log.Error("Template: %v", err)
 		return
 	}
@@ -45,6 +65,8 @@ func sendUserMail(language string, u *user_model.User, tpl templates.TplName, co
 	msg := sender_service.NewMessage(u.EmailTo(), subject, content.String())
 	msg.Info = fmt.Sprintf("UID: %d, %s", u.ID, info)
 
+	stats.accept(u.ID)
+	stats.queued([]*sender_service.Message{msg})
 	SendAsync(msg)
 }
 
@@ -75,6 +97,12 @@ func SendActivateEmailMail(u *user_model.User, email string) {
 		// No mail service configured
 		return
 	}
+	span, stats := startUserMail(string(mailAuthActivateEmail), u)
+	var err error
+	defer func() {
+		stats.finish(err)
+		stats.end(span)
+	}()
 	locale := translation.NewLocale(u.Language)
 	opts := &user_model.TimeLimitCodeOptions{Purpose: user_model.TimeLimitCodeActivateEmail, NewEmail: email}
 	data := map[string]any{
@@ -88,7 +116,7 @@ func SendActivateEmailMail(u *user_model.User, email string) {
 
 	var content bytes.Buffer
 
-	if err := LoadedTemplates().BodyTemplates.ExecuteTemplate(&content, string(mailAuthActivateEmail), data); err != nil {
+	if err = LoadedTemplates().BodyTemplates.ExecuteTemplate(&content, string(mailAuthActivateEmail), data); err != nil {
 		log.Error("Template: %v", err)
 		return
 	}
@@ -96,12 +124,25 @@ func SendActivateEmailMail(u *user_model.User, email string) {
 	msg := sender_service.NewMessage(email, locale.TrString("mail.activate_email"), content.String())
 	msg.Info = fmt.Sprintf("UID: %d, activate email", u.ID)
 
+	stats.accept(u.ID)
+	stats.queued([]*sender_service.Message{msg})
 	SendAsync(msg)
 }
 
 // SendRegisterNotifyMail triggers a notify e-mail by admin created a account.
 func SendRegisterNotifyMail(u *user_model.User) {
-	if setting.MailService == nil || !u.IsMailable() {
+	if setting.MailService == nil {
+		return
+	}
+	span, stats := startUserMail(string(mailAuthRegisterNotify), u)
+	var err error
+	defer func() {
+		stats.finish(err)
+		stats.end(span)
+	}()
+	if !u.IsMailable() {
+		stats.notMailable++
+		stats.outcome = "skipped_not_mailable"
 		return
 	}
 	locale := translation.NewLocale(u.Language)
@@ -115,7 +156,7 @@ func SendRegisterNotifyMail(u *user_model.User) {
 
 	var content bytes.Buffer
 
-	if err := LoadedTemplates().BodyTemplates.ExecuteTemplate(&content, string(mailAuthRegisterNotify), data); err != nil {
+	if err = LoadedTemplates().BodyTemplates.ExecuteTemplate(&content, string(mailAuthRegisterNotify), data); err != nil {
 		log.Error("Template: %v", err)
 		return
 	}
@@ -123,5 +164,7 @@ func SendRegisterNotifyMail(u *user_model.User) {
 	msg := sender_service.NewMessage(u.EmailTo(), locale.TrString("mail.register_notify", setting.AppName), content.String())
 	msg.Info = fmt.Sprintf("UID: %d, registration notify", u.ID)
 
+	stats.accept(u.ID)
+	stats.queued([]*sender_service.Message{msg})
 	SendAsync(msg)
 }

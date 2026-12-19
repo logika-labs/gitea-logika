@@ -13,7 +13,15 @@ import (
 	"gitea.dev/modules/reqctx"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/web/middleware"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/audit")
 
 // RecordParams describes an audit event. Callers (or domain-specific helpers)
 // supply metadata; the message is rendered from the action's template.
@@ -135,9 +143,36 @@ func writeEvent(ctx context.Context, params RecordParams) {
 
 	e := buildEvent(ctx, params)
 
-	if err := audit_model.InsertEvent(ctx, e); err != nil {
-		log.Error("Error writing audit event action=%s actor=%s scope=%s/%d to database: %v", e.Action, e.ActorName, e.ScopeType, e.ScopeID, err)
+	var signedInActorID, contextImpersonatorID int64
+	if data := middleware.GetContextData(ctx); data != nil {
+		if signed, ok := data[middleware.ContextDataKeySignedUser].(*user_model.User); ok && signed != nil {
+			signedInActorID = signed.ID
+		}
 	}
+	if impersonator := ImpersonatorFromContext(ctx); impersonator != nil {
+		contextImpersonatorID = impersonator.ID
+	}
+	ctx, span := tracer.Start(ctx, "audit_record", trace.WithAttributes(
+		attribute.String("audit_action", string(e.Action)),
+		attribute.Int64("audit_actor_id", e.ActorID),
+		attribute.Int64("audit_impersonator_id", e.ImpersonatorID),
+		attribute.Bool("audit_has_credential", e.ActorCredential != ""),
+		attribute.String("audit_scope_type", string(e.ScopeType)),
+		attribute.Int64("audit_scope_id", e.ScopeID),
+		attribute.String("audit_origin", string(e.Origin)),
+		attribute.Int64("signed_in_actor_id", signedInActorID),
+		attribute.Int64("context_impersonator_id", contextImpersonatorID),
+	))
+	outcome := "written"
+	err := audit_model.InsertEvent(ctx, e)
+	if err != nil {
+		log.Error("Error writing audit event action=%s actor=%s scope=%s/%d to database: %v", e.Action, e.ActorName, e.ScopeType, e.ScopeID, err)
+		outcome = "failed"
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.SetAttributes(attribute.String("outcome", outcome))
+	span.End()
 }
 
 func FindEvents(ctx context.Context, opts *audit_model.EventSearchOptions) ([]*audit_model.Event, int64, error) {

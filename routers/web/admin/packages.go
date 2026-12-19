@@ -4,6 +4,7 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -12,9 +13,12 @@ import (
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
 	packages_cleanup_service "gitea.dev/services/packages/cleanup"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -80,27 +84,47 @@ func Packages(ctx *context.Context) {
 
 // DeletePackageVersion deletes a package version
 func DeletePackageVersion(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "delete_package_version"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
+	op.SetWebAttrs(attribute.Int64("package_version_id", ctx.FormInt64("id")))
 	pv, err := packages_model.GetVersionByID(ctx, ctx.FormInt64("id"))
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetRepositoryByID", err)
 		return
 	}
 
 	if err := packages_service.RemovePackageVersion(ctx, ctx.Doer, pv); err != nil {
+		op.Fail(err)
 		ctx.ServerError("RemovePackageVersion", err)
 		return
 	}
 
+	_, errAfter := packages_model.GetVersionByID(ctx, pv.ID)
+	op.SetWebAttrs(attribute.Bool("package_version_exists_after", !errors.Is(errAfter, packages_model.ErrPackageNotExist)))
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("packages.settings.delete.version.success"))
 	ctx.JSONRedirect("")
 }
 
 func CleanupExpiredData(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_write",
+		attribute.String("admin_action", "cleanup_packages"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	if err := packages_cleanup_service.CleanupExpiredData(ctx, time.Duration(0)); err != nil {
+		op.Fail(err)
 		ctx.ServerError("CleanupExpiredData", err)
 		return
 	}
 
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("admin.packages.cleanup.success"))
 	ctx.Redirect(setting.AppSubURL + "/-/admin/packages")
 }

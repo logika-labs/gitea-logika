@@ -90,6 +90,9 @@ func RequestContextHandler() func(h http.Handler) http.Handler {
 				span.SetAttributeString(gtprof.TraceAttrHTTPRoute, chiCtx.RoutePattern())
 				span.End()
 				status := respWriter.WrittenStatus()
+				if status == 0 {
+					status = http.StatusOK // net/http answers 200 for a handler that writes nothing
+				}
 				otelSpan.SetAttributes(
 					attribute.String("http_route", chiCtx.RoutePattern()),
 					attribute.Int64("http_status", int64(status)),

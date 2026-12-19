@@ -9,6 +9,9 @@ import (
 	packages_model "gitea.dev/models/packages"
 	"gitea.dev/modules/optional"
 	terraform_module "gitea.dev/modules/packages/terraform"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // IsLocked is a helper function to check if the terraform state is locked
@@ -22,6 +25,7 @@ func IsLocked(ctx context.Context, pkg *packages_model.Package) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("terraform_lock_read", true), attribute.Bool("terraform_state_locked", lock.IsLocked()))
 	return lock.IsLocked(), nil
 }
 
@@ -37,8 +41,7 @@ func IsLatest(ctx context.Context, pd *packages_model.PackageDescriptor) (bool, 
 	if err != nil {
 		return false, err
 	}
-	if len(latestPvs) > 0 && latestPvs[0].ID == pd.Version.ID {
-		return true, nil
-	}
-	return false, nil
+	isLatest := len(latestPvs) > 0 && latestPvs[0].ID == pd.Version.ID
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("terraform_latest_read", true), attribute.Bool("terraform_version_is_latest", isLatest))
+	return isLatest, nil
 }

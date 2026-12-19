@@ -26,6 +26,7 @@ import (
 	packages_service "gitea.dev/services/packages"
 
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/Registry.md#35-api-versioning
@@ -101,6 +102,7 @@ func CheckAcceptMediaType(requiredAcceptHeader string) func(ctx *context.Context
 
 // https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/PackageRegistryUsage.md#registry-authentication
 func CheckAuthenticate(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeSwift).End()
 	if ctx.Doer == nil {
 		apiError(ctx, http.StatusUnauthorized, nil)
 		return
@@ -123,6 +125,7 @@ type EnumeratePackageVersionsResponse struct {
 
 // https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/Registry.md#41-list-package-releases
 func EnumeratePackageVersions(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeSwift).End()
 	packageScope := ctx.PathParam("scope")
 	packageName := ctx.PathParam("name")
 
@@ -180,6 +183,7 @@ type PackageVersionMetadataResponse struct {
 
 // https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/Registry.md#endpoint-2
 func PackageVersionMetadata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeSwift).End()
 	id := buildPackageID(ctx.PathParam("scope"), ctx.PathParam("name"))
 
 	pv, err := packages_model.GetVersionByNameAndVersion(ctx, ctx.Package.Owner.ID, packages_model.TypeSwift, id, ctx.PathParam("version"))
@@ -252,6 +256,7 @@ func PackageVersionMetadata(ctx *context.Context) {
 
 // https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/Registry.md#43-fetch-manifest-for-a-package-release
 func DownloadManifest(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeSwift).End()
 	packageScope := ctx.PathParam("scope")
 	packageName := ctx.PathParam("name")
 	packageVersion := ctx.PathParam("version")
@@ -321,6 +326,7 @@ func formFileOptionalReadCloser(ctx *context.Context, formKey string) (io.ReadCl
 
 // UploadPackageFile refers to https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/Registry.md#endpoint-6
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeSwift).End()
 	packageScope := ctx.PathParam("scope")
 	packageName := ctx.PathParam("name")
 	packageVersion := ctx.PathParam("version")
@@ -345,6 +351,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	mr, err := formFileOptionalReadCloser(ctx, "metadata")
 	if err != nil {
@@ -422,6 +429,7 @@ func UploadPackageFile(ctx *context.Context) {
 
 // https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/Registry.md#endpoint-4
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeSwift).End()
 	pv, err := packages_model.GetVersionByNameAndVersion(ctx, ctx.Package.Owner.ID, packages_model.TypeSwift, buildPackageID(ctx.PathParam("scope"), ctx.PathParam("name")), ctx.PathParam("version"))
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
@@ -463,6 +471,7 @@ type LookupPackageIdentifiersResponse struct {
 
 // https://github.com/swiftlang/swift-package-manager/blob/main/Documentation/PackageRegistry/Registry.md#endpoint-5
 func LookupPackageIdentifiers(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeSwift).End()
 	url := ctx.FormTrim("url")
 	if url == "" {
 		apiError(ctx, http.StatusBadRequest, nil)

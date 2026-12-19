@@ -13,6 +13,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -38,7 +40,25 @@ func init() {
 }
 
 // SaveIssueContentHistory save history
-func SaveIssueContentHistory(ctx context.Context, posterID, issueID, commentID int64, editTime timeutil.TimeStamp, contentText string, isFirstCreated bool) error {
+func SaveIssueContentHistory(ctx context.Context, posterID, issueID, commentID int64, editTime timeutil.TimeStamp, contentText string, isFirstCreated bool) (err error) {
+	ctx, span := tracer.Start(ctx, "content_history_save", trace.WithAttributes(
+		attribute.Int64("issue_id", issueID),
+		attribute.Int64("comment_id", commentID),
+		attribute.Int64("actor_id", posterID),
+		attribute.Bool("content_history_first", isFirstCreated),
+		attribute.Int64("content_history_limit", 20),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	defer func() {
+		if err != nil {
+			return
+		}
+		var revisions int64
+		if revisions, err = countRows(ctx, "issue_content_history", "issue_id = ? AND comment_id = ?", issueID, commentID); err == nil {
+			span.SetAttributes(attribute.Int64("content_history_revisions_after", revisions))
+		}
+	}()
 	ch := &ContentHistory{
 		PosterID:       posterID,
 		IssueID:        issueID,
@@ -180,7 +200,10 @@ func HasIssueContentHistory(dbCtx context.Context, issueID, commentID int64) (bo
 }
 
 // SoftDeleteIssueContentHistory soft delete
-func SoftDeleteIssueContentHistory(dbCtx context.Context, historyID int64) error {
+func SoftDeleteIssueContentHistory(dbCtx context.Context, historyID int64) (err error) {
+	dbCtx, span := tracer.Start(dbCtx, "content_history_soft_delete", trace.WithAttributes(attribute.Int64("content_history_id", historyID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 	if _, err := db.GetEngine(dbCtx).ID(historyID).Cols("is_deleted", "content_text").Update(&ContentHistory{
 		IsDeleted:   true,
 		ContentText: "",
@@ -188,6 +211,14 @@ func SoftDeleteIssueContentHistory(dbCtx context.Context, historyID int64) error
 		log.Error("failed to soft delete issue content history. err=%v", err)
 		return err
 	}
+	var stored struct {
+		IsDeleted   bool
+		ContentText string
+	}
+	if _, err = db.GetEngine(dbCtx).Table("issue_content_history").Where("id = ?", historyID).Cols("is_deleted", "content_text").Get(&stored); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Bool("content_history_deleted_after", stored.IsDeleted), attribute.Int64("content_history_text_length_after", int64(len(stored.ContentText))))
 	return nil
 }
 

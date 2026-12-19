@@ -13,6 +13,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -123,12 +125,29 @@ func HasUserStopwatch(ctx context.Context, userID int64) (exists bool, sw *Stopw
 
 // FinishIssueStopwatch if stopwatch exists, then finish it.
 func FinishIssueStopwatch(ctx context.Context, user *user_model.User, issue *Issue) (ok bool, err error) {
+	ctx, span := tracer.Start(ctx, "stopwatch_change", trace.WithAttributes(
+		attribute.String("stopwatch_change_mode", "finish"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", actorID(user)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setTrackedState(ctx, span, user.ID, issue.ID, false); err != nil {
+		return false, err
+	}
+	defer func() {
+		if err == nil {
+			err = setTrackedState(ctx, span, user.ID, issue.ID, true)
+		}
+	}()
 	sw, exists, err := getStopwatch(ctx, user.ID, issue.ID)
 	if err != nil {
 		return false, err
 	} else if !exists {
+		outcome = "skipped_not_running"
 		return false, nil
 	}
+	span.SetAttributes(attribute.Int64("tracked_seconds_added", time.Now().Unix()-int64(sw.CreatedUnix)))
 	if err = finishIssueStopwatch(ctx, user, issue, sw); err != nil {
 		return false, err
 	}
@@ -170,6 +189,21 @@ func finishIssueStopwatch(ctx context.Context, user *user_model.User, issue *Iss
 // CreateIssueStopwatch creates a stopwatch if the issue doesn't have the user's stopwatch.
 // It also stops any other stopwatch that might be running for the user.
 func CreateIssueStopwatch(ctx context.Context, user *user_model.User, issue *Issue) (ok bool, err error) {
+	ctx, span := tracer.Start(ctx, "stopwatch_change", trace.WithAttributes(
+		attribute.String("stopwatch_change_mode", "start"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", actorID(user)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setTrackedState(ctx, span, user.ID, issue.ID, false); err != nil {
+		return false, err
+	}
+	defer func() {
+		if err == nil {
+			err = setTrackedState(ctx, span, user.ID, issue.ID, true)
+		}
+	}()
 	{ // if another issue's stopwatch is running: stop it; if this issue has a stopwatch: return an error.
 		exists, otherStopWatch, otherIssue, err := HasUserStopwatch(ctx, user.ID)
 		if err != nil {
@@ -178,8 +212,10 @@ func CreateIssueStopwatch(ctx context.Context, user *user_model.User, issue *Iss
 		if exists {
 			if otherStopWatch.IssueID == issue.ID {
 				// don't allow starting stopwatch for the same issue
+				outcome = "skipped_already_running"
 				return false, nil
 			}
+			span.SetAttributes(attribute.Int64("stopwatch_other_issue_stopped", otherIssue.ID))
 			// stop the other issue's stopwatch
 			if err = finishIssueStopwatch(ctx, user, otherIssue, otherStopWatch); err != nil {
 				return false, err
@@ -206,12 +242,28 @@ func CreateIssueStopwatch(ctx context.Context, user *user_model.User, issue *Iss
 
 // CancelStopwatch removes the given stopwatch and logs it into issue's timeline.
 func CancelStopwatch(ctx context.Context, user *user_model.User, issue *Issue) (ok bool, err error) {
-	err = db.WithTx(ctx, func(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "stopwatch_change", trace.WithAttributes(
+		attribute.String("stopwatch_change_mode", "cancel"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", actorID(user)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	err = db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setTrackedState(ctx, span, user.ID, issue.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setTrackedState(ctx, span, user.ID, issue.ID, true)
+			}
+		}()
 		e := db.GetEngine(ctx)
 		sw, exists, err := getStopwatch(ctx, user.ID, issue.ID)
 		if err != nil {
 			return err
 		} else if !exists {
+			outcome = "skipped_not_running"
 			return nil
 		}
 
@@ -237,11 +289,24 @@ func CancelStopwatch(ctx context.Context, user *user_model.User, issue *Issue) (
 
 // RemoveStopwatchesByRepoID removes all stopwatches for a user in a specific repository
 // this function should be called before removing all the issues of the repository
-func RemoveStopwatchesByRepoID(ctx context.Context, userID, repoID int64) error {
-	_, err := db.GetEngine(ctx).
+func RemoveStopwatchesByRepoID(ctx context.Context, userID, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_user_issue_state_remove", trace.WithAttributes(
+		attribute.String("issue_state_kind", "stopwatch"),
+		attribute.Int64("user_id", userID),
+		attribute.Int64("repo_id", repoID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	deleted, err := db.GetEngine(ctx).
 		Where("`stopwatch`.user_id = ?", userID).
 		And(builder.In("`stopwatch`.issue_id",
 			builder.Select("id").From("issue").Where(builder.Eq{"repo_id": repoID}))).
 		Delete(new(Stopwatch))
+	if err != nil {
+		return err
+	}
+	left, err := countRows(ctx, "stopwatch", "user_id = ? AND issue_id IN (SELECT id FROM issue WHERE repo_id = ?)", userID, repoID)
+	span.SetAttributes(attribute.Int64("issue_state_rows_deleted", deleted), attribute.Int64("issue_state_rows_left", left))
 	return err
 }

@@ -6,6 +6,8 @@ package proxyprotocol
 import (
 	"bufio"
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -15,7 +17,14 @@ import (
 	"time"
 
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/proxyprotocol")
 
 var (
 	// v1Prefix is the string we look for at the start of a connection
@@ -37,6 +46,8 @@ type Conn struct {
 	once               sync.Once
 	proxyHeaderTimeout time.Duration
 	acceptUnknown      bool
+	headerVersion      string // "v1" or "v2" once its prefix is seen
+	headerFamily       string // what the header claims: tcp4, tcp6, udp4, udp6, unix, unknown or local
 }
 
 // NewConn is used to wrap a net.Conn speaking the proxy protocol into
@@ -165,11 +176,27 @@ func (p *Conn) SetWriteDeadline(t time.Time) error {
 // readProxyHeaderOnce will ensure that the proxy header has been read
 func (p *Conn) readProxyHeaderOnce() (err error) {
 	p.once.Do(func() {
+		_, span := tracer.Start(context.Background(), "proxy_protocol_header", trace.WithAttributes(
+			attribute.Bool("proxy_protocol_accept_unknown", p.acceptUnknown),
+		))
 		if err = p.readProxyHeader(); err != nil && err != io.EOF {
 			log.Error("Failed to read proxy prefix: %v", err)
 			p.Close()
 			p.bufReader = bufio.NewReader(p.conn)
 		}
+		outcome := "accepted"
+		switch {
+		case err == io.EOF:
+			outcome = "closed_before_header"
+		case err != nil:
+			outcome = "refused" // a peer that sent no valid header: a misconfigured proxy or a direct client
+		}
+		span.SetAttributes(
+			attribute.String("proxy_protocol_version", cmp.Or(p.headerVersion, "none")),
+			attribute.String("proxy_protocol_family", p.headerFamily),
+			attribute.String("outcome", outcome),
+		)
+		span.End()
 	})
 	return err
 }
@@ -189,6 +216,7 @@ func (p *Conn) readProxyHeader() error {
 	}
 
 	if bytes.Equal(inp, v1Prefix) {
+		p.headerVersion = "v1"
 		return p.readV1ProxyHeader()
 	}
 
@@ -197,6 +225,7 @@ func (p *Conn) readProxyHeader() error {
 		return err
 	}
 	if bytes.Equal(inp, v2Prefix) {
+		p.headerVersion = "v2"
 		return p.readV2ProxyHeader()
 	}
 
@@ -245,6 +274,7 @@ func (p *Conn) readV2ProxyHeader() error {
 	// The lowest four bits represents the command :
 	switch version & 0xf {
 	case 0x0:
+		p.headerFamily = "local"
 		// - \x0 : LOCAL : the connection was established on purpose by the proxy
 		//   without being relayed. The connection endpoints are the sender and the
 		//   receiver. Such connections exist when the proxy sends health-checks to the
@@ -314,6 +344,7 @@ func (p *Conn) readV2ProxyHeader() error {
 	//     protocol and must be rejected as invalid by receivers.
 
 	if familyByte>>4 == 0x0 || familyByte&0xf == 0x0 {
+		p.headerFamily = "unknown"
 		//   - hi 0x0 : AF_UNSPEC : the connection is forwarded for an unknown address type
 		// or
 		//   - lo 0x0 : UNSPEC : the connection is forwarded for an unspecified protocol
@@ -334,6 +365,7 @@ func (p *Conn) readV2ProxyHeader() error {
 
 	// Handle AF_UNIX addresses
 	if familyByte>>4 == 0x3 {
+		p.headerFamily = "unix"
 		//   - \x31 : UNIX stream : the forwarded connection uses SOCK_STREAM over the
 		//     AF_UNIX protocol family. Address length is 2*108 = 216 bytes.
 		//   - \x32 : UNIX datagram : the forwarded connection uses SOCK_DGRAM over the
@@ -409,6 +441,8 @@ func (p *Conn) readV2ProxyHeader() error {
 		return err
 	}
 
+	p.headerFamily = util.Iif(familyByte>>4 == 0x1, "4", "6")
+	p.headerFamily = util.Iif(familyByte&0xf == 1, "tcp", "udp") + p.headerFamily
 	if familyByte&0xf == 1 {
 		p.remoteAddr = &net.TCPAddr{
 			IP:   remoteIP,
@@ -456,6 +490,7 @@ func (p *Conn) readV1ProxyHeader() error {
 	// Verify the type is known
 	switch parts[1] {
 	case "UNKNOWN":
+		p.headerFamily = "unknown"
 		if !p.acceptUnknown || len(parts) != 2 {
 			p.conn.Close()
 			return &ErrBadHeader{[]byte(header)}
@@ -464,7 +499,9 @@ func (p *Conn) readV1ProxyHeader() error {
 		p.localAddr = p.conn.RemoteAddr()
 		return nil
 	case "TCP4":
+		p.headerFamily = "tcp4"
 	case "TCP6":
+		p.headerFamily = "tcp6"
 	default:
 		p.conn.Close()
 		return &ErrBadAddressType{parts[1]}

@@ -10,6 +10,9 @@ import (
 
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/session"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // UserAssignmentWeb returns a middleware to handle context-user assignment for web routes
@@ -37,6 +40,20 @@ func UserAssignmentAPI() func(ctx *APIContext) {
 
 func userAssignment(ctx *Base, doer *user_model.User, errCb func(int, string)) (contextUser *user_model.User) {
 	username := ctx.PathParam("username")
+	_, span := tracer.Start(ctx, "user_assignment", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.Int("user_name_length", len(username)))...))
+	outcome := "failed"
+	defer func() {
+		if contextUser != nil {
+			outcome = "assigned"
+			span.SetAttributes(
+				attribute.Int64("user_id", contextUser.ID),
+				attribute.Int("user_found_name_length", len(contextUser.LowerName)),
+				attribute.Bool("user_name_matches_path", strings.EqualFold(contextUser.LowerName, username)),
+			)
+		}
+		endSpanByStatus(span, ctx, outcome)
+	}()
 
 	if doer != nil && strings.EqualFold(doer.LowerName, username) {
 		contextUser = doer
@@ -46,13 +63,18 @@ func userAssignment(ctx *Base, doer *user_model.User, errCb func(int, string)) (
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
 				if redirectUserID, err := user_model.LookupUserRedirect(ctx, username); err == nil {
+					outcome = "redirected"
+					span.SetAttributes(attribute.Int64("redirect_user_id", redirectUserID))
 					RedirectToUser(ctx, doer, username, redirectUserID)
 				} else if user_model.IsErrUserRedirectNotExist(err) {
+					outcome = "not_found"
 					errCb(http.StatusNotFound, err.Error())
 				} else {
+					span.RecordError(err)
 					errCb(http.StatusInternalServerError, fmt.Sprintf("LookupUserRedirect: %v", err))
 				}
 			} else {
+				span.RecordError(err)
 				errCb(http.StatusInternalServerError, fmt.Sprintf("GetUserByName: %v", err))
 			}
 		}

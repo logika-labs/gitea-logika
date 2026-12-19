@@ -23,6 +23,7 @@ import (
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -38,6 +39,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 
 // Index generates the Helm charts index
 func Index(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeHelm).End()
 	pvs, _, err := packages_model.SearchVersions(ctx, &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages_model.TypeHelm,
@@ -97,6 +99,7 @@ func Index(ctx *context.Context) {
 
 // DownloadPackageFile serves the content of a package
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeHelm).End()
 	filename := ctx.PathParam("filename")
 
 	pvs, _, err := packages_model.SearchVersions(ctx, &packages_model.PackageSearchOptions{
@@ -113,6 +116,7 @@ func DownloadPackageFile(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogPackageLookup(ctx, ctx.Package.Owner.ID, 0, ctx.PathParam("package"), filename, len(pvs))
 	if len(pvs) != 1 {
 		apiError(ctx, http.StatusNotFound, nil)
 		return
@@ -140,6 +144,7 @@ func DownloadPackageFile(ctx *context.Context) {
 
 // UploadPackage creates a new package
 func UploadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeHelm).End()
 	upload, needToClose, err := ctx.UploadStream()
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -155,6 +160,7 @@ func UploadPackage(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	metadata, err := helm_module.ParseChartArchive(buf)
 	if err != nil {
@@ -211,6 +217,7 @@ func UploadPackage(ctx *context.Context) {
 
 // UploadProvenanceFile uploads and attaches the provenance file to existing helm chart
 func UploadProvenanceFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeHelm).End()
 	upload, needToClose, err := ctx.UploadStream()
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -226,6 +233,7 @@ func UploadProvenanceFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	metadata, err := helm_module.ParseProvenanceFile(buf)
 	if err != nil {

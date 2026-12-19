@@ -21,6 +21,9 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/translation"
 	sender_service "gitea.dev/services/mailer/sender"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const tplNewReleaseMail templates.TplName = "mail/repo/release"
@@ -35,51 +38,79 @@ func MailNewRelease(ctx context.Context, rel *repo_model.Release) {
 		// No mail service configured
 		return
 	}
+	ctx, span := tracer.Start(ctx, "mail_compose", trace.WithAttributes(
+		attribute.String("mail_kind", "release"),
+		attribute.Int64("repo_id", rel.RepoID),
+		attribute.Int64("actor_id", rel.PublisherID),
+		attribute.Bool("mail_doer_forced", false),
+	))
+	stats := newMailStats()
+	stats.doerID = rel.PublisherID
+	var err error
+	defer func() {
+		stats.finish(err)
+		span.SetAttributes(attribute.Bool("mail_doer_mailed", stats.doerMailed))
+		stats.end(span)
+	}()
 
-	watcherIDList, err := repo_model.GetRepoWatchersIDs(ctx, rel.RepoID, repo_model.WatchReleases)
+	var watcherIDList []int64
+	watcherIDList, err = repo_model.GetRepoWatchersIDs(ctx, rel.RepoID, repo_model.WatchReleases)
 	if err != nil {
 		log.Error("GetRepoWatchersIDs(%d): %v", rel.RepoID, err)
 		return
 	}
 
-	customWatcherIDs, err := repo_model.GetRepoCustomWatchersIDs(ctx, rel.RepoID, repo_model.WatchReleases)
+	var customWatcherIDs []int64
+	customWatcherIDs, err = repo_model.GetRepoCustomWatchersIDs(ctx, rel.RepoID, repo_model.WatchReleases)
 	if err != nil {
 		log.Error("GetRepoCustomWatchersIDs(%d): %v", rel.RepoID, err)
 		return
 	}
 	customWatchers := container.SetOf(customWatcherIDs...)
 
-	recipients, err := user_model.GetMailableUsersByIDs(ctx, watcherIDList, len(customWatchers) > 0)
+	var recipients []*user_model.User
+	recipients, err = user_model.GetMailableUsersByIDs(ctx, watcherIDList, len(customWatchers) > 0)
 	if err != nil {
 		log.Error("user_model.GetMailableUsersByIDs: %v", err)
 		return
 	}
+	span.SetAttributes(attribute.Int64("mail_candidate_ids", int64(len(watcherIDList))))
+	stats.candidates = int64(len(recipients))
 
-	if err := rel.LoadRepo(ctx); err != nil {
+	if err = rel.LoadRepo(ctx); err != nil {
 		log.Error("rel.LoadRepo: %v", err)
 		return
 	}
 
 	// delete publisher, on-mention users without a custom watch or any users with no permission
 	recipients = slices.DeleteFunc(recipients, func(u *user_model.User) bool {
-		return u.ID == rel.PublisherID ||
-			u.EmailNotificationsPreference == user_model.EmailNotificationsOnMention && !customWatchers.Contains(u.ID) ||
-			!access_model.CheckRepoUnitUser(ctx, rel.Repo, u, unit.TypeReleases)
+		switch {
+		case u.ID == rel.PublisherID:
+			stats.doer++
+		case u.EmailNotificationsPreference == user_model.EmailNotificationsOnMention && !customWatchers.Contains(u.ID):
+			stats.preference++
+		case !access_model.CheckRepoUnitUser(ctx, rel.Repo, u, unit.TypeReleases):
+			stats.noAccess++
+		default:
+			return false
+		}
+		return true
 	})
 
 	langMap := make(map[string][]*user_model.User)
 	for _, user := range recipients {
 		if user.ID != rel.PublisherID {
+			stats.accept(user.ID)
 			langMap[user.Language] = append(langMap[user.Language], user)
 		}
 	}
 
 	for lang, tos := range langMap {
-		mailNewRelease(ctx, lang, tos, rel)
+		mailNewRelease(ctx, lang, tos, rel, stats)
 	}
 }
 
-func mailNewRelease(ctx context.Context, lang string, tos []*user_model.User, rel *repo_model.Release) {
+func mailNewRelease(ctx context.Context, lang string, tos []*user_model.User, rel *repo_model.Release, stats *mailStats) {
 	locale := translation.NewLocale(lang)
 
 	var err error
@@ -88,6 +119,7 @@ func mailNewRelease(ctx context.Context, lang string, tos []*user_model.User, re
 		rel.Note)
 	if err != nil {
 		log.Error("markdown.RenderString(%d): %v", rel.RepoID, err)
+		recordMailFallback(ctx, err)
 		return
 	}
 
@@ -104,6 +136,7 @@ func mailNewRelease(ctx context.Context, lang string, tos []*user_model.User, re
 
 	if err := LoadedTemplates().BodyTemplates.ExecuteTemplate(&mailBody, string(tplNewReleaseMail), mailMeta); err != nil {
 		log.Error("ExecuteTemplate [%s]: %v", string(tplNewReleaseMail)+"/body", err)
+		recordMailFallback(ctx, err)
 		return
 	}
 
@@ -117,5 +150,6 @@ func mailNewRelease(ctx context.Context, lang string, tos []*user_model.User, re
 		msgs = append(msgs, msg)
 	}
 
+	stats.queued(msgs)
 	SendAsync(msgs...)
 }

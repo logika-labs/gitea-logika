@@ -6,6 +6,7 @@ package shared
 import (
 	"math"
 	"net/http"
+	"slices"
 
 	audit_model "gitea.dev/models/audit"
 	"gitea.dev/models/db"
@@ -13,6 +14,7 @@ import (
 	access_model "gitea.dev/models/perm/access"
 	project_model "gitea.dev/models/project"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/optional"
@@ -25,6 +27,9 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	project_service "gitea.dev/services/projects"
+
+	"go.opentelemetry.io/otel/attribute"
+	"xorm.io/builder"
 )
 
 // projectScope identifies whose projects a route operates on. Exactly one of Repo /
@@ -39,9 +44,11 @@ type projectScope struct {
 // routes assign the org as the context user, so only the repository case is distinct.
 func projectScopeFromContext(ctx *context.APIContext) projectScope {
 	if ctx.Repo != nil && ctx.Repo.Repository != nil {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("route_scope_owner_id", 0), attribute.Int64("route_scope_repo_id", ctx.Repo.Repository.ID), attribute.Bool("route_scope_owner_is_org", false))
 		return projectScope{Type: project_model.TypeRepository, Repo: ctx.Repo.Repository}
 	}
 	owner := util.IfZero(ctx.ContextUser, ctx.Doer) // "/user/projects" acts on the authenticated user
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("route_scope_owner_id", owner.ID), attribute.Int64("route_scope_repo_id", 0), attribute.Bool("route_scope_owner_is_org", owner.IsOrganization()))
 	return projectScope{Type: util.Iif(owner.IsOrganization(), project_model.TypeOrganization, project_model.TypeIndividual), Owner: owner}
 }
 
@@ -87,6 +94,8 @@ func (s projectScope) findProject(ctx *context.APIContext) *project_model.Projec
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("project_id", project.ID), attribute.Int64("project_repo_id", project.RepoID), attribute.Int64("project_owner_id", project.OwnerID),
+		attribute.Int64("project_type", int64(project.Type)), attribute.Bool("project_closed_before", project.IsClosed))
 	s.attach(project)
 	return project
 }
@@ -98,6 +107,7 @@ func columnIn(ctx *context.APIContext, project *project_model.Project) *project_
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("column_id", column.ID), attribute.Int64("column_project_id", column.ProjectID), attribute.Bool("column_default_before", column.Default))
 	return column
 }
 
@@ -133,6 +143,7 @@ func (s projectScope) findIssue(ctx *context.APIContext) *issues_model.Issue {
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("issue_id", issue.ID), attribute.Int64("issue_repo_id", issue.RepoID), attribute.Bool("issue_is_pull", issue.IsPull))
 	if s.Repo == nil {
 		if err := issue.LoadRepo(ctx); err != nil {
 			ctx.APIErrorInternal(err)
@@ -143,6 +154,8 @@ func (s projectScope) findIssue(ctx *context.APIContext) *issues_model.Issue {
 			ctx.APIErrorInternal(err)
 			return nil
 		}
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("issue_repo_owner_id", issue.Repo.OwnerID), attribute.Bool("issue_repo_is_archived", issue.Repo.IsArchived),
+			attribute.Int64("unit_access_mode", int64(perm.UnitAccessMode(util.Iif(issue.IsPull, unit.TypePullRequests, unit.TypeIssues)))))
 		// hide the issue's existence rather than reporting it as forbidden
 		if !perm.CanReadIssuesOrPulls(issue.IsPull) {
 			ctx.APIErrorNotFound()
@@ -215,6 +228,8 @@ func ListProjects(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ProjectList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_shared_project_read", attribute.String("api_operation", "shared.ListProjects"))
+	defer span.End()
 
 	// swagger:operation GET /orgs/{org}/projects organization orgListProjects
 	// ---
@@ -304,11 +319,12 @@ func ListProjects(ctx *context.APIContext) {
 
 	scope := projectScopeFromContext(ctx)
 	listOptions := utils.GetListOptions(ctx)
+	isClosed := common.ParseIssueFilterStateIsClosed(ctx.FormTrim("state"))
 	projects, count, err := db.FindAndCount[project_model.Project](ctx, project_model.SearchOptions{
 		ListOptions: listOptions,
 		RepoID:      scope.repoID(),
 		OwnerID:     scope.ownerID(),
-		IsClosed:    common.ParseIssueFilterStateIsClosed(ctx.FormTrim("state")),
+		IsClosed:    isClosed,
 		Type:        scope.Type,
 		OrderBy:     db.SearchOrderByIDReverse, // unique, so pagination cannot repeat or skip rows
 	})
@@ -318,6 +334,23 @@ func ListProjects(ctx *context.APIContext) {
 	}
 
 	// attach first, else LoadOwner re-queries the owner this scope already holds, per project
+	otherScope, mismatched := 0, 0
+	for _, p := range projects {
+		if p.RepoID != scope.repoID() || p.OwnerID != scope.ownerID() || p.Type != scope.Type {
+			otherScope++
+		}
+		if isClosed.Has() && p.IsClosed != isClosed.Value() {
+			mismatched++
+		}
+	}
+	closedFilter := "all"
+	if isClosed.Has() {
+		closedFilter = util.Iif(isClosed.Value(), "closed", "open")
+	}
+	span.LogAPIAttrs(append(listAttrs(ctx, listOptions.PageSize, len(projects), count, otherScope, 0, mismatched),
+		attribute.String("list_state_filter", ctx.FormTrim("state")), attribute.String("list_closed_filter", closedFilter),
+		attribute.Int64("route_scope_owner_id", scope.ownerID()), attribute.Int64("route_scope_repo_id", scope.repoID()))...)
+
 	scope.attach(projects...)
 	if err := project_service.LoadIssueNumbersForProjects(ctx, projects, ctx.Doer); err != nil {
 		ctx.APIErrorInternal(err)
@@ -357,6 +390,8 @@ func GetProject(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Project"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_shared_project_read", attribute.String("api_operation", "shared.GetProject"))
+	defer span.End()
 
 	// swagger:operation GET /orgs/{org}/projects/{id} organization orgGetProject
 	// ---
@@ -442,6 +477,8 @@ func CreateProject(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_create_project")
+	defer span.End()
 
 	// swagger:operation POST /orgs/{org}/projects organization orgCreateProject
 	// ---
@@ -514,6 +551,7 @@ func CreateProject(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logStoredProject(ctx, span, project.ID)
 	audit.Record(ctx, audit_model.ProjectCreate, scope.auditScope(), "project", project.Title, "project_id", project.ID)
 
 	scope.attach(project)
@@ -558,6 +596,8 @@ func EditProject(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_edit_project")
+	defer span.End()
 
 	// swagger:operation PATCH /orgs/{org}/projects/{id} organization orgEditProject
 	// ---
@@ -646,10 +686,14 @@ func EditProject(ctx *context.APIContext) {
 			return
 		}
 	}
+	if opts.IsClosed.Has() {
+		span.LogAPIAttrs(attribute.Bool("project_closed_requested", opts.IsClosed.Value()))
+	}
 	if err := project_service.UpdateProject(ctx, project, opts); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logStoredProject(ctx, span, project.ID)
 	audit.Record(ctx, audit_model.ProjectUpdate, scope.auditScope(), "project", project.Title, "project_id", project.ID)
 
 	if err := project_service.LoadIssueNumbersForProject(ctx, project, ctx.Doer); err != nil {
@@ -687,6 +731,8 @@ func DeleteProject(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_delete_project")
+	defer span.End()
 
 	// swagger:operation DELETE /orgs/{org}/projects/{id} organization orgDeleteProject
 	// ---
@@ -734,6 +780,7 @@ func DeleteProject(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logStoredProject(ctx, span, project.ID)
 	audit.Record(ctx, audit_model.ProjectDelete, scope.auditScope(), "project", project.Title, "project_id", project.ID)
 	ctx.Status(http.StatusNoContent)
 }
@@ -774,6 +821,8 @@ func ListProjectColumns(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ProjectColumnList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_shared_project_read", attribute.String("api_operation", "shared.ListProjectColumns"))
+	defer span.End()
 
 	// swagger:operation GET /orgs/{org}/projects/{id}/columns organization orgListProjectColumns
 	// ---
@@ -848,6 +897,13 @@ func ListProjectColumns(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	otherProject := 0
+	for _, c := range columns {
+		if c.ProjectID != project.ID {
+			otherProject++
+		}
+	}
+	span.LogAPIAttrs(listAttrs(ctx, listOptions.PageSize, len(columns), total, otherProject, 0, 0)...)
 
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
@@ -894,6 +950,8 @@ func CreateProjectColumn(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_create_project_column")
+	defer span.End()
 
 	// swagger:operation POST /orgs/{org}/projects/{id}/columns organization orgCreateProjectColumn
 	// ---
@@ -972,6 +1030,7 @@ func CreateProjectColumn(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logStoredColumn(ctx, span, column.ID)
 	ctx.JSON(http.StatusCreated, convert.ToProjectColumn(ctx, column, ctx.Doer))
 }
 
@@ -1009,6 +1068,8 @@ func GetProjectColumn(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ProjectColumn"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_shared_project_read", attribute.String("api_operation", "shared.GetProjectColumn"))
+	defer span.End()
 
 	// swagger:operation GET /orgs/{org}/projects/{id}/columns/{column_id} organization orgGetProjectColumn
 	// ---
@@ -1116,6 +1177,8 @@ func EditProjectColumn(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_edit_project_column")
+	defer span.End()
 
 	// swagger:operation PATCH /orgs/{org}/projects/{id}/columns/{column_id} organization orgEditProjectColumn
 	// ---
@@ -1208,12 +1271,14 @@ func EditProjectColumn(ctx *context.APIContext) {
 			return
 		}
 		column.Sorting = int8(*form.Sorting)
+		span.LogAPIAttrs(attribute.Int("column_sorting_requested", *form.Sorting))
 	}
 
 	if err := project_model.UpdateColumn(ctx, column); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logStoredColumn(ctx, span, column.ID)
 	ctx.JSON(http.StatusOK, convert.ToProjectColumn(ctx, column, ctx.Doer))
 }
 
@@ -1256,6 +1321,8 @@ func DeleteProjectColumn(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_delete_project_column")
+	defer span.End()
 
 	// swagger:operation DELETE /orgs/{org}/projects/{id}/columns/{column_id} organization orgDeleteProjectColumn
 	// ---
@@ -1324,6 +1391,7 @@ func DeleteProjectColumn(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logStoredColumn(ctx, span, column.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -1364,6 +1432,8 @@ func SetDefaultProjectColumn(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_set_default_project_column")
+	defer span.End()
 
 	// swagger:operation POST /orgs/{org}/projects/{id}/columns/{column_id}/default organization orgSetDefaultProjectColumn
 	// ---
@@ -1428,6 +1498,12 @@ func SetDefaultProjectColumn(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logStoredColumn(ctx, span, column.ID)
+	if n, err := db.GetEngine(ctx).Where("project_id = ? AND `default` = ?", project.ID, true).Count(new(project_model.Column)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("project_default_columns_after", n))
+	}
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -1470,6 +1546,8 @@ func MoveProjectColumns(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_move_project_columns")
+	defer span.End()
 
 	// swagger:operation POST /orgs/{org}/projects/{id}/columns/move organization orgMoveProjectColumns
 	// ---
@@ -1542,6 +1620,7 @@ func MoveProjectColumns(ctx *context.APIContext) {
 		return
 	}
 	existingIDs := container.FilterSlice(columns, func(column *project_model.Column) (int64, bool) { return column.ID, true })
+	span.LogAPIAttrs(attribute.Int("columns_requested", len(form.ColumnIDs)), attribute.Int("project_columns_before", len(columns)))
 	if !util.SliceSortedEqual(form.ColumnIDs, existingIDs) {
 		ctx.APIError(http.StatusUnprocessableEntity, "column_ids must list every column of the project exactly once")
 		return
@@ -1554,6 +1633,17 @@ func MoveProjectColumns(ctx *context.APIContext) {
 	if err := project_model.MoveColumnsOnProject(ctx, project, sortedColumnIDs); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if after, err := project_model.GetColumns(ctx, project.ID, db.ListOptionsAll); err != nil {
+		span.Fail(err)
+	} else {
+		mismatched := 0
+		for _, c := range after {
+			if position := slices.Index(form.ColumnIDs, c.ID); position < 0 || int64(c.Sorting) != int64(position) {
+				mismatched++
+			}
+		}
+		span.LogAPIAttrs(attribute.Int("columns_sorting_mismatched_after", mismatched))
 	}
 	ctx.Status(http.StatusNoContent)
 }
@@ -1600,6 +1690,8 @@ func ListProjectColumnIssues(ctx *context.APIContext) {
 	//     "$ref": "#/responses/IssueList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_shared_project_read", attribute.String("api_operation", "shared.ListProjectColumnIssues"))
+	defer span.End()
 
 	// swagger:operation GET /orgs/{org}/projects/{id}/columns/{column_id}/issues organization orgListProjectColumnIssues
 	// ---
@@ -1682,6 +1774,7 @@ func ListProjectColumnIssues(ctx *context.APIContext) {
 		return
 	}
 	if len(issueIDs) == 0 {
+		span.LogAPIAttrs(listAttrs(ctx, 0, 0, 0, 0, 0, 0)...)
 		ctx.SetTotalCountHeader(0)
 		ctx.JSON(http.StatusOK, []*api.Issue{})
 		return
@@ -1718,6 +1811,20 @@ func ListProjectColumnIssues(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if _, err := issues_model.IssueList(issues).LoadRepositories(ctx); err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	notInColumn, private := 0, 0
+	for _, issue := range issues {
+		if !slices.Contains(issueIDs, issue.ID) {
+			notInColumn++
+		}
+		if issue.Repo != nil && issue.Repo.IsPrivate {
+			private++
+		}
+	}
+	span.LogAPIAttrs(listAttrs(ctx, listOptions.PageSize, len(issues), count, notInColumn, private, 0)...)
 
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
@@ -1769,6 +1876,8 @@ func AddIssueToProjectColumn(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_add_issue_to_project_column")
+	defer span.End()
 
 	// swagger:operation POST /orgs/{org}/projects/{id}/columns/{column_id}/issues/{issue_id} organization orgAddIssueToProjectColumn
 	// ---
@@ -1853,6 +1962,7 @@ func AddIssueToProjectColumn(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logIssueColumn(ctx, span, issue.ID, column.ProjectID)
 	ctx.Status(http.StatusCreated)
 }
 
@@ -1898,6 +2008,8 @@ func RemoveIssueFromProjectColumn(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_remove_issue_from_project_column")
+	defer span.End()
 
 	// swagger:operation DELETE /orgs/{org}/projects/{id}/columns/{column_id}/issues/{issue_id} organization orgRemoveIssueFromProjectColumn
 	// ---
@@ -1976,6 +2088,7 @@ func RemoveIssueFromProjectColumn(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logIssueColumn(ctx, span, issue.ID, column.ProjectID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -2023,6 +2136,8 @@ func MoveProjectIssue(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_shared_move_project_issue")
+	defer span.End()
 
 	// swagger:operation POST /orgs/{org}/projects/{id}/issues/{issue_id}/move organization orgMoveProjectIssue
 	// ---
@@ -2104,6 +2219,7 @@ func MoveProjectIssue(ctx *context.APIContext) {
 	}
 
 	form := web.GetForm[*api.MoveProjectIssueOption](ctx)
+	span.LogAPIAttrs(attribute.Int64("column_id", form.ColumnID))
 	column, err := project_model.GetColumnByIDAndProjectID(ctx, form.ColumnID, project.ID)
 	if err != nil {
 		if project_model.IsErrProjectColumnNotExist(err) {
@@ -2118,10 +2234,17 @@ func MoveProjectIssue(ctx *context.APIContext) {
 	if ctx.Written() {
 		return
 	}
+	if onProject, err := db.Exist[project_model.ProjectIssue](ctx, builder.Eq{"issue_id": issue.ID, "project_id": project.ID}); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("issue_on_project_before", onProject))
+	}
 
+	span.LogAPIAttrs(attribute.Int64("column_project_id", column.ProjectID))
 	if err := project_service.MoveIssueToColumn(ctx, ctx.Doer, issue, column, optional.FromPtr(form.Sorting)); err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logIssueColumn(ctx, span, issue.ID, column.ProjectID)
 	ctx.Status(http.StatusNoContent)
 }

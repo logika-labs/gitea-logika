@@ -13,6 +13,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListUnadoptedRepositories lists the unadopted repositories that match the provided names
@@ -40,6 +42,8 @@ func ListUnadoptedRepositories(ctx *context.APIContext) {
 	//     "$ref": "#/responses/StringSlice"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.ListUnadoptedRepositories"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 	if listOptions.Page == 0 {
@@ -50,6 +54,8 @@ func ListUnadoptedRepositories(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogListed(ctx, "admin.ListUnadoptedRepositories", listOptions, len(repoNames), int64(count),
+		attribute.Int64("list_keyword_length", int64(len(ctx.FormString("query")))))
 
 	ctx.SetTotalCountHeader(count)
 
@@ -81,18 +87,23 @@ func AdoptRepository(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_admin_adopt_repository")
+	defer span.End()
+
 	ownerName := ctx.PathParam("username")
 	repoName := ctx.PathParam("reponame")
 
 	ctxUser, err := user_model.GetUserByName(ctx, ownerName)
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			span.Outcome("refused_owner_not_found")
 			ctx.APIErrorNotFound()
 			return
 		}
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("user_id", ctxUser.ID))
 
 	// check not a repo
 	has, err := repo_model.IsRepositoryModelExist(ctx, ctxUser, repoName)
@@ -105,16 +116,25 @@ func AdoptRepository(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("repo_record_exists_before", has), attribute.Bool("repo_dir_exists_before", exist))
 	if has || !exist {
+		span.Outcome("refused_not_unadopted")
 		ctx.APIErrorNotFound()
 		return
 	}
-	if _, err := repo_service.AdoptRepository(ctx, ctx.Doer, ctxUser, repo_service.CreateRepoOptions{
+	adopted, err := repo_service.AdoptRepository(ctx, ctx.Doer, ctxUser, repo_service.CreateRepoOptions{
 		Name:      repoName,
 		IsPrivate: true,
-	}); err != nil {
+	})
+	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	stored, err := repo_model.GetRepositoryByID(ctx, adopted.ID)
+	if err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Int64("repo_id", stored.ID), attribute.Int64("repo_owner_id_after", stored.OwnerID), attribute.Bool("repo_is_private_after", stored.IsPrivate))
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -143,18 +163,23 @@ func DeleteUnadoptedRepository(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_admin_delete_unadopted_repository")
+	defer span.End()
+
 	ownerName := ctx.PathParam("username")
 	repoName := ctx.PathParam("reponame")
 
 	ctxUser, err := user_model.GetUserByName(ctx, ownerName)
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			span.Outcome("refused_owner_not_found")
 			ctx.APIErrorNotFound()
 			return
 		}
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("user_id", ctxUser.ID))
 
 	// check not a repo
 	has, err := repo_model.IsRepositoryModelExist(ctx, ctxUser, repoName)
@@ -167,7 +192,9 @@ func DeleteUnadoptedRepository(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("repo_record_exists_before", has), attribute.Bool("repo_dir_exists_before", exist))
 	if has || !exist {
+		span.Outcome("refused_not_unadopted")
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -175,6 +202,11 @@ func DeleteUnadoptedRepository(ctx *context.APIContext) {
 	if err := repo_service.DeleteUnadoptedRepository(ctx, ctx.Doer, ctxUser, repoName); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if existsAfter, err := git.IsRepositoryExist(ctx, gitrepo.CodeRepoByName(ctxUser.Name, repoName)); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("git_repo_exists_after", existsAfter))
 	}
 
 	ctx.Status(http.StatusNoContent)

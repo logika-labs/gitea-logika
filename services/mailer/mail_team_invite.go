@@ -17,15 +17,29 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/translation"
 	sender_service "gitea.dev/services/mailer/sender"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const tplTeamInviteMail templates.TplName = "mail/org/team_invite"
 
 // MailTeamInvite sends team invites
-func MailTeamInvite(ctx context.Context, inviter *user_model.User, team *org_model.Team, invite *org_model.TeamInvite) error {
+func MailTeamInvite(ctx context.Context, inviter *user_model.User, team *org_model.Team, invite *org_model.TeamInvite) (err error) {
 	if setting.MailService == nil {
 		return nil
 	}
+	_, span := tracer.Start(ctx, "mail_compose", trace.WithAttributes(
+		attribute.String("mail_kind", "team_invite"),
+		attribute.Int64("org_id", team.OrgID),
+		attribute.Int64("actor_id", inviter.ID),
+	))
+	stats := newMailStats()
+	stats.candidates = 1
+	defer func() {
+		stats.finish(err)
+		stats.end(span)
+	}()
 
 	org, err := user_model.GetUserByID(ctx, team.OrgID)
 	if err != nil {
@@ -39,6 +53,8 @@ func MailTeamInvite(ctx context.Context, inviter *user_model.User, team *org_mod
 	if err != nil && !user_model.IsErrUserNotExist(err) {
 		return err
 	} else if user != nil && user.ProhibitLogin {
+		stats.outcome = "refused_login_prohibited"
+		stats.notMailable++
 		return errors.New("login is prohibited for the invited user")
 	}
 
@@ -70,6 +86,8 @@ func MailTeamInvite(ctx context.Context, inviter *user_model.User, team *org_mod
 	msg := sender_service.NewMessage(invite.Email, subject, mailBody.String())
 	msg.Info = subject
 
+	stats.accept(0)
+	stats.queued([]*sender_service.Message{msg})
 	SendAsync(msg)
 
 	return nil

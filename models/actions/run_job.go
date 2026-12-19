@@ -20,6 +20,8 @@ import (
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -439,10 +441,36 @@ func CollectAllDescendantJobs(parent *ActionRunJob, allJobs []*ActionRunJob) []*
 	return out
 }
 
-func UpdateRunJob(ctx context.Context, job *ActionRunJob, cond builder.Cond, cols ...string) (int64, error) {
-	e := db.GetEngine(ctx)
+func UpdateRunJob(ctx context.Context, job *ActionRunJob, cond builder.Cond, cols ...string) (affected int64, err error) {
+	// xorm's Update writes only non-zero fields when cols is empty, so a zero job.Status
+	// with empty cols means status isn't actually being persisted — skip aggregation.
+	statusUpdated := slices.Contains(cols, "status") || (len(cols) == 0 && job.Status != 0)
 
-	sess := e.ID(job.ID)
+	ctx, span := tracer.Start(ctx, "actions_job_update", trace.WithAttributes(
+		attribute.Int64("job_id", job.ID),
+		attribute.Int64("repo_id", job.RepoID),
+		attribute.Bool("job_status_written", statusUpdated),
+		attribute.String("job_status_requested", job.Status.String()),
+		attribute.Bool("job_is_reusable_caller", job.IsReusableCaller),
+	))
+	defer func() {
+		span.SetAttributes(attribute.Int64("job_rows_affected", affected))
+		endSpan(span, err, "done")
+	}()
+	if job.RunID > 0 {
+		span.SetAttributes(attribute.Int64("run_id", job.RunID))
+	}
+	if statusUpdated {
+		before, taskID, has, err := readJobState(ctx, job.ID)
+		if err != nil {
+			return 0, err
+		}
+		if has {
+			span.SetAttributes(attribute.String("job_status_before", before.String()), attribute.Int64("job_task_id_before", taskID))
+		}
+	}
+
+	sess := db.GetEngine(ctx).ID(job.ID)
 	if len(cols) > 0 {
 		sess.Cols(cols...)
 	}
@@ -451,16 +479,21 @@ func UpdateRunJob(ctx context.Context, job *ActionRunJob, cond builder.Cond, col
 		sess.Where(cond)
 	}
 
-	affected, err := sess.Update(job)
+	affected, err = sess.Update(job)
 	if err != nil {
 		return 0, err
 	}
 
-	// xorm's Update writes only non-zero fields when cols is empty, so a zero job.Status
-	// with empty cols means status isn't actually being persisted — skip aggregation.
-	statusUpdated := slices.Contains(cols, "status") || (len(cols) == 0 && job.Status != 0)
 	if affected == 0 || !statusUpdated {
 		return affected, nil
+	}
+
+	after, taskID, has, err := readJobState(ctx, job.ID)
+	if err != nil {
+		return 0, err
+	}
+	if has {
+		span.SetAttributes(attribute.String("job_status_after", after.String()), attribute.Int64("job_task_id_after", taskID))
 	}
 
 	if job.RunID == 0 {
@@ -468,6 +501,7 @@ func UpdateRunJob(ctx context.Context, job *ActionRunJob, cond builder.Cond, col
 		if job, err = GetRunJobByRepoAndID(ctx, job.RepoID, job.ID); err != nil {
 			return 0, err
 		}
+		span.SetAttributes(attribute.Int64("run_id", job.RunID))
 	}
 
 	// Reusable workflow caller jobs are never picked up by runners, so they don't need a task-version bump.
@@ -520,9 +554,16 @@ func UpdateRunJob(ctx context.Context, job *ActionRunJob, cond builder.Cond, col
 // refreshRunStatus recomputes the status of an attempt from the jobs currently stored and persists it.
 // The latest attempt propagates its status to its run, an older one only updates itself.
 // noJobsStatus settles an attempt without any job, which AggregateJobStatus cannot conclude on its own.
-func refreshRunStatus(ctx context.Context, repoID, runID, runAttemptID int64, noJobsStatus Status) error {
+func refreshRunStatus(ctx context.Context, repoID, runID, runAttemptID int64, noJobsStatus Status) (err error) {
 	// Other goroutines may aggregate the status of the attempt/run and update it too.
 	// So we need to load the current jobs before updating the aggregate state.
+	ctx, span := tracer.Start(ctx, "actions_run_status_refresh", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("run_id", runID),
+		attribute.Int64("run_attempt_id", runAttemptID),
+	))
+	defer func() { endSpan(span, err, "done") }()
+
 	if runAttemptID > 0 {
 		attempt, err := GetRunAttemptByRepoAndID(ctx, repoID, runAttemptID)
 		if err != nil {
@@ -532,6 +573,8 @@ func refreshRunStatus(ctx context.Context, repoID, runID, runAttemptID int64, no
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.String("run_status_before", attempt.Status.String()))
+		defer func() { logRunJobsStatus(span, jobs, attempt.Status) }()
 		attempt.Status = AggregateJobStatus(jobs)
 		if len(jobs) == 0 {
 			attempt.Status = noJobsStatus
@@ -556,6 +599,8 @@ func refreshRunStatus(ctx context.Context, repoID, runID, runAttemptID int64, no
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.String("run_status_before", run.Status.String()))
+	defer func() { logRunJobsStatus(span, jobs, run.Status) }()
 	run.Status = AggregateJobStatus(jobs)
 	if len(jobs) == 0 {
 		run.Status = noJobsStatus

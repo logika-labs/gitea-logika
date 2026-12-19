@@ -26,6 +26,7 @@ import (
 	"gitea.dev/modules/svg"
 	"gitea.dev/modules/util"
 	"gitea.dev/routers/web/feed"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	repo_service "gitea.dev/services/repository"
 )
@@ -407,6 +408,9 @@ func prepareRepoViewContent(ctx *context.Context, refTypeNameSubURL string) {
 
 // Home render repository home page
 func Home(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "home")
+	defer span.End()
+
 	if handleRepoHomeFeed(ctx) {
 		return
 	}

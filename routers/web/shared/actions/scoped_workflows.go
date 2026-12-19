@@ -19,9 +19,46 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	shared_user "gitea.dev/routers/web/shared/user"
+	"gitea.dev/routers/web/webop"
 	actions_service "gitea.dev/services/actions"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
+
+// startScopedWorkflowOp opens web_shared_write for a scoped workflow change, with the scope the page resolved.
+func startScopedWorkflowOp(ctx *context.Context, action string) (*webop.Op, *scopedWorkflowsCtx) {
+	op := webop.StartWebOp(ctx, "web_shared_write",
+		attribute.String("shared_action", action),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	swCtx, err := getScopedWorkflowsCtx(ctx)
+	if err != nil {
+		op.Fail(err)
+		ctx.ServerError("getScopedWorkflowsCtx", err)
+		return op, nil
+	}
+	if ctx.Written() {
+		op.Outcome("failed")
+		return op, nil
+	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", swCtx.OwnerID), attribute.Int64("scope_repo_id", 0), attribute.Bool("scope_is_global", swCtx.IsGlobal))
+	return op, swCtx
+}
+
+// setScopedSourceAfter reads back whether the source is registered for the scope and how many workflow configs it keeps.
+func setScopedSourceAfter(ctx *context.Context, op *webop.Op, ownerID, repoID int64) {
+	src, err := actions_model.GetScopedWorkflowSource(ctx, ownerID, repoID)
+	switch {
+	case err == nil:
+		op.SetWebAttrs(attribute.Bool("scoped_source_registered_after", true), attribute.Int64("scoped_workflow_configs_after", int64(len(src.WorkflowConfigs))))
+	case errors.Is(err, util.ErrNotExist):
+		op.SetWebAttrs(attribute.Bool("scoped_source_registered_after", false))
+	default:
+		op.Error(err)
+	}
+}
 
 const (
 	tplOrgScopedWorkflows   templates.TplName = "org/settings/actions"
@@ -100,14 +137,18 @@ func ScopedWorkflows(ctx *context.Context) {
 	ctx.Data["PageType"] = "scoped-workflows"
 	ctx.Data["PageIsSharedSettingsScopedWorkflows"] = true
 
+	op := webop.StartWebOp(ctx, "web_scoped_workflows_page", attribute.Int64("actor_id", ctx.Doer.ID), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin))
+	defer op.End()
 	swCtx, err := getScopedWorkflowsCtx(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("getScopedWorkflowsCtx", err)
 		return
 	}
 	if ctx.Written() {
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", swCtx.OwnerID), attribute.Bool("scope_is_global", swCtx.IsGlobal))
 
 	switch {
 	case swCtx.IsOrg:
@@ -120,22 +161,44 @@ func ScopedWorkflows(ctx *context.Context) {
 
 	sources, err := actions_model.GetScopedWorkflowSourcesByOwner(ctx, swCtx.OwnerID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetScopedWorkflowSourcesByOwner", err)
 		return
 	}
 
 	views := make([]*scopedWorkflowSourceView, 0, len(sources))
+	var configsStored, configRowsListed, sourcesUnloaded int64
 	for _, src := range sources {
+		for _, cfg := range src.WorkflowConfigs {
+			if cfg != nil {
+				configsStored++
+			}
+		}
 		repo, err := repo_model.GetRepositoryByID(ctx, src.SourceRepoID)
 		if err != nil {
+			sourcesUnloaded++
 			log.Error("scoped workflows settings: load source repo %d: %v", src.SourceRepoID, err)
 			continue
 		}
+		infos := listSourceScopedWorkflowFiles(ctx, repo, src.WorkflowConfigs)
+		for _, info := range infos {
+			if src.WorkflowConfigs[info.EntryName] != nil {
+				configRowsListed++
+			}
+		}
 		views = append(views, &scopedWorkflowSourceView{
 			Repo:                repo,
-			ScopedWorkflowInfos: listSourceScopedWorkflowFiles(ctx, repo, src.WorkflowConfigs),
+			ScopedWorkflowInfos: infos,
 		})
 	}
+	op.SetWebAttrs(
+		attribute.Int64("scoped_sources_found", int64(len(sources))),
+		attribute.Int64("scoped_sources_listed", int64(len(views))),
+		attribute.Int64("scoped_sources_unloaded", sourcesUnloaded),
+		attribute.Int64("scoped_workflow_configs_stored", configsStored),
+		attribute.Int64("scoped_workflow_config_rows_listed", configRowsListed),
+	)
+	op.Outcome("shown")
 
 	ctx.Data["ScopedWorkflowSources"] = views
 	ctx.Data["RepoSearchUID"] = swCtx.SearchUID
@@ -243,21 +306,20 @@ func listSourceScopedWorkflowFiles(ctx *context.Context, repo *repo_model.Reposi
 }
 
 func ScopedWorkflowAdd(ctx *context.Context) {
-	swCtx, err := getScopedWorkflowsCtx(ctx)
-	if err != nil {
-		ctx.ServerError("getScopedWorkflowsCtx", err)
-		return
-	}
-	if ctx.Written() {
+	op, swCtx := startScopedWorkflowOp(ctx, "scoped_workflow_add")
+	defer op.End()
+	if swCtx == nil {
 		return
 	}
 
+	var err error
 	repoName := ctx.FormString("repo_name")
 	var repo *repo_model.Repository
 	if swCtx.IsGlobal {
 		// instance-level: the source may be any repo on the instance, identified by owner/name
 		ownerName, name, ok := strings.Cut(repoName, "/")
 		if !ok {
+			op.Outcome("refused_not_found")
 			ctx.JSONError(ctx.Tr("actions.scoped_workflows.source.not_found"))
 			return
 		}
@@ -267,50 +329,64 @@ func ScopedWorkflowAdd(ctx *context.Context) {
 		repo, err = repo_model.GetRepositoryByName(ctx, swCtx.OwnerID, repoName)
 	}
 	if err != nil {
+		if repo_model.IsErrRepoNotExist(err) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err) // answered as not found though the lookup broke
+		}
 		ctx.JSONError(ctx.Tr("actions.scoped_workflows.source.not_found"))
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("item_id", repo.ID), attribute.Int64("item_repo_id", repo.ID), attribute.Int64("item_owner_id", repo.OwnerID))
 
 	if err := actions_model.AddScopedWorkflowSource(ctx, swCtx.OwnerID, repo.ID); err != nil {
+		op.Fail(err)
 		ctx.ServerError("AddScopedWorkflowSource", err)
 		return
 	}
+	setScopedSourceAfter(ctx, op, swCtx.OwnerID, repo.ID)
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("actions.scoped_workflows.source.add_success"))
 	ctx.JSONRedirect(swCtx.RedirectLink)
 }
 
 func ScopedWorkflowSetRequired(ctx *context.Context) {
-	swCtx, err := getScopedWorkflowsCtx(ctx)
-	if err != nil {
-		ctx.ServerError("getScopedWorkflowsCtx", err)
-		return
-	}
-	if ctx.Written() {
+	op, swCtx := startScopedWorkflowOp(ctx, "scoped_workflow_set_required")
+	defer op.End()
+	if swCtx == nil {
 		return
 	}
 
 	repoID := ctx.FormInt64("repo_id")
+	op.SetWebAttrs(attribute.Int64("item_id", repoID), attribute.Int64("item_repo_id", repoID))
 
 	// the source must be registered for this owner
-	if _, err := actions_model.GetScopedWorkflowSource(ctx, swCtx.OwnerID, repoID); err != nil {
+	src, err := actions_model.GetScopedWorkflowSource(ctx, swCtx.OwnerID, repoID)
+	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
+			op.Outcome("refused_not_found")
 			ctx.JSONError(ctx.Tr("actions.scoped_workflows.source.not_found"))
 		} else {
+			op.Fail(err)
 			ctx.ServerError("GetScopedWorkflowSource", err)
 		}
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scoped_source_owner_id", src.OwnerID))
 
 	// Live workflow entry names on the source default branch, used to distinguish orphan configs (whose workflow file no longer exists) from live ones.
 	sourceRepo, err := repo_model.GetRepositoryByID(ctx, repoID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetRepositoryByID", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("item_owner_id", sourceRepo.OwnerID))
 	liveSet := make(container.Set[string])
 	if !sourceRepo.IsEmpty { // an empty source has no live workflows
 		_, parsed, err := actions_service.LoadParsedScopedWorkflows(ctx, sourceRepo)
 		if err != nil {
+			op.Fail(err)
 			ctx.ServerError("LoadParsedScopedWorkflows", err)
 			return
 		}
@@ -327,10 +403,12 @@ func ScopedWorkflowSetRequired(ctx *context.Context) {
 		requiredSet.Add(workflowID)
 	}
 	configs := make(map[string]*actions_model.ScopedWorkflowConfig)
+	op.SetWebAttrs(attribute.Int64("scoped_workflows_submitted", int64(len(ctx.FormStrings("workflow_ids")))), attribute.Int64("scoped_workflows_required_requested", int64(len(requiredSet))))
 	for _, workflowID := range ctx.FormStrings("workflow_ids") {
 		patterns := parsePatternLines(ctx.FormString("required_patterns[" + workflowID + "]"))
 		required := requiredSet.Contains(workflowID)
 		if required && len(patterns) == 0 {
+			op.Outcome("refused_form_invalid")
 			ctx.JSONError(ctx.Tr("actions.scoped_workflows.required.patterns_empty"))
 			return
 		}
@@ -340,29 +418,40 @@ func ScopedWorkflowSetRequired(ctx *context.Context) {
 			configs[workflowID] = &actions_model.ScopedWorkflowConfig{Required: required, Patterns: patterns}
 		}
 	}
+	var requiredKept int64
+	for _, cfg := range configs {
+		if cfg.Required {
+			requiredKept++
+		}
+	}
+	op.SetWebAttrs(attribute.Int64("scoped_workflow_configs_written", int64(len(configs))), attribute.Int64("scoped_workflows_required_written", requiredKept))
 	if err := actions_model.SetScopedWorkflowSourceConfigs(ctx, swCtx.OwnerID, repoID, configs); err != nil {
+		op.Fail(err)
 		ctx.ServerError("SetScopedWorkflowSourceConfigs", err)
 		return
 	}
+	setScopedSourceAfter(ctx, op, swCtx.OwnerID, repoID)
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("actions.scoped_workflows.required.update_success"))
 	ctx.JSONRedirect(swCtx.RedirectLink)
 }
 
 func ScopedWorkflowRemove(ctx *context.Context) {
-	swCtx, err := getScopedWorkflowsCtx(ctx)
-	if err != nil {
-		ctx.ServerError("getScopedWorkflowsCtx", err)
-		return
-	}
-	if ctx.Written() {
+	op, swCtx := startScopedWorkflowOp(ctx, "scoped_workflow_remove")
+	defer op.End()
+	if swCtx == nil {
 		return
 	}
 
 	repoID := ctx.FormInt64("repo_id")
+	op.SetWebAttrs(attribute.Int64("item_id", repoID), attribute.Int64("item_repo_id", repoID))
 	if err := actions_model.RemoveScopedWorkflowSource(ctx, swCtx.OwnerID, repoID); err != nil {
+		op.Fail(err)
 		ctx.ServerError("RemoveScopedWorkflowSource", err)
 		return
 	}
+	setScopedSourceAfter(ctx, op, swCtx.OwnerID, repoID)
+	op.Outcome("done")
 	ctx.Flash.Success(ctx.Tr("actions.scoped_workflows.source.remove_success"))
 	ctx.JSONRedirect(swCtx.RedirectLink)
 }

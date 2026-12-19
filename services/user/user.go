@@ -31,26 +31,71 @@ import (
 	container_service "gitea.dev/services/packages/container"
 	repo_service "gitea.dev/services/repository"
 	websocket_service "gitea.dev/services/websocket"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // RenameUser renames a user
-func RenameUser(ctx context.Context, u *user_model.User, newUserName string, doer *user_model.User) error {
+func RenameUser(ctx context.Context, u *user_model.User, newUserName string, doer *user_model.User) (err error) {
+	oldUserName := u.Name
+	onlyCapitalization := strings.EqualFold(newUserName, u.Name)
+	ctx, span := tracer.Start(ctx, "user_rename", trace.WithAttributes(
+		attribute.Int64("user_id", u.ID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Bool("user_is_org", u.IsOrganization()),
+		attribute.Bool("user_is_local", u.IsLocal()),
+		attribute.Bool("rename_only_capitalization", onlyCapitalization),
+		attribute.Int64("user_name_length", int64(len(newUserName))),
+	))
+	outcome := "failed"
+	defer func() {
+		if outcome == "refused_name_taken" {
+			if holders, err := countUsersNamed(ctx, newUserName, u.ID); err == nil {
+				span.SetAttributes(attribute.Int64("other_users_with_name", holders))
+			}
+		}
+		if outcome == "renamed" {
+			stored, err := user_model.GetUserByID(ctx, u.ID)
+			if err == nil {
+				span.SetAttributes(attribute.Bool("stored_name_matches_requested", stored.Name == newUserName))
+			}
+			if holders, err := countUsersNamed(ctx, newUserName, u.ID); err == nil {
+				span.SetAttributes(attribute.Int64("other_users_with_name", holders))
+			}
+			if stale, err := db.GetEngine(ctx).Where("owner_id = ? AND owner_name <> ?", u.ID, newUserName).Count(new(repo_model.Repository)); err == nil {
+				span.SetAttributes(attribute.Int64("user_repos_with_other_owner_name", stale))
+			}
+			if !onlyCapitalization {
+				if redirectID, err := user_model.LookupUserRedirect(ctx, oldUserName); err == nil {
+					span.SetAttributes(attribute.Int64("redirect_old_name_user_id", redirectID))
+				}
+			}
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if strings.HasPrefix(outcome, "refused_") {
+			endSpan(span, nil)
+			return
+		}
+		endSpan(span, err)
+	}()
 	if newUserName == u.Name {
+		outcome = "skipped_same_name"
 		return nil
 	}
 
 	// Non-local users are not allowed to change their own username, but admins are
 	isExternalUser := !u.IsOrganization() && !u.IsLocal()
 	if isExternalUser && !doer.IsAdmin {
+		outcome = "refused_not_local"
 		return user_model.ErrUserIsNotLocal{UID: u.ID, Name: u.Name}
 	}
 
 	if err := user_model.IsUsableUsername(newUserName); err != nil {
+		outcome = "refused_unusable_name"
 		return err
 	}
-
-	onlyCapitalization := strings.EqualFold(newUserName, u.Name)
-	oldUserName := u.Name
 
 	if onlyCapitalization {
 		u.Name = newUserName
@@ -64,43 +109,45 @@ func RenameUser(ctx context.Context, u *user_model.User, newUserName string, doe
 
 		recordNameChange(ctx, u, oldUserName)
 
+		outcome = "renamed"
 		return nil
 	}
 
-	ctx, committer, err := db.TxContext(ctx)
+	txCtx, committer, err := db.TxContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer committer.Close()
 
-	isExist, err := user_model.IsUserExist(ctx, u.ID, newUserName)
+	isExist, err := user_model.IsUserExist(txCtx, u.ID, newUserName)
 	if err != nil {
 		return err
 	}
 	if isExist {
+		outcome = "refused_name_taken"
 		return user_model.ErrUserAlreadyExist{
 			Name: newUserName,
 		}
 	}
 
-	if err = repo_model.UpdateRepositoryOwnerName(ctx, oldUserName, newUserName); err != nil {
+	if err = repo_model.UpdateRepositoryOwnerName(txCtx, oldUserName, newUserName); err != nil {
 		return err
 	}
 
-	if err = user_model.NewUserRedirect(ctx, u.ID, oldUserName, newUserName); err != nil {
+	if err = user_model.NewUserRedirect(txCtx, u.ID, oldUserName, newUserName); err != nil {
 		return err
 	}
 
-	if err := agit.UserNameChanged(ctx, u, newUserName); err != nil {
+	if err := agit.UserNameChanged(txCtx, u, newUserName); err != nil {
 		return err
 	}
-	if err := container_service.UpdateRepositoryNames(ctx, u, newUserName); err != nil {
+	if err := container_service.UpdateRepositoryNames(txCtx, u, newUserName); err != nil {
 		return err
 	}
 
 	u.Name = newUserName
 	u.LowerName = strings.ToLower(newUserName)
-	if err := user_model.UpdateUserCols(ctx, u, "name", "lower_name"); err != nil {
+	if err := user_model.UpdateUserCols(txCtx, u, "name", "lower_name"); err != nil {
 		u.Name = oldUserName
 		u.LowerName = strings.ToLower(oldUserName)
 		return err
@@ -123,8 +170,9 @@ func RenameUser(ctx context.Context, u *user_model.User, newUserName string, doe
 		return err
 	}
 
-	recordNameChange(ctx, u, oldUserName)
+	recordNameChange(txCtx, u, oldUserName)
 
+	outcome = "renamed"
 	return nil
 }
 
@@ -139,12 +187,44 @@ func recordNameChange(ctx context.Context, u *user_model.User, oldUserName strin
 // DeleteUser completely and permanently deletes everything of a user,
 // but issues/comments/pulls will be kept and shown as someone has been deleted,
 // unless the user is younger than USER_DELETE_WITH_COMMENTS_MAX_DAYS.
-func DeleteUser(ctx context.Context, u *user_model.User, purge bool) error {
+func DeleteUser(ctx context.Context, u *user_model.User, purge bool) (err error) {
+	attrs := []attribute.KeyValue{
+		attribute.Int64("user_id", u.ID),
+		attribute.Bool("purge_requested", purge),
+		attribute.Bool("user_is_org", u.IsOrganization()),
+		attribute.Bool("user_is_admin_before", u.IsAdmin),
+		attribute.Bool("user_is_active_before", u.IsActive),
+	}
+	if u.IsAdmin {
+		attrs = append(attrs, attribute.Int64("admins_before", countAdmins(ctx)))
+	}
+	ctx, span := tracer.Start(ctx, "user_delete", trace.WithAttributes(attrs...))
+	outcome := "failed"
+	defer func() {
+		if outcome == "deleted" {
+			userLeft, _ := db.GetEngine(ctx).ID(u.ID).Exist(new(user_model.User))
+			reposLeft, _ := db.GetEngine(ctx).Where("owner_id = ?", u.ID).Count(new(repo_model.Repository))
+			orgsLeft, _ := db.GetEngine(ctx).Where("uid = ?", u.ID).Count(new(organization.OrgUser))
+			span.SetAttributes(
+				attribute.Bool("user_left", userLeft),
+				attribute.Int64("repos_left", reposLeft),
+				attribute.Int64("org_memberships_left", orgsLeft),
+			)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if strings.HasPrefix(outcome, "refused_") {
+			endSpan(span, nil)
+			return
+		}
+		endSpan(span, err)
+	}()
 	if u.IsOrganization() {
+		outcome = "refused_is_org"
 		return fmt.Errorf("%s is an organization not a user", u.Name)
 	}
 
 	if u.IsActive && user_model.IsLastAdminUser(ctx, u) {
+		outcome = "refused_last_admin"
 		return user_model.ErrDeleteLastAdminUser{UID: u.ID}
 	}
 
@@ -236,6 +316,7 @@ func DeleteUser(ctx context.Context, u *user_model.User, purge bool) error {
 		if err != nil {
 			return fmt.Errorf("GetRepositoryCount: %w", err)
 		} else if count > 0 {
+			outcome = "refused_owns_repos"
 			return repo_model.ErrUserOwnRepos{UID: u.ID}
 		}
 
@@ -244,6 +325,7 @@ func DeleteUser(ctx context.Context, u *user_model.User, purge bool) error {
 		if err != nil {
 			return fmt.Errorf("GetOrganizationCount: %w", err)
 		} else if count > 0 {
+			outcome = "refused_has_orgs"
 			return organization.ErrUserHasOrgs{UID: u.ID}
 		}
 
@@ -251,6 +333,7 @@ func DeleteUser(ctx context.Context, u *user_model.User, purge bool) error {
 		if ownsPackages, err := packages_model.HasOwnerPackages(ctx, u.ID); err != nil {
 			return fmt.Errorf("HasOwnerPackages: %w", err)
 		} else if ownsPackages {
+			outcome = "refused_owns_packages"
 			return packages_model.ErrUserOwnPackages{UID: u.ID}
 		}
 
@@ -291,6 +374,7 @@ func DeleteUser(ctx context.Context, u *user_model.User, purge bool) error {
 
 	audit.Record(ctx, audit_model.UserDelete, u)
 
+	outcome = "deleted"
 	return nil
 }
 
@@ -308,11 +392,26 @@ func deleteUserUnlinkedAttachments(ctx context.Context, u *user_model.User) erro
 }
 
 // DeleteInactiveUsers deletes all inactive users and their email addresses.
-func DeleteInactiveUsers(ctx context.Context, olderThan time.Duration) error {
+func DeleteInactiveUsers(ctx context.Context, olderThan time.Duration) (err error) {
+	ctx, span := tracer.Start(ctx, "user_delete_inactive", trace.WithAttributes(
+		attribute.Int64("older_than_seconds", int64(olderThan.Seconds())),
+	))
+	outcome := "failed"
+	var found, deleted, skipped int
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("users_found", int64(found)),
+			attribute.Int64("users_deleted", int64(deleted)),
+			attribute.Int64("users_skipped", int64(skipped)),
+		)
+		endSpan(span, err)
+	}()
 	inactiveUsers, err := user_model.GetInactiveUsers(ctx, olderThan)
 	if err != nil {
 		return err
 	}
+	found = len(inactiveUsers)
 
 	// FIXME: should only update authorized_keys file once after all deletions.
 	for _, u := range inactiveUsers {
@@ -320,15 +419,20 @@ func DeleteInactiveUsers(ctx context.Context, olderThan time.Duration) error {
 			// Ignore inactive users that were ever active but then were set inactive by admin
 			if repo_model.IsErrUserOwnRepos(err) || organization.IsErrUserHasOrgs(err) || packages_model.IsErrUserOwnPackages(err) {
 				log.Warn("Inactive user %q has repositories, organizations or packages, skipping deletion: %v", u.Name, err)
+				skipped++
 				continue
 			}
 			select {
 			case <-ctx.Done():
+				outcome = "cancelled"
 				return db.ErrCancelledf("when deleting inactive user %q", u.Name)
 			default:
 				return err
 			}
 		}
+		deleted++
 	}
+	err = nil
+	outcome = "done"
 	return nil // TODO: there could be still inactive users left, and the number would increase gradually
 }

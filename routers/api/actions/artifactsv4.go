@@ -115,6 +115,7 @@ import (
 	"gitea.dev/modules/web"
 	"gitea.dev/services/actions"
 
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -225,38 +226,50 @@ func (r *artifactV4Routes) verifySignature(ctx *ArtifactContext, endp string) (*
 	artifactID, errArtifactID := strconv.ParseInt(rawArtifactID, 10, 64)
 	err := errors.Join(errSig, errTask, errArtifactID)
 	if err != nil {
+		ctx.artifactOutcome("refused_bad_signature_values")
 		log.Error("Error decoding signature values: %v", err)
 		ctx.HTTPError(http.StatusBadRequest, "Error decoding signature values")
 		return nil, "", false
 	}
 	expecedsig := r.buildSignature(endp, expires, artifactName, taskID, artifactID)
+	ctx.setArtifactAttrs(attribute.Int64("task_id", taskID), attribute.Int64("artifact_id", artifactID), attribute.Bool("signature_valid", hmac.Equal(dsig, expecedsig)))
 	if !hmac.Equal(dsig, expecedsig) {
+		ctx.artifactOutcome("refused_bad_signature")
 		log.Error("Error unauthorized")
 		ctx.HTTPError(http.StatusUnauthorized, "Error unauthorized")
 		return nil, "", false
 	}
 	t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", expires)
+	if err == nil {
+		ctx.setArtifactAttrs(attribute.Int64("signed_url_expires_in_seconds", int64(time.Until(t).Seconds())))
+	}
 	if err != nil || t.Before(time.Now()) {
+		ctx.artifactOutcome("refused_link_expired")
 		log.Error("Error link expired")
 		ctx.HTTPError(http.StatusUnauthorized, "Error link expired")
 		return nil, "", false
 	}
 	task, err := actions_model.GetTaskByID(ctx, taskID)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error runner api getting task by ID: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task by ID")
 		return nil, "", false
 	}
+	ctx.setArtifactAttrs(attribute.String("task_status", task.Status.String()))
 	if task.Status != actions_model.StatusRunning {
+		ctx.artifactOutcome("refused_task_not_running")
 		log.Error("Error runner api getting task: task is not running")
 		ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting task: task is not running")
 		return nil, "", false
 	}
 	if err := task.LoadJob(ctx); err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error runner api getting job: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error runner api getting job")
 		return nil, "", false
 	}
+	ctx.setArtifactAttrs(attribute.Int64("task_run_id", task.Job.RunID), attribute.Int64("task_run_attempt_id", task.Job.RunAttemptID))
 	return task, artifactName, true
 }
 
@@ -298,16 +311,20 @@ const maxProtobufBodySize = 1024 * 1024 // 1 MiB
 func (r *artifactV4Routes) parseProtobufBody(ctx *ArtifactContext, req protoreflect.ProtoMessage) bool {
 	body, err := io.ReadAll(io.LimitReader(ctx.Req.Body, maxProtobufBodySize+1))
 	if err != nil {
+		ctx.artifactOutcome("refused_unreadable_body")
 		log.Error("Error decode request body: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error decode request body")
 		return false
 	}
+	ctx.setArtifactAttrs(attribute.Int("request_body_size", len(body)), attribute.Int("request_body_size_limit", maxProtobufBodySize))
 	if len(body) > maxProtobufBodySize {
+		ctx.artifactOutcome("refused_body_too_large")
 		ctx.HTTPError(http.StatusRequestEntityTooLarge, "request body too large")
 		return false
 	}
 	err = protojson.Unmarshal(body, req)
 	if err != nil {
+		ctx.artifactOutcome("refused_invalid_body")
 		log.Error("Error decode request body: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error decode request body")
 		return false
@@ -318,6 +335,7 @@ func (r *artifactV4Routes) parseProtobufBody(ctx *ArtifactContext, req protorefl
 func (r *artifactV4Routes) sendProtobufBody(ctx *ArtifactContext, req protoreflect.ProtoMessage) {
 	resp, err := protojson.Marshal(req)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error encode response body: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error encode response body")
 		return
@@ -328,6 +346,7 @@ func (r *artifactV4Routes) sendProtobufBody(ctx *ArtifactContext, req protorefle
 }
 
 func (r *artifactV4Routes) createArtifact(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_upload_prepare", attribute.String("artifact_api", "v4")).end()
 	var req CreateArtifactRequest
 
 	if ok := r.parseProtobufBody(ctx, &req); !ok {
@@ -339,6 +358,7 @@ func (r *artifactV4Routes) createArtifact(ctx *ArtifactContext) {
 	}
 
 	artifactName := req.Name
+	ctx.setArtifactAttrs(attribute.Int("artifact_name_length", len(artifactName)))
 
 	var expiry optional.Option[timeutil.TimeStamp]
 	if req.ExpiresAt != nil {
@@ -357,10 +377,12 @@ func (r *artifactV4Routes) createArtifact(ctx *ArtifactContext) {
 	// create or get artifact with name and path
 	artifact, err := actions_model.CreateArtifact(ctx, ctx.ActionTask, artifactName, fileName, expiry)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error create or get artifact: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error create or get artifact")
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int64("artifact_id", artifact.ID), attribute.Int64("artifact_run_id", artifact.RunID), attribute.Int64("artifact_run_attempt_id", artifact.RunAttemptID))
 	artifact.ContentEncodingOrType = encoding
 	artifact.FileSize = 0
 	artifact.FileCompressedSize = 0
@@ -376,6 +398,7 @@ func (r *artifactV4Routes) createArtifact(ctx *ArtifactContext) {
 		artifact.Status = actions_model.ArtifactStatusUploadPending
 		u, err := storage.ActionsArtifacts.ServeDirectURL(artifact.StoragePath, artifact.ArtifactPath, http.MethodPut, nil)
 		if err != nil {
+			ctx.failArtifact(err)
 			log.Error("Error ServeDirectURL: %v", err)
 			ctx.HTTPError(http.StatusInternalServerError, "Error ServeDirectURL")
 			return
@@ -393,65 +416,87 @@ func (r *artifactV4Routes) createArtifact(ctx *ArtifactContext) {
 
 	if err := actions_model.UpdateArtifact(ctx, artifact,
 		"content_encoding", "file_size", "file_compressed_size", "storage_path", "status"); err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error UpdateArtifactByID: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error UpdateArtifactByID")
 		return
 	}
 
+	ctx.artifactOutcome("done")
 	r.sendProtobufBody(ctx, &respData)
 }
 
 func (r *artifactV4Routes) uploadArtifact(ctx *ArtifactContext) {
+	comp := ctx.Req.URL.Query().Get("comp")
+	defer ctx.startArtifactOp("artifact_upload_chunk", attribute.String("artifact_api", "v4"), attribute.String("chunk_kind", comp), attribute.Int64("chunk_content_length", ctx.Req.ContentLength)).end()
 	task, artifactName, ok := r.verifySignature(ctx, "UploadArtifact")
 	if !ok {
 		return
 	}
 
-	comp := ctx.Req.URL.Query().Get("comp")
 	switch comp {
 	case "block", "appendBlock":
 		// get artifact by name
 		artifact, err := r.getOwnAttemptArtifactByName(ctx, task.Job.RunID, task.Job.RunAttemptID, artifactName)
 		if err != nil {
+			if errors.Is(err, util.ErrNotExist) {
+				ctx.artifactOutcome("not_found")
+			} else {
+				ctx.failArtifact(err)
+			}
 			log.Error("Error artifact not found: %v", err)
 			ctx.HTTPError(http.StatusNotFound, "Error artifact not found")
 			return
 		}
+		ctx.setArtifactAttrs(attribute.Int64("artifact_run_id", artifact.RunID), attribute.Int64("artifact_run_attempt_id", artifact.RunAttemptID))
 		blockID := ctx.Req.URL.Query().Get("blockid")
 		if blockID == "" {
 			uploadedLength, err := appendUploadChunkV3(r.fs, ctx, artifact, artifact.RunID, artifact.FileSize)
 			if err != nil {
+				if ctx.op != nil && !strings.HasPrefix(ctx.op.outcome, "refused") {
+					ctx.failArtifact(err)
+				}
 				log.Error("Error appending chunk %v", err)
 				ctx.HTTPError(http.StatusInternalServerError, "Error appending Chunk")
 				return
 			}
+			ctx.setArtifactAttrs(attribute.Int64("artifact_file_size_before", artifact.FileSize))
 			artifact.FileCompressedSize += uploadedLength
 			artifact.FileSize += uploadedLength
 			if err := actions_model.UpdateArtifact(ctx, artifact, "file_size", "file_compressed_size"); err != nil {
+				ctx.failArtifact(err)
 				log.Error("Error UpdateArtifactByID: %v", err)
 				ctx.HTTPError(http.StatusInternalServerError, "Error UpdateArtifactByID")
 				return
 			}
+			ctx.setArtifactAttrs(attribute.Int64("artifact_file_size_after", artifact.FileSize))
 		} else {
 			blockFilename := makeBlockFilenameV4(task.Job.RunID, artifact.ID, ctx.Req.ContentLength, blockID)
-			_, err := r.fs.Save(fmt.Sprintf("%s/%s", makeTmpPathNameV4(task.Job.RunID), blockFilename), ctx.Req.Body, ctx.Req.ContentLength)
+			written, err := r.fs.Save(fmt.Sprintf("%s/%s", makeTmpPathNameV4(task.Job.RunID), blockFilename), ctx.Req.Body, ctx.Req.ContentLength)
 			if err != nil {
+				ctx.failArtifact(err)
 				log.Error("Error uploading block blob %v", err)
 				ctx.HTTPError(http.StatusInternalServerError, "Error uploading block blob")
 				return
 			}
+			ctx.setArtifactAttrs(attribute.Int64("chunk_written_size", written))
 		}
+		ctx.artifactOutcome("done")
 		ctx.JSON(http.StatusCreated, "appended")
 	case "blocklist":
 		rawArtifactID := ctx.Req.URL.Query().Get("artifactID")
 		artifactID, _ := strconv.ParseInt(rawArtifactID, 10, 64)
 		_, err := r.fs.Save(fmt.Sprintf("%s/%d-%d-blocklist", makeTmpPathNameV4(task.Job.RunID), task.Job.RunID, artifactID), ctx.Req.Body, -1)
 		if err != nil {
+			ctx.failArtifact(err)
 			log.Error("Error uploading blocklist %v", err)
 			ctx.HTTPError(http.StatusInternalServerError, "Error uploading blocklist")
 			return
 		}
+		ctx.artifactOutcome("done")
 		ctx.JSON(http.StatusCreated, "created")
+	default:
+		ctx.artifactOutcome("ignored_unknown_comp")
 	}
 }
 
@@ -483,6 +528,7 @@ func (r *artifactV4Routes) readBlockList(runID, artifactID int64) (*BlockList, e
 }
 
 func (r *artifactV4Routes) finalizeArtifact(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_finalize", attribute.String("artifact_api", "v4")).end()
 	var req FinalizeArtifactRequest
 
 	if ok := r.parseProtobufBody(ctx, &req); !ok {
@@ -496,10 +542,20 @@ func (r *artifactV4Routes) finalizeArtifact(ctx *ArtifactContext) {
 	// get artifact by name
 	artifact, err := r.getOwnAttemptArtifactByName(ctx, runID, ctx.ActionTask.Job.RunAttemptID, req.Name)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			ctx.artifactOutcome("not_found")
+		} else {
+			ctx.failArtifact(err)
+		}
 		log.Error("Error artifact not found: %v", err)
 		ctx.HTTPError(http.StatusNotFound, "Error artifact not found")
 		return
 	}
+	ctx.setArtifactAttrs(
+		attribute.Int64("artifact_id", artifact.ID),
+		attribute.Int64("artifact_size_declared", req.Size),
+		attribute.Int("artifact_status_code_before", int(artifact.Status)),
+	)
 
 	if setting.Actions.ArtifactStorage.ServeDirect() && setting.Actions.ArtifactStorage.Type == setting.AzureBlobStorageType {
 		r.finalizeAzureServeDirect(ctx, &req, artifact)
@@ -511,11 +567,13 @@ func (r *artifactV4Routes) finalizeArtifact(ctx *ArtifactContext) {
 	if ctx.Written() {
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int("artifact_status_code_after", int(artifact.Status)), attribute.Int64("artifact_file_size", artifact.FileSize))
 
 	respData := FinalizeArtifactResponse{
 		Ok:         true,
 		ArtifactId: artifact.ID,
 	}
+	ctx.artifactOutcome("done")
 	r.sendProtobufBody(ctx, &respData)
 }
 
@@ -523,14 +581,17 @@ func (r *artifactV4Routes) finalizeDefaultArtifact(ctx *ArtifactContext, req *Fi
 	blockList, blockListErr := r.readBlockList(runID, artifact.ID)
 	chunks, err := listOrderedChunksForArtifact(r.fs, runID, artifact.ID, blockList)
 	if err != nil {
+		ctx.failArtifact(errors.Join(blockListErr, err))
 		log.Error("Error list chunks: %v", errors.Join(blockListErr, err))
 		ctx.HTTPError(http.StatusInternalServerError, "Error list chunks")
 		return
 	}
 	artifact.FileSize = chunks[len(chunks)-1].End + 1
 	artifact.FileCompressedSize = chunks[len(chunks)-1].End + 1
+	ctx.setArtifactAttrs(attribute.Int("artifact_chunk_count", len(chunks)), attribute.Int64("artifact_chunks_total_size", artifact.FileSize))
 
 	if req.Size != artifact.FileSize {
+		ctx.artifactOutcome("refused_size_mismatch")
 		log.Error("Error merge chunks size mismatch")
 		ctx.HTTPError(http.StatusInternalServerError, "Error merge chunks size mismatch")
 		return
@@ -538,6 +599,11 @@ func (r *artifactV4Routes) finalizeDefaultArtifact(ctx *ArtifactContext, req *Fi
 
 	storagePath, err := mergeChunksForArtifact(chunks, r.fs, artifact, req.GetHash().GetValue())
 	if err != nil {
+		if errors.Is(err, errArtifactChecksumMismatch) {
+			ctx.artifactOutcome("refused_checksum_mismatch") // the client's hash; still answered 500 as before
+		} else {
+			ctx.failArtifact(err)
+		}
 		log.Error("Error merge chunks: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error merge chunks")
 		return
@@ -550,6 +616,7 @@ func (r *artifactV4Routes) finalizeDefaultArtifact(ctx *ArtifactContext, req *Fi
 	artifact.Status = actions_model.ArtifactStatusUploadConfirmed
 	if err := actions_model.UpdateArtifact(ctx, artifact,
 		"storage_path", "status", "file_size", "file_compressed_size"); err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error UpdateArtifact: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error UpdateArtifact")
 		return
@@ -563,6 +630,7 @@ func (r *artifactV4Routes) finalizeAzureServeDirect(ctx *ArtifactContext, req *F
 		hashSha256 := sha256.New()
 		obj, err := storage.ActionsArtifacts.Open(artifact.StoragePath)
 		if err != nil {
+			ctx.failArtifact(err)
 			log.Error("Error read block: %v", err)
 			ctx.HTTPError(http.StatusInternalServerError, "Error read block")
 			return
@@ -570,6 +638,7 @@ func (r *artifactV4Routes) finalizeAzureServeDirect(ctx *ArtifactContext, req *F
 		defer obj.Close()
 		actualLength, err = io.Copy(hashSha256, obj)
 		if err != nil {
+			ctx.failArtifact(err)
 			log.Error("Error read block: %v", err)
 			ctx.HTTPError(http.StatusInternalServerError, "Error read block")
 			return
@@ -577,6 +646,7 @@ func (r *artifactV4Routes) finalizeAzureServeDirect(ctx *ArtifactContext, req *F
 		rawChecksum := hashSha256.Sum(nil)
 		actualChecksum := hex.EncodeToString(rawChecksum)
 		if checksumValue != actualChecksum {
+			ctx.artifactOutcome("refused_checksum_mismatch")
 			log.Error("Error merge chunks: checksum mismatch")
 			ctx.HTTPError(http.StatusInternalServerError, "Error merge chunks: checksum mismatch")
 			return
@@ -584,6 +654,7 @@ func (r *artifactV4Routes) finalizeAzureServeDirect(ctx *ArtifactContext, req *F
 	} else {
 		fi, err := storage.ActionsArtifacts.Stat(artifact.StoragePath)
 		if err != nil {
+			ctx.failArtifact(err)
 			log.Error("Error stat block: %v", err)
 			ctx.HTTPError(http.StatusInternalServerError, "Error stat block")
 			return
@@ -591,7 +662,9 @@ func (r *artifactV4Routes) finalizeAzureServeDirect(ctx *ArtifactContext, req *F
 		actualLength = fi.Size()
 	}
 
+	ctx.setArtifactAttrs(attribute.Int64("artifact_chunks_total_size", actualLength))
 	if req.Size != actualLength {
+		ctx.artifactOutcome("refused_size_mismatch")
 		log.Error("Error merge chunks: length mismatch")
 		ctx.HTTPError(http.StatusInternalServerError, "Error merge chunks: length mismatch")
 		return
@@ -602,6 +675,7 @@ func (r *artifactV4Routes) finalizeAzureServeDirect(ctx *ArtifactContext, req *F
 	artifact.FileCompressedSize = actualLength
 	artifact.Status = actions_model.ArtifactStatusUploadConfirmed
 	if err := actions_model.UpdateArtifact(ctx, artifact, "file_size", "file_compressed_size", "status"); err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error UpdateArtifactByID: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "Error UpdateArtifactByID")
 		return
@@ -609,6 +683,7 @@ func (r *artifactV4Routes) finalizeAzureServeDirect(ctx *ArtifactContext, req *F
 }
 
 func (r *artifactV4Routes) listArtifacts(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_list", attribute.String("artifact_api", "v4")).end()
 	var req ListArtifactsRequest
 
 	if ok := r.parseProtobufBody(ctx, &req); !ok {
@@ -630,10 +705,12 @@ func (r *artifactV4Routes) listArtifacts(ctx *ArtifactContext) {
 		FinalizedArtifactsV4: true,
 	})
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error getting artifacts: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, err.Error())
 		return
 	}
+	ctx.setArtifactAttrs(listedArtifactAttrs(artifacts, runID, attemptIDs)...)
 
 	list := []*ListArtifactsResponse_MonolithArtifact{}
 
@@ -665,10 +742,13 @@ func (r *artifactV4Routes) listArtifacts(ctx *ArtifactContext) {
 	respData := ListArtifactsResponse{
 		Artifacts: list,
 	}
+	ctx.setArtifactAttrs(attribute.Int("artifacts_listed", len(list)))
+	ctx.artifactOutcome("done")
 	r.sendProtobufBody(ctx, &respData)
 }
 
 func (r *artifactV4Routes) getSignedArtifactURL(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_download", attribute.String("artifact_api", "v4"), attribute.String("artifact_download_step", "url")).end()
 	var req GetSignedArtifactURLRequest
 
 	if ok := r.parseProtobufBody(ctx, &req); !ok {
@@ -688,10 +768,16 @@ func (r *artifactV4Routes) getSignedArtifactURL(ctx *ArtifactContext) {
 	// get artifact by name
 	artifact, err := r.getDownloadableArtifactByName(ctx, runID, attemptIDs, artifactName)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			ctx.artifactOutcome("not_found")
+		} else {
+			ctx.failArtifact(err)
+		}
 		log.Error("Error artifact not found: %v", err)
 		ctx.HTTPError(http.StatusNotFound, "Error artifact not found")
 		return
 	}
+	ctx.setArtifactAttrs(servedArtifactAttrs(artifact)...)
 
 	respData := GetSignedArtifactURLResponse{}
 
@@ -705,14 +791,17 @@ func (r *artifactV4Routes) getSignedArtifactURL(ctx *ArtifactContext) {
 	if respData.SignedUrl == "" {
 		respData.SignedUrl = r.buildArtifactURL(ctx, "DownloadArtifact", artifactName, ctx.ActionTask.ID, artifact.ID)
 	}
+	ctx.artifactOutcome("done")
 	r.sendProtobufBody(ctx, &respData)
 }
 
 func (r *artifactV4Routes) downloadArtifact(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_download", attribute.String("artifact_api", "v4"), attribute.String("artifact_download_step", "content")).end()
 	task, artifactName, ok := r.verifySignature(ctx, "DownloadArtifact")
 	if !ok {
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int64("run_id", task.Job.RunID))
 	attemptIDs, ok := readableArtifactAttemptIDs(ctx, task)
 	if !ok {
 		return
@@ -721,19 +810,29 @@ func (r *artifactV4Routes) downloadArtifact(ctx *ArtifactContext) {
 	// get artifact by name
 	artifact, err := r.getDownloadableArtifactByName(ctx, task.Job.RunID, attemptIDs, artifactName)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			ctx.artifactOutcome("not_found")
+		} else {
+			ctx.failArtifact(err)
+		}
 		log.Error("Error artifact not found: %v", err)
 		ctx.HTTPError(http.StatusNotFound, "Error artifact not found")
 		return
 	}
+	ctx.setArtifactAttrs(servedArtifactAttrs(artifact)...)
 
 	err = actions.DownloadArtifactV4ReadStorage(ctx.Base, artifact)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error serve artifact: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, "failed to download artifact")
+		return
 	}
+	ctx.artifactOutcome("done")
 }
 
 func (r *artifactV4Routes) deleteArtifact(ctx *ArtifactContext) {
+	defer ctx.startArtifactOp("artifact_delete", attribute.String("artifact_api", "v4")).end()
 	var req DeleteArtifactRequest
 
 	if ok := r.parseProtobufBody(ctx, &req); !ok {
@@ -747,17 +846,30 @@ func (r *artifactV4Routes) deleteArtifact(ctx *ArtifactContext) {
 	// get artifact by name
 	artifact, err := r.getOwnAttemptArtifactByName(ctx, runID, ctx.ActionTask.Job.RunAttemptID, req.Name)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			ctx.artifactOutcome("not_found")
+		} else {
+			ctx.failArtifact(err)
+		}
 		log.Error("Error artifact not found: %v", err)
 		ctx.HTTPError(http.StatusNotFound, "Error artifact not found")
 		return
 	}
+	ctx.setArtifactAttrs(attribute.Int64("artifact_id", artifact.ID), attribute.Int64("artifact_run_id", artifact.RunID), attribute.Int64("artifact_run_attempt_id", artifact.RunAttemptID))
 
 	err = actions_model.SetArtifactNeedDeleteByRunAttempt(ctx, runID, ctx.ActionTask.Job.RunAttemptID, req.Name)
 	if err != nil {
+		ctx.failArtifact(err)
 		log.Error("Error deleting artifacts: %v", err)
 		ctx.HTTPError(http.StatusInternalServerError, err.Error())
 		return
 	}
+	remaining, err := db.GetEngine(ctx).Where(builder.Eq{"run_id": runID, "run_attempt_id": ctx.ActionTask.Job.RunAttemptID, "artifact_name": req.Name}.
+		And(builder.NotIn("status", actions_model.ArtifactStatusPendingDeletion, actions_model.ArtifactStatusDeleted))).Count(new(actions_model.ActionArtifact))
+	if err == nil {
+		ctx.setArtifactAttrs(attribute.Int64("artifacts_remaining", remaining))
+	}
+	ctx.artifactOutcome("done")
 
 	respData := DeleteArtifactResponse{
 		Ok:         true,

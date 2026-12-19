@@ -16,6 +16,7 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
 
 	"github.com/urfave/cli/v3"
 )
@@ -25,11 +26,11 @@ import (
 func argsSet(c *cli.Command, args ...string) error {
 	for _, a := range args {
 		if !c.IsSet(a) {
-			return errors.New(a + " is not set")
+			return util.NewInvalidArgumentErrorf("%s is not set", a)
 		}
 
 		if c.Value(a) == nil {
-			return errors.New(a + " is required")
+			return util.NewInvalidArgumentErrorf("%s is required", a)
 		}
 	}
 	return nil

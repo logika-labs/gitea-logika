@@ -14,6 +14,8 @@ import (
 	packages_service "gitea.dev/services/packages"
 
 	"github.com/opencontainers/go-digest"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Cleanup removes expired container data
@@ -36,6 +38,7 @@ func cleanupExpiredBlobUploads(ctx context.Context, olderThan time.Duration) err
 			return err
 		}
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("container_blob_uploads_removed", len(pbus)))
 
 	return nil
 }
@@ -52,6 +55,7 @@ func cleanupExpiredUploadedBlobs(ctx context.Context, olderThan time.Duration) e
 			return err
 		}
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("container_uploaded_blobs_removed", len(pfs)))
 
 	pvs, _, err := packages_model.SearchVersions(ctx, &packages_model.PackageSearchOptions{
 		Type: packages_model.TypeContainer,
@@ -75,6 +79,7 @@ func cleanupExpiredUploadedBlobs(ctx context.Context, olderThan time.Duration) e
 			return err
 		}
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("container_upload_versions_removed", len(pvs)))
 
 	return nil
 }

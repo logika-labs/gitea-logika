@@ -5,6 +5,7 @@ package common
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"sync"
@@ -13,6 +14,10 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type CompareRouterReq struct {
@@ -110,7 +115,28 @@ var validRefSuffix = sync.OnceValue(func() *regexp.Regexp {
 // ResolveRefWithSuffix resolves oriRef plus an optional revision suffix (^, ~N) to a RefName.
 // A nil error guarantees a usable RefName: an unsupported suffix yields an invalid-argument error
 // and an unresolvable ref yields a not-found error.
-func ResolveRefWithSuffix(ctx context.Context, gitRepo *git.Repository, oriRef, refSuffix string) (git.RefName, error) {
+func ResolveRefWithSuffix(ctx context.Context, gitRepo *git.Repository, oriRef, refSuffix string) (refName git.RefName, err error) {
+	_, span := tracer.Start(ctx, "compare_ref_resolve", trace.WithAttributes(
+		attribute.Int("ref_requested_length", len(oriRef)),
+		attribute.String("ref_suffix", util.EllipsisDisplayString(refSuffix, 64)),
+	))
+	defer func() {
+		outcome := "resolved"
+		switch {
+		case err == nil:
+			span.SetAttributes(attribute.String("ref_resolved", string(refName)))
+		case errors.Is(err, util.ErrInvalidArgument):
+			outcome = "refused_invalid"
+		case errors.Is(err, util.ErrNotExist):
+			outcome = "not_found"
+		default:
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if refSuffix == "" {
 		if refName := gitRepo.UnstableGuessRefByShortName(ctx, oriRef); refName != "" {
 			return refName, nil
@@ -150,6 +176,33 @@ func FindHeadRepo(ctx context.Context, baseRepo *repo_model.Repository, headUser
 }
 
 func GetHeadOwnerAndRepo(ctx context.Context, baseRepo *repo_model.Repository, compareReq *CompareRouterReq) (headOwner *user_model.User, headRepo *repo_model.Repository, err error) {
+	ctx, span := tracer.Start(ctx, "compare_head_resolve", trace.WithAttributes(
+		attribute.Int64("repo_id", baseRepo.ID),
+		attribute.Int64("owner_id", baseRepo.OwnerID),
+		attribute.Bool("repo_is_fork", baseRepo.IsFork),
+		attribute.Int64("repo_fork_id", baseRepo.ForkID),
+		attribute.String("head_owner_name_requested", compareReq.HeadOwner),
+		attribute.String("head_repo_name_requested", compareReq.HeadRepoName),
+	))
+	defer func() {
+		outcome := "resolved"
+		switch {
+		case err == nil:
+			span.SetAttributes(attribute.Int64("head_owner_id", headOwner.ID), attribute.Int64("head_repo_id", headRepo.ID), attribute.Int64("head_repo_owner_id", headRepo.OwnerID),
+				attribute.String("head_owner_name_found", headOwner.Name), attribute.String("head_repo_name_found", headRepo.Name),
+				attribute.Bool("head_repo_is_fork", headRepo.IsFork), attribute.Int64("head_repo_fork_id", headRepo.ForkID))
+		case errors.Is(err, util.ErrInvalidArgument):
+			outcome = "refused_invalid"
+		case errors.Is(err, util.ErrNotExist):
+			outcome = "not_found"
+		default:
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	if compareReq.HeadOwner == "" {
 		if compareReq.HeadRepoName != "" { // unsupported syntax
 			return nil, nil, util.ErrorWrap(util.ErrInvalidArgument, "head owner must be specified when head repo name is given")

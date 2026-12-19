@@ -15,7 +15,13 @@ import (
 	websocket_service "gitea.dev/services/websocket"
 
 	gitea_ws "github.com/coder/websocket"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/routers/web/websocket")
 
 const (
 	pingInterval = 30 * time.Second
@@ -30,9 +36,25 @@ const (
 )
 
 func Serve(ctx *context.Context) {
+	attrs := []attribute.KeyValue{
+		attribute.Bool("websocket_upgrade_requested", ctx.Req.Header.Get("Upgrade") != ""),
+		attribute.Bool("is_signed_in", ctx.IsSigned),
+	}
+	if ctx.Doer != nil {
+		attrs = append(attrs, attribute.Int64("actor_id", ctx.Doer.ID))
+	}
+	_, span := tracer.Start(ctx, "web_websocket_session", trace.WithAttributes(attrs...))
+	outcome, sent, backlogged, snapshot := "", 0, 0, 0
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome), attribute.Int64("websocket_messages_sent", int64(sent)),
+			attribute.Int64("websocket_backlog_messages", int64(backlogged)), attribute.Int64("websocket_snapshot_messages", int64(snapshot)))
+		span.End()
+	}()
+
 	// Answer plain GETs (health checks, crawlers) here; letting Accept reject them
 	// would log an error per request. Same reply it would have sent.
 	if ctx.Req.Header.Get("Upgrade") == "" {
+		outcome = "refused_no_upgrade"
 		ctx.Resp.Header().Set("Connection", "Upgrade")
 		ctx.Resp.Header().Set("Upgrade", "websocket")
 		ctx.Resp.WriteHeader(http.StatusUpgradeRequired)
@@ -40,7 +62,8 @@ func Serve(ctx *context.Context) {
 	}
 
 	if !ctx.IsSigned {
-		rejectUnauthenticated(ctx)
+		outcome = "refused_unauthenticated"
+		rejectUnauthenticated(ctx, span)
 		return
 	}
 
@@ -49,6 +72,9 @@ func Serve(ctx *context.Context) {
 
 	conn, err := gitea_ws.Accept(ctx.Resp, ctx.Req, nil)
 	if err != nil {
+		outcome = "failed_accept"
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		log.Error("websocket: accept failed: %v", err)
 		return
 	}
@@ -73,6 +99,8 @@ func Serve(ctx *context.Context) {
 		err := conn.Write(writeCtx, gitea_ws.MessageText, eventDataBytes)
 		if err != nil {
 			log.Trace("websocket: write failed: %v", err)
+		} else {
+			sent++
 		}
 		return err
 	}
@@ -81,8 +109,11 @@ func Serve(ctx *context.Context) {
 	for len(ch) > 0 {
 		backlog = append(backlog, <-ch)
 	}
-	for _, brokerPayload := range append(backlog, websocket_service.UserData(wsCtx, ctx.Doer)...) {
+	userData := websocket_service.UserData(wsCtx, ctx.Doer)
+	backlogged, snapshot = len(backlog), len(userData)
+	for _, brokerPayload := range append(backlog, userData...) {
 		if err := send(brokerPayload); err != nil {
+			outcome = "closed_write_failed" // the peer went away or stalled; not ours to fix
 			return
 		}
 	}
@@ -90,22 +121,27 @@ func Serve(ctx *context.Context) {
 	for {
 		select {
 		case <-wsCtx.Done():
+			outcome = "closed_by_peer"
 			return
 		case <-shutdownCtx.Done():
+			outcome = "closed_shutdown"
 			return
 		case <-pingTicker.C:
 			pingCtx, cancelPing := gocontext.WithTimeout(wsCtx, pingTimeout)
 			err := conn.Ping(pingCtx)
 			cancelPing()
 			if err != nil {
+				outcome = "closed_ping_failed"
 				log.Trace("websocket: ping failed: %v", err)
 				return
 			}
 		case brokerPayload, ok := <-ch:
 			if !ok {
+				outcome = "closed_broker"
 				return
 			}
 			if err := send(brokerPayload); err != nil {
+				outcome = "closed_write_failed"
 				return
 			}
 		}
@@ -113,9 +149,11 @@ func Serve(ctx *context.Context) {
 }
 
 // rejectUnauthenticated upgrades only to close, so clients stop reconnecting.
-func rejectUnauthenticated(ctx *context.Context) {
+func rejectUnauthenticated(ctx *context.Context, span trace.Span) {
 	conn, err := gitea_ws.Accept(ctx.Resp, ctx.Req, nil)
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		log.Error("websocket: accept failed: %v", err)
 		return
 	}

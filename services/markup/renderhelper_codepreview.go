@@ -21,9 +21,18 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 	gitea_context "gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
-func renderRepoFileCodePreview(ctx context.Context, opts markup.RenderCodePreviewOptions) (template.HTML, error) {
+func renderRepoFileCodePreview(ctx context.Context, opts markup.RenderCodePreviewOptions) (_ template.HTML, err error) {
+	ctx, span := tracer.Start(ctx, "markup_code_preview", trace.WithAttributes(
+		attribute.Int64("markup_line_start", int64(opts.LineStart)),
+		attribute.Int64("markup_line_stop", int64(opts.LineStop)),
+	))
+	outcome := ""
+	defer func() { endRenderSpan(span, &outcome, err) }()
 	opts.LineStop = max(opts.LineStop, opts.LineStart)
 	lineCount := opts.LineStop - opts.LineStart + 1
 	if lineCount <= 0 || lineCount > 140 /* GitHub at most show 140 lines */ {
@@ -38,14 +47,17 @@ func renderRepoFileCodePreview(ctx context.Context, opts markup.RenderCodePrevie
 
 	webCtx := gitea_context.GetWebContext(ctx)
 	if webCtx == nil {
+		outcome = "skipped_no_web_context"
 		return "", errors.New("context is not a web context")
 	}
 	doer := webCtx.Doer
+	span.SetAttributes(attribute.Int64("repo_id", dbRepo.ID), attribute.Int64("actor_id", actorID(doer)))
 
 	perms, err := access.GetDoerRepoPermission(ctx, dbRepo, doer)
 	if err != nil {
 		return "", err
 	}
+	span.SetAttributes(attribute.Int64("unit_access_mode", int64(perms.UnitAccessMode(unit.TypeCode))))
 	if !perms.CanRead(unit.TypeCode) {
 		return "", util.ErrPermissionDenied
 	}
@@ -67,7 +79,13 @@ func renderRepoFileCodePreview(ctx context.Context, opts markup.RenderCodePrevie
 		return "", err
 	}
 
-	if blob.Size(ctx) > setting.UI.MaxDisplayFileSize {
+	blobSize := blob.Size(ctx)
+	span.SetAttributes(
+		attribute.Int64("markup_blob_size", blobSize),
+		attribute.Int64("markup_max_display_size", setting.UI.MaxDisplayFileSize),
+	)
+	if blobSize > setting.UI.MaxDisplayFileSize {
+		outcome = "refused_too_large"
 		return "", errors.New("file is too large")
 	}
 
@@ -96,6 +114,7 @@ func renderRepoFileCodePreview(ctx context.Context, opts markup.RenderCodePrevie
 		lineCodes = append(lineCodes, line)
 	}
 	realLineStop := max(opts.LineStart, opts.LineStart+len(lineNums)-1)
+	span.SetAttributes(attribute.Int64("markup_preview_lines", int64(len(lineNums))))
 	highlightLines := code.HighlightSearchResultCode(opts.FilePath, language, lineNums, strings.Join(lineCodes, ""))
 
 	escapeStatus := &charset.EscapeStatus{}

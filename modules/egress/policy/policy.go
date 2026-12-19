@@ -13,10 +13,20 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/egress/policy")
 
 type Mode uint8
 
@@ -107,8 +117,28 @@ func (p *Policy) notAllowedError(target string) error {
 }
 
 func (p *Policy) checkAddr(host string, ip netip.AddrPort) error {
+	return p.checkAddrContext(context.Background(), "precheck", host, ip)
+}
+
+func (p *Policy) checkAddrContext(ctx context.Context, stage, host string, ip netip.AddrPort) (err error) {
 	ip = netip.AddrPortFrom(ip.Addr().Unmap(), ip.Port())
 	class := classifyAddr(ip.Addr())
+	_, span := tracer.Start(ctx, "egress_check", trace.WithAttributes(
+		attribute.String("egress_usage", p.usage),
+		attribute.String("egress_stage", stage),
+		attribute.String("egress_policy_mode", util.Iif(p.mode == Strict, "strict", "lax")),
+		attribute.String("egress_target_kind", util.Iif(host == "", "ip", "name")),
+		attribute.String("egress_ip_scope", ipScope(ip.Addr())),
+		attribute.String("egress_addr_class", class.String()),
+		attribute.Bool("egress_local_needs_ip_allow", p.localNeedsIPAllow),
+		attribute.Bool("egress_block_matched", p.block.MatchHostname(host, ip.Port()) || p.block.MatchIPAddr(ip)),
+		attribute.Bool("egress_allow_ip_matched", p.allow.MatchIPAddr(ip)),
+		attribute.Bool("egress_allow_host_matched", p.allow.MatchHostname(host, ip.Port())),
+	))
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", denyOutcome(class, err)))
+		span.End()
+	}()
 	if class == classReserved {
 		return fmt.Errorf("%s can not call reserved addresses, deny '%s'", p.usage, denyTarget(host, ip))
 	}
@@ -165,13 +195,18 @@ func denyTarget(host string, ip netip.AddrPort) string {
 
 // CheckHost pre-screens a target URL whose host name may be unresolved or an IP literal.
 func (p *Policy) CheckHost(u *url.URL) error {
+	return p.CheckHostContext(context.Background(), u)
+}
+
+// CheckHostContext is CheckHost logging its decision under ctx's span
+func (p *Policy) CheckHostContext(ctx context.Context, u *url.URL) error {
 	host, port := u.Hostname(), dialPort(u)
 	ip, err := netip.ParseAddr(host)
 	addrPort := netip.AddrPortFrom(ip, port)
 	if err == nil {
-		return p.checkAddr("", addrPort)
+		return p.checkAddrContext(ctx, "precheck", "", addrPort)
 	}
-	return p.checkAddr(host, addrPort) // invalid ip doesn't match anything
+	return p.checkAddrContext(ctx, "precheck", host, addrPort) // invalid ip doesn't match anything
 }
 
 // CheckHostIPs reports whether u's host may be called, it resolves the host and every address must pass as the dialer may pick any.
@@ -205,21 +240,38 @@ func (p *Policy) NewDialContext() func(ctx context.Context, network, addr string
 func (p *Policy) dialContext(allowProxies bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialer := net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-		if _, isProxy := p.proxyAddrs.Load(addr); !allowProxies || !isProxy {
-			host, _, err := net.SplitHostPort(addr) // the requested host, also on redirects where the request's Host is empty
+		_, isProxy := p.proxyAddrs.Load(addr)
+		if allowProxies && isProxy {
+			_, span := tracer.Start(ctx, "egress_proxy_dial", trace.WithAttributes(
+				attribute.String("egress_usage", p.usage),
+				attribute.String("egress_proxy_addr", addr), // the operator's proxy, not the user's target
+			))
+			conn, err := dialer.DialContext(ctx, network, addr)
+			outcome := "connected"
 			if err != nil {
-				return nil, err
-			}
-			dialer.Control = func(_, ipAddr string, _ syscall.RawConn) error {
-				addrPort, err := netip.ParseAddrPort(ipAddr)
-				if err != nil {
-					return fmt.Errorf("%s can only call HTTP servers via TCP, deny '%s(%s)': %w", p.usage, host, ipAddr, err)
+				outcome = util.Iif(ctx.Err() != nil, "cancelled", "failed")
+				if ctx.Err() == nil {
+					span.RecordError(err)
+					span.SetStatus(codes.Error, err.Error())
 				}
-				if err := p.checkAddr(host, addrPort); err != nil {
-					return fmt.Errorf("%w: %w", ErrDenied, err)
-				}
-				return nil
 			}
+			span.SetAttributes(attribute.String("outcome", outcome))
+			span.End()
+			return conn, err
+		}
+		host, _, err := net.SplitHostPort(addr) // the requested host, also on redirects where the request's Host is empty
+		if err != nil {
+			return nil, err
+		}
+		dialer.Control = func(_, ipAddr string, _ syscall.RawConn) error {
+			addrPort, err := netip.ParseAddrPort(ipAddr)
+			if err != nil {
+				return fmt.Errorf("%s can only call HTTP servers via TCP, deny '%s(%s)': %w", p.usage, host, ipAddr, err)
+			}
+			if err := p.checkAddrContext(ctx, "dial", host, addrPort); err != nil {
+				return fmt.Errorf("%w: %w", ErrDenied, err)
+			}
+			return nil
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}
@@ -249,4 +301,47 @@ func (p *Policy) NewHTTPTransport() *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+}
+
+// ipScope names the address's scope by the standard library alone, apart from classifyAddr's range tables
+func ipScope(ip netip.Addr) string {
+	switch {
+	case !ip.IsValid():
+		return "none"
+	case ip.IsUnspecified():
+		return "unspecified"
+	case ip.IsLoopback():
+		return "loopback"
+	case ip.IsPrivate():
+		return "private"
+	case ip.IsLinkLocalUnicast():
+		return "link_local"
+	case ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast():
+		return "multicast"
+	}
+	return "global"
+}
+
+func (c addrClass) String() string {
+	switch c {
+	case classPublic:
+		return "public"
+	case classRestricted:
+		return "restricted"
+	case classReserved:
+		return "reserved"
+	}
+	return "unknown"
+}
+
+func denyOutcome(class addrClass, err error) string {
+	switch {
+	case err == nil:
+		return "allowed"
+	case class == classReserved:
+		return "refused_reserved"
+	case strings.Contains(err.Error(), "can not call blocked"):
+		return "refused_blocked"
+	}
+	return "refused_not_allowed"
 }

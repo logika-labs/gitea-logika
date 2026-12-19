@@ -18,8 +18,12 @@ import (
 	"gitea.dev/modules/public"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/modules/util"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var matchedAssetFiles []assetFile
@@ -41,7 +45,7 @@ func newEmbeddedListCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "list",
 		Usage:  "List files matching the given pattern",
-		Action: runList,
+		Action: withCommandSpan(runList),
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:    "include-vendored",
@@ -56,7 +60,7 @@ func newEmbeddedViewCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "view",
 		Usage:  "View a file matching the given pattern",
-		Action: runView,
+		Action: withCommandSpan(runView),
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:    "include-vendored",
@@ -136,13 +140,38 @@ func runView(_ context.Context, c *cli.Command) error {
 	return nil
 }
 
-func runExtract(_ context.Context, c *cli.Command) error {
-	if err := runExtractDo(c); err != nil {
+func runExtract(ctx context.Context, c *cli.Command) (err error) {
+	_, span := tracer.Start(ctx, "embedded_extract", trace.WithAttributes(
+		attribute.Int64("extract_patterns", int64(c.NArg())),
+		attribute.Bool("extract_overwrite", c.Bool("overwrite")),
+		attribute.Bool("extract_rename", c.Bool("rename")),
+	))
+	var tally extractTally
+	defer func() {
+		outcome := ""
+		if err != nil {
+			outcome = refusalOf(err)
+		} else if tally.failed > 0 {
+			outcome = "partial"
+			span.SetStatus(codes.Error, fmt.Sprintf("%d of %d files failed to extract", tally.failed, len(matchedAssetFiles)))
+		}
+		span.SetAttributes(
+			attribute.Int64("extract_files_matched", int64(len(matchedAssetFiles))),
+			attribute.Int64("extract_files_written", tally.written),
+			attribute.Int64("extract_files_skipped_existing", tally.skipped),
+			attribute.Int64("extract_files_renamed", tally.renamed),
+			attribute.Int64("extract_files_failed", tally.failed),
+		)
+		endSpan(span, outcome, err)
+	}()
+	if err = runExtractDo(c, span, &tally); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
 		return err
 	}
 	return nil
 }
+
+type extractTally struct{ written, skipped, renamed, failed int64 }
 
 func runListDo(c *cli.Command) error {
 	if err := initEmbeddedExtractor(c); err != nil {
@@ -162,9 +191,9 @@ func runViewDo(c *cli.Command) error {
 	}
 
 	if len(matchedAssetFiles) == 0 {
-		return errors.New("no files matched the given pattern")
+		return util.NewNotExistErrorf("no files matched the given pattern")
 	} else if len(matchedAssetFiles) > 1 {
-		return errors.New("too many files matched the given pattern, try to be more specific")
+		return util.NewInvalidArgumentErrorf("too many files matched the given pattern, try to be more specific")
 	}
 
 	data, err := matchedAssetFiles[0].fs.ReadFile(matchedAssetFiles[0].name)
@@ -179,13 +208,13 @@ func runViewDo(c *cli.Command) error {
 	return nil
 }
 
-func runExtractDo(c *cli.Command) error {
+func runExtractDo(c *cli.Command, span trace.Span, tally *extractTally) error {
 	if err := initEmbeddedExtractor(c); err != nil {
 		return err
 	}
 
 	if c.NArg() == 0 {
-		return errors.New("a list of pattern of files to extract is mandatory (e.g. '**' for all)")
+		return util.NewInvalidArgumentErrorf("a list of pattern of files to extract is mandatory (e.g. '**' for all)")
 	}
 
 	destdir := "."
@@ -210,7 +239,7 @@ func runExtractDo(c *cli.Command) error {
 	if err != nil {
 		return fmt.Errorf("%s: %s", destdir, err)
 	} else if !fi.IsDir() {
-		return fmt.Errorf("destination %q is not a directory", destdir)
+		return util.NewInvalidArgumentErrorf("destination %q is not a directory", destdir)
 	}
 
 	cprintf(c, "Extracting to %s:\n", destdir)
@@ -219,8 +248,10 @@ func runExtractDo(c *cli.Command) error {
 	rename := c.Bool("rename")
 
 	for _, a := range matchedAssetFiles {
-		if err := extractAsset(c, destdir, a, overwrite, rename); err != nil {
+		if err := extractAsset(c, destdir, a, overwrite, rename, tally); err != nil {
 			// Non-fatal error
+			tally.failed++
+			span.RecordError(err)
 			_, _ = fmt.Fprintf(os.Stderr, "%s: %v\n", a.path, err)
 		}
 	}
@@ -228,7 +259,7 @@ func runExtractDo(c *cli.Command) error {
 	return nil
 }
 
-func extractAsset(c *cli.Command, d string, a assetFile, overwrite, rename bool) error {
+func extractAsset(c *cli.Command, d string, a assetFile, overwrite, rename bool, tally *extractTally) error {
 	dest := filepath.Join(d, filepath.FromSlash(a.path))
 	dir := filepath.Dir(dest)
 
@@ -250,6 +281,7 @@ func extractAsset(c *cli.Command, d string, a assetFile, overwrite, rename bool)
 		}
 	} else if !overwrite && !rename {
 		cprintf(c, "%s already exists; skipped.\n", dest)
+		tally.skipped++
 		return nil
 	} else if !fi.Mode().IsRegular() {
 		return fmt.Errorf("%s already exists, but it's not a regular file", dest)
@@ -257,6 +289,7 @@ func extractAsset(c *cli.Command, d string, a assetFile, overwrite, rename bool)
 		if err := os.Rename(dest, dest+".bak"); err != nil {
 			return fmt.Errorf("error creating backup for %s: %w", dest, err)
 		}
+		tally.renamed++
 		// Attempt to respect file permissions mask (even if user:group will be set anew)
 		perms = fi.Mode()
 	}
@@ -272,6 +305,7 @@ func extractAsset(c *cli.Command, d string, a assetFile, overwrite, rename bool)
 	}
 
 	cprintln(c, dest)
+	tally.written++
 
 	return nil
 }

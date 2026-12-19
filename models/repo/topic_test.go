@@ -80,3 +80,14 @@ func TestTopicValidator(t *testing.T) {
 	assert.False(t, repo_model.ValidateTopic("sixth-go-project-topic-with-excess-length"))
 	assert.False(t, repo_model.ValidateTopic(".foo"))
 }
+
+func TestGenerateAndRemoveTopics(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+
+	template := &repo_model.Repository{ID: 1, Topics: []string{"golang", "generated"}}
+	assert.NoError(t, repo_model.GenerateTopics(t.Context(), template, &repo_model.Repository{ID: 3}))
+	assert.Equal(t, 2, unittest.GetCount(t, &repo_model.RepoTopic{RepoID: 3}))
+
+	assert.NoError(t, repo_model.RemoveTopicsFromRepo(t.Context(), 3))
+	assert.Equal(t, 0, unittest.GetCount(t, &repo_model.RepoTopic{RepoID: 3}))
+}

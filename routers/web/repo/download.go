@@ -9,6 +9,7 @@ import (
 
 	auth_model "gitea.dev/models/auth"
 	git_model "gitea.dev/models/git"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/httpcache"
 	"gitea.dev/modules/httplib"
@@ -16,6 +17,7 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
 	"gitea.dev/routers/common"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
@@ -94,6 +96,9 @@ func getBlobForEntry(ctx *context.Context) (*git.Blob, *time.Time) {
 
 // SingleDownload download a file by repos path
 func SingleDownload(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "raw", unit.TypeCode)
+	defer span.End()
+
 	if !checkDownloadTokenScope(ctx) {
 		return
 	}
@@ -110,6 +115,9 @@ func SingleDownload(ctx *context.Context) {
 
 // SingleDownloadOrLFS download a file by repos path redirecting to LFS if necessary
 func SingleDownloadOrLFS(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "media", unit.TypeCode)
+	defer span.End()
+
 	if !checkDownloadTokenScope(ctx) {
 		return
 	}
@@ -126,6 +134,9 @@ func SingleDownloadOrLFS(ctx *context.Context) {
 
 // DownloadByID download a file by sha1 ID
 func DownloadByID(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "raw_blob", unit.TypeCode)
+	defer span.End()
+
 	if !checkDownloadTokenScope(ctx) {
 		return
 	}
@@ -146,6 +157,9 @@ func DownloadByID(ctx *context.Context) {
 
 // DownloadByIDOrLFS download a file by sha1 ID taking account of LFS
 func DownloadByIDOrLFS(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "media_blob", unit.TypeCode)
+	defer span.End()
+
 	if !checkDownloadTokenScope(ctx) {
 		return
 	}

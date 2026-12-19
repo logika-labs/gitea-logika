@@ -15,10 +15,18 @@ import (
 	texttemplate "text/template"
 
 	"gitea.dev/modules/graceful"
+	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/templates")
 
 type pageRenderer struct {
 	tmplRenderer *tmplRender
@@ -44,8 +52,31 @@ func (r *pageRenderer) TemplateLookup(tmpl string, templateCtx context.Context) 
 	return tmpls.Executor(tmpl, r.funcMap(templateCtx))
 }
 
-func (r *pageRenderer) HTML(w io.Writer, status int, tplName TplName, data any, templateCtx context.Context) error { //nolint:revive // we don't use ctx, only pass it to the template executor
+func (r *pageRenderer) HTML(w io.Writer, status int, tplName TplName, data any, templateCtx context.Context) (err error) { //nolint:revive // we don't use ctx, only pass it to the template executor
 	name := string(tplName)
+	spanParent := templateCtx
+	if spanParent == nil {
+		spanParent = context.Background()
+	}
+	_, span := tracer.Start(spanParent, "template_render", trace.WithAttributes(
+		attribute.String("template_name", name),
+		attribute.Int64("http_status", int64(status)),
+	))
+	counted := &countingWriter{w: w}
+	defer func() {
+		span.SetAttributes(attribute.Int64("template_bytes_written", counted.n))
+		switch {
+		case err == nil:
+			span.SetAttributes(attribute.String("outcome", "rendered"))
+		case httplib.IsClientOrNetworkError(spanParent, err):
+			span.SetAttributes(attribute.String("outcome", "client_gone"))
+		default:
+			span.SetAttributes(attribute.String("outcome", "failed"))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	if respWriter, ok := w.(http.ResponseWriter); ok {
 		if respWriter.Header().Get("Content-Type") == "" {
 			respWriter.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -56,7 +87,18 @@ func (r *pageRenderer) HTML(w io.Writer, status int, tplName TplName, data any, 
 	if err != nil {
 		return texttemplate.ExecError{Name: name, Err: err}
 	}
-	return t.Execute(w, data)
+	return t.Execute(counted, data)
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 var PageRenderer = sync.OnceValue(func() *pageRenderer {

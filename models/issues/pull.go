@@ -25,6 +25,9 @@ import (
 	"gitea.dev/modules/util"
 
 	"github.com/dlclark/regexp2/v2"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -160,8 +163,17 @@ func init() {
 }
 
 // DeletePullsByBaseRepoID deletes all pull requests by the base repository ID
-func DeletePullsByBaseRepoID(ctx context.Context, repoID int64) error {
+func DeletePullsByBaseRepoID(ctx context.Context, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "delete_repo_pulls"),
+		attribute.Int64("repo_id", repoID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	deleteCond := builder.Select("id").From("pull_request").Where(builder.Eq{"pull_request.base_repo_id": repoID})
+	var pullIDs []int64
+	if err = db.GetEngine(ctx).Table("pull_request").Where("base_repo_id = ?", repoID).Cols("id").Find(&pullIDs); err != nil {
+		return err
+	}
 
 	// Delete scheduled auto merges
 	if _, err := db.GetEngine(ctx).In("pull_id", deleteCond).
@@ -175,8 +187,25 @@ func DeletePullsByBaseRepoID(ctx context.Context, repoID int64) error {
 		return err
 	}
 
-	_, err := db.DeleteByBean(ctx, &PullRequest{BaseRepoID: repoID})
-	return err
+	affected, err := db.DeleteByBean(ctx, &PullRequest{BaseRepoID: repoID})
+	if err != nil {
+		return err
+	}
+	left, err := countRows(ctx, "pull_request", "base_repo_id = ?", repoID)
+	if err != nil {
+		return err
+	}
+	if len(pullIDs) > 0 {
+		for _, table := range []string{"pull_auto_merge", "review_state"} {
+			n, err := db.GetEngine(ctx).Table(table).In("pull_id", pullIDs).Count()
+			if err != nil {
+				return err
+			}
+			left += n
+		}
+	}
+	span.SetAttributes(attribute.Int64("bulk_rows_affected", affected), attribute.Int64("bulk_rows_left", left))
+	return nil
 }
 
 func (pr *PullRequest) String() string {
@@ -464,6 +493,15 @@ func (pr *PullRequest) IsFromFork() bool {
 
 // NewPullRequest creates new pull request with labels for repository.
 func NewPullRequest(ctx context.Context, repo *repo_model.Repository, issue *Issue, labelIDs []int64, uuids []string, pr *PullRequest) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_record_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("pull_base_repo_id", pr.BaseRepoID),
+		attribute.Int64("pull_head_repo_id", pr.HeadRepoID),
+		attribute.Int64("actor_id", actorID(issue.Poster)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		idx, err := db.GetNextResourceIndex(ctx, "issue_index", repo.ID)
 		if err != nil {
@@ -492,6 +530,27 @@ func NewPullRequest(ctx context.Context, repo *repo_model.Repository, issue *Iss
 		if err = db.Insert(ctx, pr); err != nil {
 			return fmt.Errorf("insert pull repo: %w", err)
 		}
+		var stored struct {
+			RepoID int64
+			Index  int64
+			IsPull bool
+		}
+		if _, err = db.GetEngine(ctx).Table("issue").Where("id = ?", issue.ID).Cols("repo_id", "`index`", "is_pull").Get(&stored.RepoID, &stored.Index, &stored.IsPull); err != nil {
+			return err
+		}
+		pulls, err := countRows(ctx, "pull_request", "issue_id = ?", issue.ID)
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int64("pull_id", pr.ID),
+			attribute.Int64("issue_id", issue.ID),
+			attribute.Int64("pull_index", pr.Index),
+			attribute.Int64("issue_index", stored.Index),
+			attribute.Int64("issue_repo_id", stored.RepoID),
+			attribute.Bool("issue_is_pull", stored.IsPull),
+			attribute.Int64("pull_rows_for_issue", pulls),
+		)
 		return nil
 	})
 }
@@ -637,14 +696,51 @@ func GetAllUnmergedAgitPullRequestByPoster(ctx context.Context, uid int64) ([]*P
 }
 
 // UpdateCols updates specific fields of pull request.
-func (pr *PullRequest) UpdateCols(ctx context.Context, cols ...string) error {
-	_, err := db.GetEngine(ctx).ID(pr.ID).Cols(cols...).Update(pr)
+func (pr *PullRequest) UpdateCols(ctx context.Context, cols ...string) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_record_update", trace.WithAttributes(
+		attribute.String("pull_update_kind", "cols"),
+		attribute.Int64("pull_id", pr.ID),
+		attribute.StringSlice("pull_cols", cols),
+		attribute.Int64("pull_status_requested", int64(pr.Status)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setPullState(ctx, span, pr.ID, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			err = setPullState(ctx, span, pr.ID, true)
+		}
+	}()
+	_, err = db.GetEngine(ctx).ID(pr.ID).Cols(cols...).Update(pr)
 	return err
 }
 
 // UpdateColsIfNotMerged updates specific fields of a pull request if it has not been merged
-func (pr *PullRequest) UpdateColsIfNotMerged(ctx context.Context, cols ...string) (int64, error) {
-	return db.GetEngine(ctx).Where("id = ? AND has_merged = ?", pr.ID, false).Cols(cols...).Update(pr)
+func (pr *PullRequest) UpdateColsIfNotMerged(ctx context.Context, cols ...string) (updated int64, err error) {
+	ctx, span := tracer.Start(ctx, "pull_record_update", trace.WithAttributes(
+		attribute.String("pull_update_kind", "cols_if_not_merged"),
+		attribute.Int64("pull_id", pr.ID),
+		attribute.StringSlice("pull_cols", cols),
+		attribute.Int64("pull_status_requested", int64(pr.Status)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setPullState(ctx, span, pr.ID, false); err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err == nil {
+			err = setPullState(ctx, span, pr.ID, true)
+		}
+	}()
+	updated, err = db.GetEngine(ctx).Where("id = ? AND has_merged = ?", pr.ID, false).Cols(cols...).Update(pr)
+	span.SetAttributes(attribute.Int64("pull_rows_updated", updated))
+	if err == nil && updated == 0 {
+		outcome = "skipped_merged"
+	}
+	return updated, err
 }
 
 // IsWorkInProgress determine if the Pull Request is a Work In Progress by its title
@@ -696,13 +792,30 @@ func (pr *PullRequest) GetWorkInProgressPrefix(ctx context.Context) string {
 }
 
 // UpdateCommitDivergence update Divergence of a pull request
-func (pr *PullRequest) UpdateCommitDivergence(ctx context.Context, ahead, behind int) error {
+func (pr *PullRequest) UpdateCommitDivergence(ctx context.Context, ahead, behind int) (err error) {
 	if pr.ID == 0 {
 		return errors.New("pull ID is 0")
 	}
+	ctx, span := tracer.Start(ctx, "pull_record_update", trace.WithAttributes(
+		attribute.String("pull_update_kind", "divergence"),
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("pull_commits_ahead_requested", int64(ahead)),
+		attribute.Int64("pull_commits_behind_requested", int64(behind)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setPullState(ctx, span, pr.ID, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			err = setPullState(ctx, span, pr.ID, true)
+		}
+	}()
+
 	pr.CommitsAhead = ahead
 	pr.CommitsBehind = behind
-	_, err := db.GetEngine(ctx).ID(pr.ID).Cols("commits_ahead", "commits_behind").Update(pr)
+	_, err = db.GetEngine(ctx).ID(pr.ID).Cols("commits_ahead", "commits_behind").Update(pr)
 	return err
 }
 
@@ -740,7 +853,22 @@ func (pr *PullRequest) GetHeadBranchLink(ctx context.Context) string {
 }
 
 // UpdateAllowEdits update if PR can be edited from maintainers
-func UpdateAllowEdits(ctx context.Context, pr *PullRequest) error {
+func UpdateAllowEdits(ctx context.Context, pr *PullRequest) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_record_update", trace.WithAttributes(
+		attribute.String("pull_update_kind", "allow_maintainer_edit"),
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Bool("pull_allow_maintainer_edit_requested", pr.AllowMaintainerEdit),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	if err = setPullState(ctx, span, pr.ID, false); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			err = setPullState(ctx, span, pr.ID, true)
+		}
+	}()
 	if _, err := db.GetEngine(ctx).ID(pr.ID).Cols("allow_maintainer_edit").Update(pr); err != nil {
 		return err
 	}
@@ -767,7 +895,15 @@ func HasEnoughApprovals(ctx context.Context, protectBranch *git_model.ProtectedB
 }
 
 // GetGrantedApprovalsCount returns the number of granted approvals for pr. A granted approval must be authored by a user in an approval whitelist.
-func GetGrantedApprovalsCount(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) int64 {
+func GetGrantedApprovalsCount(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) (approvals int64) {
+	ctx, span := tracer.Start(ctx, "pull_review_gate", reviewGateAttrs("approvals", protectBranch, pr, protectBranch.RequiredApprovals > 0))
+	setReviewGateCounts(ctx, span, pr)
+	var err error
+	outcome := "done"
+	defer func() {
+		span.SetAttributes(attribute.Int64("required_approvals", protectBranch.RequiredApprovals), attribute.Int64("approvals_counted", approvals))
+		endSpan(span, err, outcome)
+	}()
 	sess := db.GetEngine(ctx).Where("issue_id = ?", pr.IssueID).
 		And("type = ?", ReviewTypeApprove).
 		And("official = ?", true).
@@ -775,7 +911,7 @@ func GetGrantedApprovalsCount(ctx context.Context, protectBranch *git_model.Prot
 	if protectBranch.IgnoreStaleApprovals {
 		sess = sess.And("stale = ?", false)
 	}
-	approvals, err := sess.Count(new(Review))
+	approvals, err = sess.Count(new(Review))
 	if err != nil {
 		log.Error("GetGrantedApprovalsCount: %v", err)
 		return 0
@@ -784,8 +920,51 @@ func GetGrantedApprovalsCount(ctx context.Context, protectBranch *git_model.Prot
 	return approvals
 }
 
+func reviewGateAttrs(gate string, protectBranch *git_model.ProtectedBranch, pr *PullRequest, enabled bool) trace.SpanStartOption {
+	return trace.WithAttributes(
+		attribute.String("review_gate", gate),
+		attribute.Int64("issue_id", pr.IssueID),
+		attribute.Int64("protected_branch_rule_id", protectBranch.ID),
+		attribute.Bool("review_gate_enabled", enabled),
+		attribute.Bool("ignore_stale_approvals", protectBranch.IgnoreStaleApprovals),
+	)
+}
+
+// setReviewGateCounts logs the official reviews, counted apart from the gate's own query.
+func setReviewGateCounts(ctx context.Context, span trace.Span, pr *PullRequest) {
+	var counts struct {
+		Approvals      int64
+		StaleApprovals int64
+		Rejections     int64
+		Requests       int64
+	}
+	_, err := db.GetEngine(ctx).SQL("SELECT "+
+		"coalesce(sum(CASE WHEN type = ? AND dismissed = ? THEN 1 ELSE 0 END), 0) AS approvals, "+
+		"coalesce(sum(CASE WHEN type = ? AND dismissed = ? AND stale = ? THEN 1 ELSE 0 END), 0) AS stale_approvals, "+
+		"coalesce(sum(CASE WHEN type = ? AND dismissed = ? THEN 1 ELSE 0 END), 0) AS rejections, "+
+		"coalesce(sum(CASE WHEN type = ? THEN 1 ELSE 0 END), 0) AS requests "+
+		"FROM review WHERE issue_id = ? AND official = ?",
+		ReviewTypeApprove, false, ReviewTypeApprove, false, true, ReviewTypeReject, false, ReviewTypeRequest, pr.IssueID, true).
+		Get(&counts.Approvals, &counts.StaleApprovals, &counts.Rejections, &counts.Requests)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return
+	}
+	span.SetAttributes(
+		attribute.Int64("official_approvals", counts.Approvals),
+		attribute.Int64("official_stale_approvals", counts.StaleApprovals),
+		attribute.Int64("official_rejections", counts.Rejections),
+		attribute.Int64("official_review_requests", counts.Requests),
+	)
+}
+
 // MergeBlockedByRejectedReview returns true if merge is blocked by rejected reviews
-func MergeBlockedByRejectedReview(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) bool {
+func MergeBlockedByRejectedReview(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) (blocked bool) {
+	ctx, span := tracer.Start(ctx, "pull_review_gate", reviewGateAttrs("rejections", protectBranch, pr, protectBranch.BlockOnRejectedReviews))
+	setReviewGateCounts(ctx, span, pr)
+	var err error
+	defer func() { endSpan(span, err, util.Iif(blocked, "blocked", "passed")) }()
 	if !protectBranch.BlockOnRejectedReviews {
 		return false
 	}
@@ -804,7 +983,11 @@ func MergeBlockedByRejectedReview(ctx context.Context, protectBranch *git_model.
 
 // MergeBlockedByOfficialReviewRequests block merge because of some review request to official reviewer
 // of from official review
-func MergeBlockedByOfficialReviewRequests(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) bool {
+func MergeBlockedByOfficialReviewRequests(ctx context.Context, protectBranch *git_model.ProtectedBranch, pr *PullRequest) (blocked bool) {
+	ctx, span := tracer.Start(ctx, "pull_review_gate", reviewGateAttrs("official_requests", protectBranch, pr, protectBranch.BlockOnOfficialReviewRequests))
+	setReviewGateCounts(ctx, span, pr)
+	var err error
+	defer func() { endSpan(span, err, util.Iif(blocked, "blocked", "passed")) }()
 	if !protectBranch.BlockOnOfficialReviewRequests {
 		return false
 	}
@@ -982,8 +1165,15 @@ func TokenizeCodeOwnersLine(line string) []string {
 }
 
 // InsertPullRequests inserted pull requests
-func InsertPullRequests(ctx context.Context, prs ...*PullRequest) error {
+func InsertPullRequests(ctx context.Context, prs ...*PullRequest) (err error) {
+	ctx, span := tracer.Start(ctx, "migration_records_insert", trace.WithAttributes(
+		attribute.String("migration_record_kind", "pull"),
+		attribute.Int64("migration_records_requested", int64(len(prs))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		ids := make([]int64, 0, len(prs))
 		for _, pr := range prs {
 			if err := insertIssue(ctx, pr.Issue); err != nil {
 				return err
@@ -992,8 +1182,9 @@ func InsertPullRequests(ctx context.Context, prs ...*PullRequest) error {
 			if _, err := db.GetEngine(ctx).NoAutoTime().Insert(pr); err != nil {
 				return err
 			}
+			ids = append(ids, pr.ID)
 		}
-		return nil
+		return setMigratedStored(ctx, span, "pull_request", ids)
 	})
 }
 

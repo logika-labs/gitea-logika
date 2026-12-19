@@ -28,6 +28,7 @@ import (
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/web/explore"
 	user_setting "gitea.dev/routers/web/user/setting"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	auth_service "gitea.dev/services/auth"
 	"gitea.dev/services/context"
@@ -36,6 +37,8 @@ import (
 	"gitea.dev/services/mailer"
 	org_service "gitea.dev/services/org"
 	user_service "gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -117,6 +120,14 @@ func NewUser(ctx *context.Context) {
 // NewUserPost response for adding a new user
 func NewUserPost(ctx *context.Context) {
 	form := web.GetForm[*forms.AdminCreateUserForm](ctx)
+	op := webop.StartWebOp(ctx, "web_admin_user_create",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.String("requested_user_type", string(form.UserType)),
+		attribute.Int64("password_length", int64(len(form.Password))),
+		attribute.Int64("min_password_length", int64(setting.MinPasswordLength)),
+	)
+	defer op.End()
 	ctx.Data["Title"] = ctx.Tr("admin.users.new_account")
 	ctx.Data["PageIsAdminUsers"] = true
 	ctx.Data["DefaultUserVisibilityMode"] = setting.Service.DefaultUserVisibilityMode
@@ -126,6 +137,7 @@ func NewUserPost(ctx *context.Context) {
 		IsActive: optional.Some(true),
 	})
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("auth.Sources", err)
 		return
 	}
@@ -134,6 +146,7 @@ func NewUserPost(ctx *context.Context) {
 	ctx.Data["CanSendEmail"] = setting.MailService != nil
 
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplUserNew)
 		return
 	}
@@ -162,21 +175,26 @@ func NewUserPost(ctx *context.Context) {
 			u.LoginName = form.LoginName
 		}
 	}
+	op.SetWebAttrs(attribute.Int64("user_login_type", int64(u.LoginType)), attribute.Int64("user_type", int64(u.Type)))
 	if !u.IsTypeBot() && (u.LoginType == auth.NoType || u.LoginType == auth.Plain) {
 		if len(form.Password) < setting.MinPasswordLength {
+			op.Outcome("refused_password_too_short")
 			ctx.Data["Err_Password"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("auth.password_too_short", setting.MinPasswordLength), tplUserNew, &form)
 			return
 		}
 		if !password.IsComplexEnough(form.Password) {
+			op.Outcome("refused_password_complexity")
 			ctx.Data["Err_Password"] = true
 			ctx.RenderWithErrDeprecated(password.BuildComplexityError(ctx.Locale), tplUserNew, &form)
 			return
 		}
 		if err := password.IsPwned(ctx, form.Password); err != nil {
+			op.Outcome("refused_password_pwned")
 			ctx.Data["Err_Password"] = true
 			errMsg := ctx.Tr("auth.password_pwned", "https://haveibeenpwned.com/Passwords")
 			if password.IsErrIsPwnedRequest(err) {
+				op.Fail(err)
 				log.Error(err.Error())
 				errMsg = ctx.Tr("auth.password_pwned_err")
 			}
@@ -187,6 +205,7 @@ func NewUserPost(ctx *context.Context) {
 	}
 
 	if err := user_model.AdminCreateUser(ctx, u, &user_model.Meta{}, overwriteDefault); err != nil {
+		adminUserWriteRefusal(op, err)
 		var errNameReserved db.ErrNameReserved
 		var errNamePatternNotAllowed db.ErrNamePatternNotAllowed
 		var errNameCharsNotAllowed db.ErrNameCharsNotAllowed
@@ -216,6 +235,13 @@ func NewUserPost(ctx *context.Context) {
 		return
 	}
 
+	op.SetWebAttrs(attribute.Int64("user_id", u.ID))
+	if stored, err := user_model.GetUserByID(ctx, u.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("user_is_admin_after", stored.IsAdmin), attribute.Bool("user_is_active_after", stored.IsActive), attribute.Bool("user_password_set_after", stored.IsPasswordSet()))
+	}
+	op.Outcome("created")
 	if !user_model.IsEmailDomainAllowed(u.Email) {
 		ctx.Flash.Warning(ctx.Tr("form.email_domain_is_not_allowed", u.Email))
 	}
@@ -330,28 +356,51 @@ func ViewUser(ctx *context.Context) {
 }
 
 // getTargetBot loads the bot whose tokens an admin manages, other accounts manage their own
-func getTargetBot(ctx *context.Context) *user_model.User {
+func getTargetBot(ctx *context.Context, op *webop.Op) *user_model.User {
 	u, err := user_model.GetUserByID(ctx, ctx.PathParamInt64("userid"))
 	if err != nil {
+		if user_model.IsErrUserNotExist(err) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.NotFoundOrServerError("GetUserByID", user_model.IsErrUserNotExist, err)
 		return nil
 	}
+	op.SetWebAttrs(attribute.Int64("user_type", int64(u.Type)))
 	if !u.IsTypeBot() {
+		op.Outcome("refused_not_bot")
 		ctx.JSONError(ctx.Tr("admin.users.bot_token_only"))
 		return nil
 	}
 	return u
 }
 
+func startBotTokenOp(ctx *context.Context, action string) *webop.Op {
+	return webop.StartWebOp(ctx, "web_admin_bot_token",
+		attribute.String("bot_token_action", action),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", ctx.PathParamInt64("userid")),
+	)
+}
+
+// the token write itself logs web_access_token_create or web_access_token_delete beneath this span
 func NewBotTokenPost(ctx *context.Context) {
-	if u := getTargetBot(ctx); u != nil {
+	op := startBotTokenOp(ctx, "create")
+	defer op.End()
+	if u := getTargetBot(ctx, op); u != nil {
 		user_setting.CreateAccessToken(ctx, u)
+		op.Outcome("delegated")
 	}
 }
 
 func DeleteBotToken(ctx *context.Context) {
-	if u := getTargetBot(ctx); u != nil {
+	op := startBotTokenOp(ctx, "delete")
+	defer op.End()
+	if u := getTargetBot(ctx, op); u != nil {
 		user_setting.DeleteAccessToken(ctx, u)
+		op.Outcome("delegated")
 	}
 }
 
@@ -386,7 +435,24 @@ func EditUserPost(ctx *context.Context) {
 	}
 
 	form := web.GetForm[*forms.AdminEditUserForm](ctx)
+	op := webop.StartWebOp(ctx, "web_admin_user_edit",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", u.ID),
+		attribute.Bool("user_is_admin_before", u.IsAdmin),
+		attribute.Int64("user_type", int64(u.Type)),
+		attribute.String("requested_user_type", string(form.UserType)),
+		attribute.Bool("requested_admin", form.Admin),
+		attribute.Bool("requested_active", form.Active),
+		attribute.Bool("requested_restricted", form.Restricted),
+		attribute.Bool("requested_prohibit_login", form.ProhibitLogin),
+		attribute.Bool("reset_two_factor_requested", form.Reset2FA),
+		attribute.Int64("password_length", int64(len(form.Password))),
+		attribute.Int64("min_password_length", int64(setting.MinPasswordLength)),
+	)
+	defer op.End()
 	if ctx.HasError() {
+		op.Outcome("refused_form_invalid")
 		ctx.HTML(http.StatusOK, tplUserEdit)
 		return
 	}
@@ -395,6 +461,7 @@ func EditUserPost(ctx *context.Context) {
 
 	if form.UserName != "" {
 		if err := user_service.RenameUser(ctx, u, form.UserName, ctx.Doer); err != nil {
+			adminUserWriteRefusal(op, err)
 			switch {
 			case user_model.IsErrUserIsNotLocal(err):
 				ctx.Data["Err_UserName"] = true
@@ -441,6 +508,7 @@ func EditUserPost(ctx *context.Context) {
 	}
 
 	if err := user_service.UpdateAuth(ctx, u, authOpts); err != nil {
+		adminUserWriteRefusal(op, err)
 		switch {
 		case errors.Is(err, password.ErrMinLength):
 			ctx.Data["Err_Password"] = true
@@ -465,6 +533,7 @@ func EditUserPost(ctx *context.Context) {
 
 	if form.Email != "" {
 		if err := user_service.ReplacePrimaryEmailAddress(ctx, u, form.Email); err != nil {
+			adminUserWriteRefusal(op, err)
 			switch {
 			case user_model.IsErrEmailAlreadyUsed(err):
 				ctx.Data["Err_Email"] = true
@@ -499,6 +568,7 @@ func EditUserPost(ctx *context.Context) {
 	}
 
 	if err := user_service.UpdateUser(ctx, u, opts); err != nil {
+		adminUserWriteRefusal(op, err)
 		switch {
 		case user_model.IsErrDeleteLastAdminUser(err):
 			ctx.RenderWithErrDeprecated(ctx.Tr("auth.last_admin"), tplUserEdit, &form)
@@ -518,52 +588,101 @@ func EditUserPost(ctx *context.Context) {
 
 	if form.Reset2FA {
 		if _, _, err := auth.DisableTwoFactor(ctx, u.ID); err != nil {
+			op.Fail(err)
 			ctx.ServerError("auth.DisableTwoFactor", err)
 			return
 		}
 	}
+	if stored, err := user_model.GetUserByID(ctx, u.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("user_is_admin_after", stored.IsAdmin), attribute.Bool("user_is_active_after", stored.IsActive),
+			attribute.Bool("user_is_restricted_after", stored.IsRestricted), attribute.Bool("user_prohibit_login_after", stored.ProhibitLogin))
+	}
+	if enrolled, err := auth.HasTwoFactorOrWebAuthn(ctx, u.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("user_has_two_factor_after", enrolled))
+	}
+	op.Outcome("updated")
 
 	ctx.Flash.Success(ctx.Tr("admin.users.update_profile_success"))
 	ctx.Redirect(userLink)
 }
 
 func ImpersonateUser(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_user_impersonate",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", ctx.PathParamInt64("userid")),
+	)
+	defer op.End()
 	u, err := user_model.GetUserByID(ctx, ctx.PathParamInt64("userid"))
 	if err != nil {
+		if user_model.IsErrUserNotExist(err) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.JSONError("unable to get user")
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("user_type", int64(u.Type)))
 
 	if u.IsTypeBot() {
+		op.Outcome("refused_bot")
 		ctx.JSONError(ctx.Tr("admin.users.impersonate_bot_not_allowed"))
 		return
 	}
 
-	err = auth_service.ImpersonateUser(ctx.Session, u)
+	err = auth_service.ImpersonateUserContext(ctx, ctx.Session, u)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("unable to impersonate user", err)
 		return
 	}
+	op.Outcome("started")
 	audit.Record(ctx, audit_model.UserImpersonation, u)
 	ctx.JSONRedirect(setting.AppSubURL + "/user/settings")
 }
 
 // DeleteUser response for deleting a user
 func DeleteUser(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_user_delete",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", ctx.PathParamInt64("userid")),
+		attribute.Bool("purge_requested", ctx.FormBool("purge")),
+	)
+	defer op.End()
 	u, err := user_model.GetUserByID(ctx, ctx.PathParamInt64("userid"))
 	if err != nil {
+		if user_model.IsErrUserNotExist(err) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.ServerError("GetUserByID", err)
 		return
 	}
 
+	op.SetWebAttrs(attribute.Bool("user_is_admin_before", u.IsAdmin), attribute.Int64("owner_num_repos_before", int64(u.NumRepos)))
+	if orgs, err := org_model.GetUserOrganizations(ctx, u.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Int64("user_orgs_before", int64(len(orgs))))
+	}
+
 	// admin should not delete themself
 	if u.ID == ctx.Doer.ID {
+		op.Outcome("refused_self")
 		ctx.Flash.Error(ctx.Tr("admin.users.cannot_delete_self"))
 		ctx.Redirect(setting.AppSubURL + "/-/admin/users/" + url.PathEscape(ctx.PathParam("userid")))
 		return
 	}
 
 	if err = user_service.DeleteUser(ctx, u, ctx.FormBool("purge")); err != nil {
+		adminUserWriteRefusal(op, err)
 		switch {
 		case repo_model.IsErrUserOwnRepos(err):
 			ctx.Flash.Error(ctx.Tr("admin.users.still_own_repo"))
@@ -582,62 +701,123 @@ func DeleteUser(ctx *context.Context) {
 		}
 		return
 	}
+	if _, err := user_model.GetUserByID(ctx, u.ID); err == nil {
+		op.SetWebAttrs(attribute.Bool("user_exists_after", true))
+	} else if user_model.IsErrUserNotExist(err) {
+		op.SetWebAttrs(attribute.Bool("user_exists_after", false))
+	} else {
+		op.Error(err)
+	}
+	op.Outcome("deleted")
 	log.Trace("Account deleted by admin (%s): %s", ctx.Doer.Name, u.Name)
 
 	ctx.Flash.Success(ctx.Tr("admin.users.deletion_success"))
 	ctx.Redirect(setting.AppSubURL + "/-/admin/users")
 }
 
+func startUserOrgRemoveOp(ctx *context.Context, scope string) *webop.Op {
+	return webop.StartWebOp(ctx, "web_admin_user_org_remove",
+		attribute.String("org_remove_scope", scope),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", ctx.PathParamInt64("userid")),
+	)
+}
+
+// logUserOrgsLeft counts the user's organizations apart from the removal loop, and whether one named org still has them.
+func logUserOrgsLeft(ctx *context.Context, op *webop.Op, uid, orgID int64) {
+	if orgs, err := org_model.GetUserOrganizations(ctx, uid); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Int64("user_orgs_after", int64(len(orgs))))
+	}
+	if orgID == 0 {
+		return
+	}
+	if isMember, err := org_model.IsOrganizationMember(ctx, orgID, uid); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("org_member_after", isMember))
+	}
+}
+
 func RemoveUserFromOrg(ctx *context.Context) {
+	op := startUserOrgRemoveOp(ctx, "one")
+	defer op.End()
 	u := prepareUserInfo(ctx)
 	if ctx.Written() {
+		op.Outcome("refused_not_found") // a lookup error answers 500, which fails the span instead
 		return
 	}
 
 	orgID := ctx.PathParamInt64("org_id")
+	op.SetWebAttrs(attribute.Int64("org_id", orgID))
+	if orgs, err := org_model.GetUserOrganizations(ctx, u.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Int64("user_orgs_before", int64(len(orgs))))
+	}
 	org, err := org_model.GetOrgByID(ctx, orgID)
 	if err != nil {
+		op.Fail(err) // an unknown org answers 500 too
 		ctx.ServerError("GetOrgByID", err)
 		return
 	}
 
 	err = org_service.RemoveOrgUser(ctx, org, u)
+	logUserOrgsLeft(ctx, op, u.ID, org.ID)
 	if org_model.IsErrLastOrgOwner(err) {
+		op.SetWebAttrs(attribute.Int64("orgs_refused_last_owner", 1))
+		op.Outcome("refused_last_owner")
 		ctx.Flash.Error(ctx.Tr("form.last_org_owner"))
 		ctx.JSONRedirect("")
 		return
 	} else if err != nil {
+		op.Fail(err)
 		ctx.ServerError("RemoveOrgUser", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("orgs_removed", 1), attribute.Int64("orgs_refused_last_owner", 0), attribute.Int64("orgs_failed", 0))
+	op.Outcome("done")
 
 	ctx.Flash.Success(ctx.Tr("admin.users.org_removed", org.Name))
 	ctx.JSONRedirect("")
 }
 
 func RemoveUserFromAllOrgs(ctx *context.Context) {
+	op := startUserOrgRemoveOp(ctx, "all")
+	defer op.End()
 	u := prepareUserInfo(ctx)
 	if ctx.Written() {
+		op.Outcome("refused_not_found") // a lookup error answers 500, which fails the span instead
 		return
 	}
 
 	orgs, err := org_model.GetUserOrganizations(ctx, u.ID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetUserOrganizations", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("user_orgs_before", int64(len(orgs))))
 
-	removedCount := 0
+	removedCount, lastOwnerCount, failedCount := 0, 0, 0
 	for i := range orgs {
 		err = org_service.RemoveOrgUser(ctx, orgs[i], u)
 		if org_model.IsErrLastOrgOwner(err) {
+			lastOwnerCount++
 			continue
 		} else if err != nil {
+			failedCount++
+			op.Error(err)
 			log.Error("Failed to remove user %s from org %s: %v", u.Name, orgs[i].Name, err)
 			continue
 		}
 		removedCount++
 	}
+	op.SetWebAttrs(attribute.Int64("orgs_removed", int64(removedCount)), attribute.Int64("orgs_refused_last_owner", int64(lastOwnerCount)), attribute.Int64("orgs_failed", int64(failedCount)))
+	logUserOrgsLeft(ctx, op, u.ID, 0)
+	op.Outcome(util.Iif(removedCount < len(orgs), "partial", "done"))
 
 	if removedCount < len(orgs) {
 		ctx.Flash.Warning(ctx.Tr("admin.users.some_orgs_removed", removedCount, len(orgs)))
@@ -649,13 +829,18 @@ func RemoveUserFromAllOrgs(ctx *context.Context) {
 
 // AvatarPost response for change user's avatar request
 func AvatarPost(ctx *context.Context) {
+	form := web.GetForm[*forms.AvatarForm](ctx)
+	op := webop.StartAvatarOp(ctx, "admin", "update", ctx.PathParamInt64("userid"))
+	defer op.End()
 	u := prepareUserInfo(ctx)
 	if ctx.Written() {
+		op.Outcome("refused_not_found") // a lookup error answers 500, which fails the span instead
 		return
 	}
 
-	form := web.GetForm[*forms.AvatarForm](ctx)
-	if err := user_setting.UpdateAvatarSetting(ctx, form, u); err != nil {
+	err := user_setting.UpdateAvatarSetting(ctx, form, u)
+	webop.EndAvatarOp(ctx, op, u.ID, err, true)
+	if err != nil {
 		ctx.Flash.Error(err.Error())
 	} else {
 		ctx.Flash.Success(ctx.Tr("settings.update_user_avatar_success"))
@@ -666,14 +851,55 @@ func AvatarPost(ctx *context.Context) {
 
 // DeleteAvatar render delete avatar page
 func DeleteAvatar(ctx *context.Context) {
+	op := webop.StartAvatarOp(ctx, "admin", "delete", ctx.PathParamInt64("userid"))
+	defer op.End()
 	u := prepareUserInfo(ctx)
 	if ctx.Written() {
+		op.Outcome("refused_not_found") // a lookup error answers 500, which fails the span instead
 		return
 	}
 
-	if err := user_service.DeleteAvatar(ctx, u); err != nil {
+	err := user_service.DeleteAvatar(ctx, u)
+	webop.EndAvatarOp(ctx, op, u.ID, err, false)
+	if err != nil {
 		ctx.Flash.Error(err.Error())
 	}
 
 	ctx.JSONRedirect(setting.AppSubURL + "/-/admin/users/" + strconv.FormatInt(u.ID, 10))
+}
+
+// adminUserWriteRefusal names the refusal a user write's error stands for; anything else is a failure.
+func adminUserWriteRefusal(op *webop.Op, err error) {
+	switch {
+	case user_model.IsErrUserIsNotLocal(err):
+		op.Outcome("refused_not_local")
+	case user_model.IsErrUserAlreadyExist(err):
+		op.Outcome("refused_name_taken")
+	case db.IsErrNameReserved(err), db.IsErrNamePatternNotAllowed(err), db.IsErrNameCharsNotAllowed(err):
+		op.Outcome("refused_name_invalid")
+	case user_model.IsErrEmailAlreadyUsed(err):
+		op.Outcome("refused_email_taken")
+	case errors.As(err, new(user_model.ErrEmailInvalid)):
+		op.Outcome("refused_email_invalid")
+	case errors.Is(err, password.ErrMinLength):
+		op.Outcome("refused_password_too_short")
+	case errors.Is(err, password.ErrComplexity):
+		op.Outcome("refused_password_complexity")
+	case errors.Is(err, password.ErrIsPwned):
+		op.Outcome("refused_password_pwned")
+	case user_model.IsErrDeleteLastAdminUser(err):
+		op.Outcome("refused_last_admin")
+	case errors.Is(err, user_model.ErrBotCanNotBeAdmin):
+		op.Outcome("refused_bot_admin")
+	case repo_model.IsErrUserOwnRepos(err):
+		op.Outcome("refused_owns_repos")
+	case org_model.IsErrUserHasOrgs(err):
+		op.Outcome("refused_has_orgs")
+	case packages_model.IsErrUserOwnPackages(err):
+		op.Outcome("refused_owns_packages")
+	case errors.Is(err, util.ErrInvalidArgument):
+		op.Outcome("refused_invalid_argument")
+	default:
+		op.Fail(err)
+	}
 }

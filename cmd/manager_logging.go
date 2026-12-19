@@ -63,30 +63,42 @@ func newLoggingCommand() *cli.Command {
 	}
 }
 
-func runPauseLogging(ctx context.Context, c *cli.Command) error {
+func runPauseLogging(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "pause_logging")
+	var userMsg private.ResponseExtra
+	defer func() { endManagerSpan(span, userMsg, err) }()
 	setup(ctx, c.Bool("debug"))
-	userMsg := private.PauseLogging(ctx)
+	userMsg = private.PauseLogging(ctx)
 	_, _ = fmt.Fprintln(os.Stdout, userMsg)
 	return nil
 }
 
-func runResumeLogging(ctx context.Context, c *cli.Command) error {
+func runResumeLogging(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "resume_logging")
+	var userMsg private.ResponseExtra
+	defer func() { endManagerSpan(span, userMsg, err) }()
 	setup(ctx, c.Bool("debug"))
-	userMsg := private.ResumeLogging(ctx)
+	userMsg = private.ResumeLogging(ctx)
 	_, _ = fmt.Fprintln(os.Stdout, userMsg)
 	return nil
 }
 
-func runReleaseReopenLogging(ctx context.Context, c *cli.Command) error {
+func runReleaseReopenLogging(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "release_reopen_logging")
+	var userMsg private.ResponseExtra
+	defer func() { endManagerSpan(span, userMsg, err) }()
 	setup(ctx, c.Bool("debug"))
-	userMsg := private.ReleaseReopenLogging(ctx)
+	userMsg = private.ReleaseReopenLogging(ctx)
 	_, _ = fmt.Fprintln(os.Stdout, userMsg)
 	return nil
 }
 
-func runSetLogSQL(ctx context.Context, c *cli.Command) error {
+func runSetLogSQL(ctx context.Context, c *cli.Command) (err error) {
+	ctx, span := startManagerSpan(ctx, "set_log_sql")
+	var extra private.ResponseExtra
+	defer func() { endManagerSpan(span, extra, err) }()
 	setup(ctx, c.Bool("debug"))
 
-	extra := private.SetLogSQL(ctx, !c.Bool("off"))
+	extra = private.SetLogSQL(ctx, !c.Bool("off"))
 	return handleCliResponseExtra(extra)
 }

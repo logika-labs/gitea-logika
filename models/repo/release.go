@@ -21,6 +21,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -166,32 +168,107 @@ func IsReleaseExist(ctx context.Context, repoID int64, tagName string) (bool, er
 }
 
 // UpdateRelease updates all columns of a release
-func UpdateRelease(ctx context.Context, rel *Release) error {
+func UpdateRelease(ctx context.Context, rel *Release) (err error) {
+	ctx, span := tracer.Start(ctx, "release_record_update", trace.WithAttributes(
+		attribute.Int64("release_id", rel.ID),
+		attribute.Int64("repo_id", rel.RepoID),
+		attribute.Bool("release_is_draft", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE id = ? AND is_draft = ?", rel.ID, true) == 1),
+		attribute.Bool("release_is_tag", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE id = ? AND is_tag = ?", rel.ID, true) == 1),
+		attribute.Bool("release_is_draft_requested", rel.IsDraft),
+		attribute.Bool("release_is_tag_requested", rel.IsTag),
+		attribute.Bool("release_is_prerelease_requested", rel.IsPrerelease),
+		attribute.String("tag_name", rel.TagName),
+		attribute.Int64("release_publisher_id_requested", rel.PublisherID),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("release_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE id = ?", rel.ID)),
+				attribute.Int64("release_repo_id_after", countSQL(ctx, "SELECT repo_id FROM `release` WHERE id = ?", rel.ID)),
+				attribute.Bool("release_is_draft_after", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE id = ? AND is_draft = ?", rel.ID, true) == 1),
+				attribute.Bool("release_is_tag_after", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE id = ? AND is_tag = ?", rel.ID, true) == 1),
+				attribute.Bool("release_is_prerelease_after", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE id = ? AND is_prerelease = ?", rel.ID, true) == 1),
+				attribute.String("release_tag_name_after", readSQLString(ctx, "SELECT tag_name FROM `release` WHERE id = ?", rel.ID)),
+				attribute.Int64("release_publisher_id_after", countSQL(ctx, "SELECT publisher_id FROM `release` WHERE id = ?", rel.ID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
 	rel.Title = util.EllipsisDisplayString(rel.Title, 255)
-	_, err := db.GetEngine(ctx).ID(rel.ID).AllCols().Update(rel)
-	return err
+	if _, err = db.GetEngine(ctx).ID(rel.ID).AllCols().Update(rel); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
-func UpdateReleaseNumCommits(ctx context.Context, rel *Release) error {
-	_, err := db.GetEngine(ctx).ID(rel.ID).Cols("num_commits").Update(rel)
-	return err
+func UpdateReleaseNumCommits(ctx context.Context, rel *Release) (err error) {
+	ctx, span := tracer.Start(ctx, "release_num_commits_update", trace.WithAttributes(
+		attribute.Int64("release_id", rel.ID),
+		attribute.Int64("repo_id", rel.RepoID),
+		attribute.Int64("release_num_commits_requested", rel.NumCommits),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("release_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE id = ?", rel.ID)),
+				attribute.Int64("release_num_commits_after", countSQL(ctx, "SELECT num_commits FROM `release` WHERE id = ?", rel.ID)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).ID(rel.ID).Cols("num_commits").Update(rel); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 // AddReleaseAttachments adds a release attachments
 func AddReleaseAttachments(ctx context.Context, releaseID int64, attachmentUUIDs []string) (err error) {
+	ctx, span := tracer.Start(ctx, "release_attachments_add", trace.WithAttributes(
+		attribute.Int64("release_id", releaseID),
+		attribute.Int("attachments_requested", len(attachmentUUIDs)),
+	))
+	outcome := "failed"
+	defer func() {
+		if len(attachmentUUIDs) > 0 && err == nil {
+			linked, countErr := db.GetEngine(ctx).In("uuid", attachmentUUIDs).And("release_id = ?", releaseID).Count(new(Attachment))
+			if countErr != nil {
+				linked = -1
+			}
+			span.SetAttributes(attribute.Int64("attachments_release_linked_after", linked))
+		}
+		endSpan(span, outcome, err)
+	}()
 	rel, err := GetReleaseByID(ctx, releaseID)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("repo_id", rel.RepoID))
 
 	// Check attachments
 	attachments, err := GetAttachmentsByUUIDs(ctx, attachmentUUIDs)
 	if err != nil {
 		return fmt.Errorf("GetAttachmentsByUUIDs [uuids: %v]: %w", attachmentUUIDs, err)
 	}
+	if len(attachmentUUIDs) > 0 {
+		elsewhere, _ := db.GetEngine(ctx).In("uuid", attachmentUUIDs).And("(issue_id <> 0 OR comment_id <> 0 OR release_id <> 0)").Count(new(Attachment))
+		foreign, _ := db.GetEngine(ctx).In("uuid", attachmentUUIDs).And("repo_id <> 0 AND repo_id <> ?", rel.RepoID).Count(new(Attachment))
+		unsetRecent, _ := db.GetEngine(ctx).In("uuid", attachmentUUIDs).And("repo_id = 0 AND created_unix >= ?", LegacyAttachmentMissingRepoIDCutoff).Count(new(Attachment))
+		span.SetAttributes(
+			attribute.Int("attachments_found", len(attachments)),
+			attribute.Int64("attachments_already_linked", elsewhere),
+			attribute.Int64("attachments_foreign_repo", foreign),
+			attribute.Int64("attachments_repo_unset_recent", unsetRecent),
+		)
+	}
 
 	for i := range attachments {
 		if attachments[i].IssueID != 0 || attachments[i].CommentID != 0 || attachments[i].ReleaseID != 0 {
+			outcome = "refused_not_allowed"
 			return util.NewPermissionDeniedErrorf("attachment is already linked")
 		}
 
@@ -203,6 +280,7 @@ func AddReleaseAttachments(ctx context.Context, releaseID int64, attachmentUUIDs
 		}
 
 		if attachments[i].RepoID != rel.RepoID {
+			outcome = "refused_not_allowed"
 			return util.NewPermissionDeniedErrorf("attachment belongs to different repository")
 		}
 		attachments[i].ReleaseID = releaseID
@@ -211,7 +289,7 @@ func AddReleaseAttachments(ctx context.Context, releaseID int64, attachmentUUIDs
 			return fmt.Errorf("update attachment [%d]: %w", attachments[i].ID, err)
 		}
 	}
-
+	outcome = "done"
 	return err
 }
 
@@ -449,8 +527,19 @@ func GetReleaseAttachments(ctx context.Context, rels ...*Release) (err error) {
 }
 
 // UpdateReleasesMigrationsByType updates all migrated repositories' releases from gitServiceType to replace originalAuthorID to posterID
-func UpdateReleasesMigrationsByType(ctx context.Context, gitServiceType structs.GitServiceType, originalAuthorID string, posterID int64) error {
-	_, err := db.GetEngine(ctx).Table("release").
+func UpdateReleasesMigrationsByType(ctx context.Context, gitServiceType structs.GitServiceType, originalAuthorID string, posterID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "release_authors_remap", trace.WithAttributes(
+		attribute.String("git_service_type", gitServiceType.Name()),
+		attribute.Int64("user_id", posterID),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("release_rows_left", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE original_author_id = ? AND repo_id IN (SELECT id FROM repository WHERE original_service_type = ?)", originalAuthorID, gitServiceType)))
+		}
+		endSpan(span, outcome, err)
+	}()
+	affected, err := db.GetEngine(ctx).Table("release").
 		Where("repo_id IN (SELECT id FROM repository WHERE original_service_type = ?)", gitServiceType).
 		And("original_author_id = ?", originalAuthorID).
 		Update(map[string]any{
@@ -458,7 +547,12 @@ func UpdateReleasesMigrationsByType(ctx context.Context, gitServiceType structs.
 			"original_author":    "",
 			"original_author_id": 0,
 		})
-	return err
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("release_rows_affected", affected))
+	outcome = "done"
+	return nil
 }
 
 // PushUpdateDeleteTags updates a number of delete tags with context
@@ -509,8 +603,39 @@ func (r *Release) GetExternalName() string { return r.OriginalAuthor }
 func (r *Release) GetExternalID() int64 { return r.OriginalAuthorID }
 
 // InsertReleases migrates release
-func InsertReleases(ctx context.Context, rels ...*Release) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func InsertReleases(ctx context.Context, rels ...*Release) (err error) {
+	repoIDs := make(container.Set[int64])
+	attachmentsRequested := 0
+	for _, rel := range rels {
+		repoIDs.Add(rel.RepoID)
+		attachmentsRequested += len(rel.Attachments)
+	}
+	ids := repoIDs.Values()
+	countReleases := func(ctx context.Context) int64 {
+		n, countErr := db.GetEngine(ctx).In("repo_id", ids).Count(new(Release))
+		return util.Iif(countErr == nil, n, -1)
+	}
+	countAttachments := func(ctx context.Context) int64 {
+		n, countErr := db.GetEngine(ctx).Where(builder.In("release_id", builder.Select("id").From("`release`").Where(builder.In("repo_id", ids)))).Count(new(Attachment))
+		return util.Iif(countErr == nil, n, -1)
+	}
+	ctx, span := tracer.Start(ctx, "release_records_insert", trace.WithAttributes(
+		attribute.Int64("repo_id", util.Iif(len(ids) == 1 && len(rels) > 0, rels[0].RepoID, 0)),
+		attribute.Int("releases_requested", len(rels)),
+		attribute.Int("release_repos_requested", len(ids)),
+		attribute.Int("release_attachments_requested", attachmentsRequested),
+	))
+	outcome := "failed"
+	if len(ids) > 0 {
+		span.SetAttributes(attribute.Int64("repo_release_rows_before", countReleases(ctx)), attribute.Int64("release_attachment_rows_before", countAttachments(ctx)))
+	}
+	defer func() {
+		if err == nil && len(ids) > 0 {
+			span.SetAttributes(attribute.Int64("repo_release_rows_after", countReleases(ctx)), attribute.Int64("release_attachment_rows_after", countAttachments(ctx)))
+		}
+		endSpan(span, outcome, err)
+	}()
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		for _, rel := range rels {
 			if _, err := db.GetEngine(ctx).NoAutoTime().Insert(rel); err != nil {
 				return err
@@ -528,6 +653,11 @@ func InsertReleases(ctx context.Context, rels ...*Release) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 func FindTagsByCommitIDs(ctx context.Context, repoID int64, commitIDs ...string) (map[string][]*Release, error) {
@@ -544,7 +674,25 @@ func FindTagsByCommitIDs(ctx context.Context, repoID int64, commitIDs ...string)
 	return res, nil
 }
 
-func DeleteRepoReleases(ctx context.Context, repoID int64) error {
-	_, err := db.GetEngine(ctx).Where("repo_id = ?", repoID).Delete(new(Release))
-	return err
+func DeleteRepoReleases(ctx context.Context, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "release_records_delete_all", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("repo_release_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE repo_id = ?", repoID)),
+		attribute.Int64("release_rows_total_before", countSQL(ctx, "SELECT COUNT(*) FROM `release`")),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("releases_left", countSQL(ctx, "SELECT COUNT(*) FROM `release` WHERE repo_id = ?", repoID)),
+				attribute.Int64("release_rows_total_after", countSQL(ctx, "SELECT COUNT(*) FROM `release`")),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).Where("repo_id = ?", repoID).Delete(new(Release)); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }

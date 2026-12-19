@@ -19,6 +19,9 @@ import (
 
 	"connectrpc.com/connect"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -40,15 +43,32 @@ var withRunner = connect.WithInterceptors(connect.UnaryInterceptorFunc(func(unar
 		}
 		uuid := request.Header().Get(uuidHeaderKey)
 		token := request.Header().Get(tokenHeaderKey)
+		_, span := tracer.Start(ctx, "runner_auth", trace.WithAttributes(
+			attribute.String("runner_rpc_method", methodName),
+			attribute.Int("runner_uuid_length", len(uuid)),
+			attribute.Int("runner_auth_token_length", len(token)),
+		))
+		finish := func(outcome string, err error) {
+			if err != nil {
+				span.RecordError(err)
+				span.SetStatus(otelcodes.Error, err.Error())
+			}
+			span.SetAttributes(attribute.String("outcome", outcome))
+			span.End()
+		}
 
 		runner, err := actions_model.GetRunnerByUUID(ctx, uuid)
 		if err != nil {
 			if errors.Is(err, util.ErrNotExist) {
+				finish("refused_unregistered", nil)
 				return nil, status.Error(codes.Unauthenticated, "unregistered runner")
 			}
+			finish("failed", err)
 			return nil, status.Error(codes.Internal, err.Error())
 		}
+		span.SetAttributes(attribute.Int64("runner_id", runner.ID), attribute.Bool("runner_is_disabled", runner.IsDisabled))
 		if !verifyRunnerToken(runner, token) {
+			finish("refused_bad_token", nil)
 			return nil, status.Error(codes.Unauthenticated, "unregistered runner")
 		}
 
@@ -68,11 +88,14 @@ var withRunner = connect.WithInterceptors(connect.UnaryInterceptorFunc(func(unar
 			runner.LastOnline = timeutil.TimeStamp(now.Unix())
 			cols = append(cols, "last_online")
 		}
+		var updateErr error
 		if len(cols) > 0 {
-			if err := actions_model.UpdateRunner(ctx, runner, cols...); err != nil {
-				log.Error("can't update runner status: %v", err)
+			if updateErr = actions_model.UpdateRunner(ctx, runner, cols...); updateErr != nil {
+				log.Error("can't update runner status: %v", updateErr)
 			}
 		}
+		span.SetAttributes(attribute.StringSlice("runner_status_cols_persisted", cols))
+		finish("granted", updateErr) // a failed last-seen write still lets the runner in
 
 		ctx = context.WithValue(ctx, runnerCtxKey{}, runner)
 		return unaryFunc(ctx, request)

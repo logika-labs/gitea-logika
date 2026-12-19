@@ -15,7 +15,13 @@ import (
 	"gitea.dev/modules/proxy"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/turnstile")
 
 // httpClient returns an HTTP client that honors Gitea's proxy configuration.
 var httpClient = util.OnceValue[*http.Client]{
@@ -37,7 +43,14 @@ type Response struct {
 }
 
 // Verify calls Cloudflare Turnstile API to verify token
-func Verify(ctx context.Context, response string) (bool, error) {
+func Verify(ctx context.Context, response string) (success bool, err error) {
+	var answer captchaAnswer
+	ctx, span := tracer.Start(ctx, "captcha_verify", trace.WithAttributes(
+		attribute.String("captcha_provider", "turnstile"),
+		attribute.Int64("captcha_token_length", int64(len(strings.TrimSpace(response)))),
+	))
+	defer func() { answer.end(span, err) }()
+
 	// Cloudflare turnstile official access instruction address: https://developers.cloudflare.com/turnstile/get-started/server-side-validation/
 	post := url.Values{
 		"secret":   {setting.Service.CfTurnstileSecret},
@@ -56,6 +69,7 @@ func Verify(ctx context.Context, response string) (bool, error) {
 		return false, fmt.Errorf("Failed to send CAPTCHA response: %w", err)
 	}
 	defer resp.Body.Close()
+	answer.httpStatus = resp.StatusCode
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return false, fmt.Errorf("Failed to read CAPTCHA response: %w", err)
@@ -66,6 +80,10 @@ func Verify(ctx context.Context, response string) (bool, error) {
 		return false, fmt.Errorf("Failed to parse CAPTCHA response: %w", err)
 	}
 
+	answer.parsed, answer.success = true, jsonResponse.Success
+	for _, code := range jsonResponse.ErrorCodes {
+		answer.codes = append(answer.codes, string(code))
+	}
 	var respErr error
 	if len(jsonResponse.ErrorCodes) > 0 {
 		respErr = jsonResponse.ErrorCodes[0]

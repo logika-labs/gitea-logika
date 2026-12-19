@@ -14,7 +14,10 @@ import (
 	"gitea.dev/models/unit"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -40,6 +43,19 @@ func ParseMaxTokenPermissions(ctx *context.Context) *repo_model.ActionsTokenPerm
 		ret.UnitAccessModes[ut] = parseMaxPerm(ut)
 	}
 	return ret
+}
+
+// requestedMaxTokenModes counts the units the form asks to cap at write and at read, from the raw form values.
+func requestedMaxTokenModes(ctx *context.Context) (writes, reads int64) {
+	for _, ut := range repo_model.ActionsTokenUnitTypes {
+		switch ctx.FormString("max_unit_access_mode_" + strconv.Itoa(int(ut))) {
+		case "write":
+			writes++
+		case "read":
+			reads++
+		}
+	}
+	return writes, reads
 }
 
 // GeneralSettings renders the actions general settings page
@@ -98,22 +114,33 @@ func GeneralSettings(ctx *context.Context) {
 
 // UpdateGeneralSettings responses for actions general settings page
 func UpdateGeneralSettings(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_shared_write",
+		attribute.String("shared_action", "actions_general"),
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+	)
+	defer op.End()
 	rCtx, err := getRunnersCtx(ctx)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("getRunnersCtx", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("scope_owner_id", rCtx.OwnerID), attribute.Int64("scope_repo_id", rCtx.RepoID))
 
 	if !rCtx.IsOrg && !rCtx.IsUser {
+		op.Outcome("refused_not_in_scope")
 		ctx.NotFound(nil)
 		return
 	}
 
 	actionsCfg, err := actions_model.GetOwnerActionsConfig(ctx, rCtx.OwnerID)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("GetOwnerActionsConfig", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("allowed_cross_repos_before", int64(len(actionsCfg.AllowedCrossRepoIDs))))
 
 	if ctx.FormBool("cross_repo_add_target") {
 		targetRepoName := ctx.FormString("cross_repo_add_target_name")
@@ -121,12 +148,15 @@ func UpdateGeneralSettings(ctx *context.Context) {
 			targetRepo, err := repo_model.GetRepositoryByName(ctx, rCtx.OwnerID, targetRepoName)
 			if err != nil {
 				if repo_model.IsErrRepoNotExist(err) {
+					op.Outcome("refused_not_found")
 					ctx.JSONError("Repository doesn't exist")
 					return
 				}
+				op.Fail(err)
 				ctx.ServerError("GetRepositoryByName", err)
 				return
 			}
+			op.SetWebAttrs(attribute.Int64("item_id", targetRepo.ID), attribute.Int64("item_repo_id", targetRepo.ID), attribute.Int64("item_owner_id", targetRepo.OwnerID))
 			if !slices.Contains(actionsCfg.AllowedCrossRepoIDs, targetRepo.ID) {
 				actionsCfg.AllowedCrossRepoIDs = append(actionsCfg.AllowedCrossRepoIDs, targetRepo.ID)
 			}
@@ -139,9 +169,12 @@ func UpdateGeneralSettings(ctx *context.Context) {
 
 	// Update Token Permission Mode
 	tokenPermissionMode, tokenPermissionModeValid := util.EnumValue(repo_model.ActionsTokenPermissionMode(ctx.FormString("token_permission_mode")))
+	op.SetWebAttrs(attribute.String("token_permission_mode_requested", ctx.FormString("token_permission_mode")))
 	if tokenPermissionModeValid {
 		actionsCfg.TokenPermissionMode = tokenPermissionMode
 		enableMaxPermissions := ctx.FormBool("enable_max_permissions")
+		writes, reads := requestedMaxTokenModes(ctx)
+		op.SetWebAttrs(attribute.Bool("max_token_permissions_enabled_requested", enableMaxPermissions), attribute.Int64("max_token_write_units_requested", writes), attribute.Int64("max_token_read_units_requested", reads))
 		// Update Maximum Permissions (radio buttons: none/read/write)
 		if enableMaxPermissions {
 			actionsCfg.MaxTokenPermissions = ParseMaxTokenPermissions(ctx)
@@ -151,9 +184,33 @@ func UpdateGeneralSettings(ctx *context.Context) {
 	}
 
 	if err := actions_model.SetOwnerActionsConfig(ctx, rCtx.OwnerID, actionsCfg); err != nil {
+		op.Fail(err)
 		ctx.ServerError("SetOwnerActionsConfig", err)
 		return
 	}
+	if stored, err := actions_model.GetOwnerActionsConfig(ctx, rCtx.OwnerID); err != nil {
+		op.Error(err)
+	} else {
+		var writes, reads int64
+		if stored.MaxTokenPermissions != nil {
+			for _, mode := range stored.MaxTokenPermissions.UnitAccessModes {
+				switch mode {
+				case perm.AccessModeWrite:
+					writes++
+				case perm.AccessModeRead:
+					reads++
+				}
+			}
+		}
+		op.SetWebAttrs(
+			attribute.Int64("allowed_cross_repos_after", int64(len(stored.AllowedCrossRepoIDs))),
+			attribute.String("token_permission_mode_after", string(stored.TokenPermissionMode)),
+			attribute.Bool("max_token_permissions_enabled_after", stored.MaxTokenPermissions != nil),
+			attribute.Int64("max_token_write_units_after", writes),
+			attribute.Int64("max_token_read_units_after", reads),
+		)
+	}
+	op.Outcome("done")
 
 	ctx.Flash.Success(ctx.Tr("settings.saved_successfully"))
 	ctx.JSONRedirect("") // use JSONRedirect because frontend uses form-fetch-action

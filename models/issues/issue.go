@@ -25,6 +25,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm"
 )
@@ -764,15 +766,36 @@ func (issue *Issue) HasOriginalAuthor() bool {
 }
 
 // InsertIssues insert issues to database
-func InsertIssues(ctx context.Context, issues ...*Issue) error {
+func InsertIssues(ctx context.Context, issues ...*Issue) (err error) {
+	ctx, span := tracer.Start(ctx, "migration_records_insert", trace.WithAttributes(
+		attribute.String("migration_record_kind", "issue"),
+		attribute.Int64("migration_records_requested", int64(len(issues))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		ids := make([]int64, 0, len(issues))
 		for _, issue := range issues {
 			if err := insertIssue(ctx, issue); err != nil {
 				return err
 			}
+			ids = append(ids, issue.ID)
 		}
-		return nil
+		return setMigratedStored(ctx, span, "issue", ids)
 	})
+}
+
+// setMigratedStored counts, by a query of its own, the inserted records stored.
+func setMigratedStored(ctx context.Context, span trace.Span, table string, ids []int64) error {
+	stored := int64(0)
+	if len(ids) > 0 {
+		var err error
+		if stored, err = db.GetEngine(ctx).Table(table).In("id", ids).Count(); err != nil {
+			return err
+		}
+	}
+	span.SetAttributes(attribute.Int64("migration_records_stored", stored))
+	return nil
 }
 
 func insertIssue(ctx context.Context, issue *Issue) error {
@@ -807,8 +830,24 @@ func insertIssue(ctx context.Context, issue *Issue) error {
 }
 
 // ChangeIssueTimeEstimate changes the plan time of this issue, as the given user.
-func ChangeIssueTimeEstimate(ctx context.Context, issue *Issue, doer *user_model.User, timeEstimate int64) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func ChangeIssueTimeEstimate(ctx context.Context, issue *Issue, doer *user_model.User, timeEstimate int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_field_update", trace.WithAttributes(
+		attribute.String("issue_field", "time_estimate"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("issue_time_estimate_requested", timeEstimate),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setIssueFields(ctx, span, issue.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setIssueFields(ctx, span, issue.ID, true)
+			}
+		}()
 		if err := UpdateIssueCols(ctx, &Issue{ID: issue.ID, TimeEstimate: timeEstimate}, "time_estimate"); err != nil {
 			return fmt.Errorf("updateIssueCols: %w", err)
 		}

@@ -18,8 +18,9 @@ import (
 
 // VirtualSessionProvider represents a shadowed session provider implementation.
 type VirtualSessionProvider struct {
-	lock     sync.RWMutex
-	provider session.Provider
+	lock         sync.RWMutex
+	provider     session.Provider
+	providerName string
 }
 
 // Init initializes the cookie session provider with the given config.
@@ -52,6 +53,7 @@ func (o *VirtualSessionProvider) Init(gcLifetime int64, config string) error {
 	default:
 		return fmt.Errorf("VirtualSessionProvider: Unknown Provider: %s", opts.Provider)
 	}
+	o.providerName = opts.Provider
 	return o.provider.Init(gcLifetime, opts.ProviderConfig)
 }
 
@@ -60,7 +62,11 @@ func (o *VirtualSessionProvider) Read(sid string) (session.RawStore, error) {
 	o.lock.RLock()
 	defer o.lock.RUnlock()
 	if exist, err := o.provider.Exist(sid); err == nil && exist {
-		return o.provider.Read(sid)
+		store, err := o.provider.Read(sid)
+		if err != nil {
+			return nil, err
+		}
+		return &observedRawStore{RawStore: store, provider: o.providerName}, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("check if '%s' exist failed: %w", sid, err)
 	}
@@ -84,7 +90,11 @@ func (o *VirtualSessionProvider) Destroy(sid string) error {
 func (o *VirtualSessionProvider) Regenerate(oldsid, sid string) (session.RawStore, error) {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	return o.provider.Regenerate(oldsid, sid)
+	store, err := o.provider.Regenerate(oldsid, sid)
+	if err != nil {
+		return nil, err
+	}
+	return &observedRawStore{RawStore: store, provider: o.providerName}, nil
 }
 
 // Count counts and returns number of sessions.
@@ -153,7 +163,12 @@ func (s *VirtualStore) ID() string {
 }
 
 // Release releases resource and save data to provider.
-func (s *VirtualStore) Release() error {
+func (s *VirtualStore) Release() (err error) {
+	defer func() { recordBackendError(s.p.providerName, "save_new", err) }()
+	return s.release()
+}
+
+func (s *VirtualStore) release() error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	// Now need to lock the provider

@@ -14,13 +14,18 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 
 	"github.com/sergi/go-diff/diffmatchpatch"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetContentHistoryOverview get overview
 func GetContentHistoryOverview(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "repo_page_view", attribute.String("repo_page", "content_history_overview"))
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
@@ -40,6 +45,8 @@ func GetContentHistoryOverview(ctx *context.Context) {
 
 // GetContentHistoryList  get list
 func GetContentHistoryList(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "repo_page_view", attribute.String("repo_page", "content_history_list"))
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
@@ -139,6 +146,8 @@ func diffContentHistory(oldContent, newContent string) template.HTML {
 
 // GetContentHistoryDetail get detail
 func GetContentHistoryDetail(ctx *context.Context) {
+	span := repotrace.StartRepoHandler(ctx, "repo_page_view", attribute.String("repo_page", "content_history_detail"))
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
@@ -158,6 +167,7 @@ func GetContentHistoryDetail(ctx *context.Context) {
 	if history.CommentID != 0 {
 		var err error
 		if comment, err = issues_model.GetCommentByID(ctx, history.CommentID); err != nil {
+			span.Fail(err)
 			log.Error("can not get comment for issue content history %v. err=%v", historyID, err)
 			return
 		}
@@ -181,6 +191,8 @@ func GetContentHistoryDetail(ctx *context.Context) {
 
 // SoftDeleteContentHistory soft delete
 func SoftDeleteContentHistory(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "content_history_delete")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
@@ -198,9 +210,15 @@ func SoftDeleteContentHistory(ctx *context.Context) {
 	var err error
 
 	if history, err = issues_model.GetIssueContentHistoryByID(ctx, historyID); err != nil {
+		span.Fail(err)
 		log.Error("can not get issue content history %v. err=%v", historyID, err)
 		return
 	}
+	span.Span.SetAttributes(
+		attribute.Int64("history_issue_id", history.IssueID),
+		attribute.Int64("history_poster_id", history.PosterID),
+		attribute.Int64("content_poster_id", issue.PosterID),
+	)
 	if history.IssueID != issue.ID {
 		ctx.NotFound(issues_model.ErrCommentNotExist{})
 		return
@@ -211,9 +229,11 @@ func SoftDeleteContentHistory(ctx *context.Context) {
 	}
 	if commentID != 0 {
 		if comment, err = issues_model.GetCommentByID(ctx, commentID); err != nil {
+			span.Fail(err)
 			log.Error("can not get comment for issue content history %v. err=%v", historyID, err)
 			return
 		}
+		span.Span.SetAttributes(attribute.Int64("content_poster_id", comment.PosterID), attribute.Int64("comment_id", comment.ID))
 		if comment.IssueID != issue.ID {
 			ctx.NotFound(issues_model.ErrCommentNotExist{})
 			return
@@ -222,6 +242,7 @@ func SoftDeleteContentHistory(ctx *context.Context) {
 
 	canSoftDelete := canSoftDeleteContentHistory(ctx, issue, comment, history)
 	if !canSoftDelete {
+		span.Refuse("not_poster_or_writer")
 		ctx.JSON(http.StatusForbidden, map[string]any{
 			"message": "Can not delete the content history",
 		})
@@ -229,6 +250,7 @@ func SoftDeleteContentHistory(ctx *context.Context) {
 	}
 
 	err = issues_model.SoftDeleteIssueContentHistory(ctx, historyID)
+	span.Fail(err)
 	log.Debug("soft delete issue content history. issue=%d, comment=%d, history=%d", issue.ID, commentID, historyID)
 	ctx.JSON(http.StatusOK, map[string]any{
 		"ok": err == nil,

@@ -11,13 +11,18 @@ import (
 
 	actions_model "gitea.dev/models/actions"
 	auth_model "gitea.dev/models/auth"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/badge"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
 func GetWorkflowBadge(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "actions_badge", unit.TypeActions)
+	defer span.End()
+
 	context.CheckRepoScopedToken(ctx, ctx.Repo.Repository, auth_model.Read)
 	if ctx.Written() {
 		return

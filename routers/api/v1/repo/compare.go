@@ -4,14 +4,18 @@
 package repo
 
 import (
+	"cmp"
 	"net/http"
 
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	git_service "gitea.dev/services/git"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // CompareDiff compare two branches or commits
@@ -63,6 +67,8 @@ func CompareDiff(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_compare")
+	defer span.End()
 
 	if ctx.Repo.GitRepo == nil {
 		var err error
@@ -73,14 +79,17 @@ func CompareDiff(ctx *context.APIContext) {
 		}
 	}
 
-	compareInfo, closer := parseCompareInfo(ctx, ctx.PathParam("*"))
+	compareInfo, closer := parseCompareInfoLogged(ctx, ctx.PathParam("*"), span)
 	if ctx.Written() {
 		return
 	}
 	defer closer()
+	logCompareResolved(ctx, span, compareInfo)
 
 	// ?output=diff|patch returns the raw output, otherwise the JSON comparison is returned.
-	switch ctx.FormString("output") {
+	output := cmp.Or(ctx.FormString("output"), "json")
+	span.LogAPIAttrs(attribute.String("compare_output", output))
+	switch output {
 	case "diff":
 		downloadCompareDiffOrPatch(ctx, compareInfo, false)
 		return
@@ -115,6 +124,7 @@ func CompareDiff(ctx *context.APIContext) {
 		apiCommits = append(apiCommits, apiCommit)
 	}
 
+	span.LogAPIAttrs(attribute.Int("compare_commits_returned", len(apiCommits)))
 	ctx.JSON(http.StatusOK, &api.Compare{
 		TotalCommits: len(compareInfo.Commits),
 		Commits:      apiCommits,
@@ -135,5 +145,18 @@ func downloadCompareDiffOrPatch(ctx *context.APIContext, compareInfo *git_servic
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+}
+
+// logCompareResolved logs what the comparison used beside each side's commit re-read from git, apart from the resolution under judgement.
+func logCompareResolved(ctx *context.APIContext, span *utils.APISpan, ci *git_service.CompareInfo) {
+	span.LogAPIAttrs(attribute.String("base_commit_sha", ci.BaseCommitID), attribute.String("head_commit_sha", ci.HeadCommitID),
+		attribute.String("compare_base_sha", ci.CompareBase), attribute.Bool("compare_direct", ci.CompareSeparator == ".."),
+		attribute.Int("compare_commits", len(ci.Commits)))
+	if c, err := ctx.Repo.GitRepo.GetCommit(ctx, ci.BaseRef.String()); err == nil {
+		span.LogAPIAttrs(attribute.String("compare_base_sha_reread", c.ID.String()))
+	}
+	if c, err := ci.HeadGitRepo.GetCommit(ctx, ci.HeadRef.String()); err == nil {
+		span.LogAPIAttrs(attribute.String("compare_head_sha_reread", c.ID.String()))
 	}
 }

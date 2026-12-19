@@ -19,6 +19,8 @@ import (
 	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -324,15 +326,20 @@ func UpdateWebhookLastStatus(ctx context.Context, w *Webhook) error {
 // DeleteWebhookByID uses argument bean as query condition,
 // ID must be specified and do not assign unnecessary fields.
 func DeleteWebhookByID(ctx context.Context, id int64) (err error) {
+	ctx, span := tracer.Start(ctx, "webhook_delete", trace.WithAttributes(attribute.Int64("hook_id", id)))
+	outcome := "failed"
+	defer func() { endSpan(span, err, outcome) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		if count, err := db.DeleteByID[Webhook](ctx, id); err != nil {
 			return err
 		} else if count == 0 {
+			outcome = "refused_not_found"
 			return ErrWebhookNotExist{ID: id}
 		} else if _, err = db.DeleteByBean(ctx, &HookTask{HookID: id}); err != nil {
 			return err
 		}
-		return nil
+		outcome = "deleted"
+		return logHookTasksRemaining(ctx, span, id)
 	})
 }
 

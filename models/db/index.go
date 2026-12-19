@@ -10,6 +10,10 @@ import (
 	"strconv"
 
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ResourceIndex represents a resource index which could be used as issue/release and others
@@ -112,7 +116,24 @@ WHEN NOT MATCHED
 }
 
 // GetNextResourceIndex generates a resource index, it must run in the same transaction where the resource is created
-func GetNextResourceIndex(ctx context.Context, tableName string, groupID int64) (int64, error) {
+func GetNextResourceIndex(ctx context.Context, tableName string, groupID int64) (idx int64, err error) {
+	ctx, span := tracer.Start(ctx, "db_resource_index_next", trace.WithAttributes(
+		attribute.String("resource_index_table", tableName),
+		attribute.Int64("resource_group_id", groupID),
+	))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		} else {
+			span.SetAttributes(attribute.Int64("resource_index", idx))
+		}
+		span.End()
+	}()
+	return getNextResourceIndex(ctx, tableName, groupID)
+}
+
+func getNextResourceIndex(ctx context.Context, tableName string, groupID int64) (int64, error) {
 	switch {
 	case setting.Database.Type.IsPostgreSQL():
 		return postgresGetNextResourceIndex(ctx, tableName, groupID)

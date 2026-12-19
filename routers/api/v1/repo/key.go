@@ -24,6 +24,8 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // appendPrivateInformation appends the owner and key type information to api.PublicKey
@@ -80,6 +82,8 @@ func ListDeployKeys(ctx *context.APIContext) {
 	//     "$ref": "#/responses/DeployKeyList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListDeployKeys"))
+	defer span.End()
 
 	opts := deploykey_model.ListDeployKeysOptions{
 		ListOptions: utils.GetListOptions(ctx),
@@ -87,6 +91,8 @@ func ListDeployKeys(ctx *context.APIContext) {
 		KeyID:       ctx.FormInt64("key_id"),
 		Fingerprint: ctx.FormString("fingerprint"),
 	}
+	logListPage(ctx, span, opts.ListOptions)
+	span.LogAPIAttrs(attribute.Int64("key_id_filter", opts.KeyID), attribute.Int64("search_keyword_length", int64(len(opts.Fingerprint))))
 
 	keys, count, err := db.FindAndCount[deploykey_model.DeployKey](ctx, opts)
 	if err != nil {
@@ -94,13 +100,20 @@ func ListDeployKeys(ctx *context.APIContext) {
 		return
 	}
 
+	otherScope := 0
 	apiDeployKeys := make([]*api.DeployKey, len(keys))
 	for i := range keys {
+		if keys[i].RepoID != opts.RepoID || (opts.KeyID != 0 && keys[i].KeyID != opts.KeyID) || (opts.Fingerprint != "" && keys[i].Fingerprint != opts.Fingerprint) {
+			otherScope++
+		}
 		apiDeployKeys[i] = convert.ToDeployKey(ctx, ctx.Repo.Repository, keys[i])
 		if ctx.Doer.IsAdmin || ((ctx.Repo.Repository.ID == keys[i].RepoID) && (ctx.Doer.ID == ctx.Repo.Owner.ID)) {
-			apiDeployKeys[i], _ = appendPrivateInformation(ctx, apiDeployKeys[i], keys[i], ctx.Repo.Repository)
+			if apiDeployKeys[i], err = appendPrivateInformation(ctx, apiDeployKeys[i], keys[i], ctx.Repo.Repository); err != nil {
+				span.Fail(err)
+			}
 		}
 	}
+	logListResult(span, len(apiDeployKeys), count, otherScope)
 
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, &apiDeployKeys)
@@ -135,6 +148,8 @@ func GetDeployKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/DeployKey"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetDeployKey"))
+	defer span.End()
 
 	key, err := deploykey_model.GetDeployKeyByID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
 	if err != nil {
@@ -144,13 +159,16 @@ func GetDeployKey(ctx *context.APIContext) {
 
 	apiDeployKey := convert.ToDeployKey(ctx, ctx.Repo.Repository, key)
 	if ctx.Doer.IsAdmin || ((ctx.Repo.Repository.ID == key.RepoID) && (ctx.Doer.ID == ctx.Repo.Owner.ID)) {
-		apiDeployKey, _ = appendPrivateInformation(ctx, apiDeployKey, key, ctx.Repo.Repository)
+		if apiDeployKey, err = appendPrivateInformation(ctx, apiDeployKey, key, ctx.Repo.Repository); err != nil {
+			span.Fail(err)
+		}
 	}
 	ctx.JSON(http.StatusOK, apiDeployKey)
 }
 
 // HandleCheckKeyStringError handle check key error
 func HandleCheckKeyStringError(ctx *context.APIContext, err error) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.String("key_check_error_type", fmt.Sprintf("%T", err)))
 	if db.IsErrSSHDisabled(err) {
 		ctx.APIError(http.StatusUnprocessableEntity, "SSH is disabled")
 	} else if asymkey_model.IsErrKeyUnableVerify(err) {
@@ -207,6 +225,8 @@ func CreateDeployKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_deploy_key")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateKeyOption](ctx)
 	content, err := asymkey_model.CheckPublicKeyString(form.Key)
@@ -216,11 +236,27 @@ func CreateDeployKey(ctx *context.APIContext) {
 	}
 
 	accessMode := util.Iif(form.ReadOnly, perm.AccessModeRead, perm.AccessModeWrite)
+	span.LogAPIAttrs(attribute.Bool("deploy_key_read_only_requested", form.ReadOnly))
+	fingerprint, err := asymkey_model.CalcFingerprint(content)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	sameKey, err := db.Count[deploykey_model.DeployKey](ctx, deploykey_model.ListDeployKeysOptions{RepoID: ctx.Repo.Repository.ID, Fingerprint: fingerprint})
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.String("deploy_key_fingerprint_requested", fingerprint), attribute.Int64("deploy_keys_same_fingerprint_before", sameKey))
+	logDeployKeyNameUse(ctx, span, form.Title)
 	key, err := deploykey_model.AddDeployKeySSH(ctx, ctx.Repo.Repository.ID, form.Title, content, accessMode)
 	if err != nil {
+		span.LogAPIAttrs(attribute.String("key_add_error_type", fmt.Sprintf("%T", err)))
 		HandleAddKeyError(ctx, err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("key_id", key.ID), attribute.Int64("deploy_key_mode_after", int64(key.Mode)), attribute.Int64("deploy_key_repo_id_after", key.RepoID),
+		attribute.String("deploy_key_fingerprint_after", key.Fingerprint), attribute.String("deploy_key_kind", util.Iif(key.IsKeyTypeToken(), "token", "ssh")))
 	audit.Record(ctx, audit_model.RepositoryDeployKeyAdd, ctx.Repo.Repository, "deploy_key", key.Name)
 	ctx.JSON(http.StatusCreated, convert.ToDeployKey(ctx, ctx.Repo.Repository, key))
 }
@@ -256,14 +292,21 @@ func CreateDeployToken(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_deploy_token")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateDeployKeyTokenOption](ctx)
 	accessMode := util.Iif(form.ReadOnly, perm.AccessModeRead, perm.AccessModeWrite)
+	span.LogAPIAttrs(attribute.Bool("deploy_key_read_only_requested", form.ReadOnly))
+	logDeployKeyNameUse(ctx, span, form.Title)
 	key, err := deploykey_model.AddDeployKeyToken(ctx, ctx.Repo.Repository.ID, form.Title, accessMode)
 	if err != nil {
+		span.LogAPIAttrs(attribute.String("key_add_error_type", fmt.Sprintf("%T", err)))
 		HandleAddKeyError(ctx, err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("key_id", key.ID), attribute.Int64("deploy_key_mode_after", int64(key.Mode)), attribute.Int64("deploy_key_repo_id_after", key.RepoID),
+		attribute.String("deploy_key_kind", util.Iif(key.IsKeyTypeToken(), "token", "ssh")), attribute.Int("deploy_key_token_length", len(key.Token)))
 	audit.Record(ctx, audit_model.RepositoryDeployKeyAdd, ctx.Repo.Repository, "deploy_key", key.Name)
 
 	ctx.JSON(http.StatusCreated, convert.ToDeployKey(ctx, ctx.Repo.Repository, key))
@@ -298,16 +341,34 @@ func DeleteDeployKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_deploy_key")
+	defer span.End()
 
 	// a key that is already gone still leaves the caller with the state it asked for
 	if _, err := asymkey_service.DeleteDeployKey(ctx, ctx.Repo.Repository, ctx.PathParamInt64("id")); err != nil && !deploykey_model.IsErrDeployKeyNotExist(err) {
 		if asymkey_model.IsErrKeyAccessDenied(err) {
+			span.Outcome("refused_key_of_other_repo")
 			ctx.APIError(http.StatusForbidden, "You do not have access to this key")
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	_, err := deploykey_model.GetDeployKeyByID(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("id"))
+	if err != nil && !deploykey_model.IsErrDeployKeyNotExist(err) {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Int64("key_id", ctx.PathParamInt64("id")), attribute.Bool("key_exists_after", err == nil))
 
 	ctx.Status(http.StatusNoContent)
+}
+
+// logDeployKeyNameUse counts the repository's deploy keys already named like the new one.
+func logDeployKeyNameUse(ctx *context.APIContext, span *utils.APISpan, name string) {
+	n, err := db.GetEngine(ctx).Where("repo_id = ? AND name = ?", ctx.Repo.Repository.ID, name).Count(new(deploykey_model.DeployKey))
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("deploy_keys_same_name_before", n))
 }

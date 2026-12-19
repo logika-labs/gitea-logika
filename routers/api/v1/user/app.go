@@ -5,21 +5,27 @@
 package user
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
 	audit_model "gitea.dev/models/audit"
 	auth_model "gitea.dev/models/auth"
 	"gitea.dev/models/db"
+	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListAccessTokens list all the access tokens
@@ -48,6 +54,8 @@ func ListAccessTokens(ctx *context.APIContext) {
 	//     "$ref": "#/responses/AccessTokenList"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListAccessTokens"))
+	defer span.End()
 
 	opts := auth_model.ListAccessTokensOptions{UserID: ctx.ContextUser.ID, ListOptions: utils.GetListOptions(ctx)}
 
@@ -58,7 +66,11 @@ func ListAccessTokens(ctx *context.APIContext) {
 	}
 
 	apiTokens := make([]*api.AccessToken, len(tokens))
+	otherOwner := 0
 	for i := range tokens {
+		if tokens[i].UID != ctx.ContextUser.ID {
+			otherOwner++
+		}
 		apiTokens[i] = &api.AccessToken{
 			ID:             tokens[i].ID,
 			Name:           tokens[i].Name,
@@ -69,6 +81,7 @@ func ListAccessTokens(ctx *context.APIContext) {
 		}
 	}
 
+	span.LogAPIAttrs(listAttrs(ctx, ctx.ContextUser.ID, opts.PageSize, len(apiTokens), count, otherOwner, 0)...)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, &apiTokens)
 }
@@ -99,12 +112,19 @@ func CreateAccessToken(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_user_create_access_token")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateAccessTokenOption](ctx)
 
 	t := &auth_model.AccessToken{
 		UID:  ctx.ContextUser.ID,
 		Name: form.Name,
+	}
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Bool("actor_is_admin", ctx.IsUserSiteAdmin()),
+		attribute.StringSlice("new_token_scopes_requested", form.Scopes))
+	if parent, ok := ctx.Data["ApiTokenScope"].(auth_model.AccessTokenScope); ok {
+		span.LogAPIAttrs(attribute.StringSlice("token_scopes", parent.StringSlice()))
 	}
 
 	exist, err := auth_model.AccessTokenByNameExists(ctx, t)
@@ -113,6 +133,7 @@ func CreateAccessToken(ctx *context.APIContext) {
 		return
 	}
 	if exist {
+		span.Outcome("refused_name_taken")
 		ctx.APIError(http.StatusBadRequest, "access token name has been used already")
 		return
 	}
@@ -137,6 +158,7 @@ func CreateAccessToken(ctx *context.APIContext) {
 			return
 		}
 		if !hasScope {
+			span.Outcome("refused_broader_scope")
 			ctx.APIError(http.StatusForbidden, "cannot create an access token with a broader scope than the authenticating token")
 			return
 		}
@@ -153,6 +175,11 @@ func CreateAccessToken(ctx *context.APIContext) {
 	}
 
 	audit.Record(ctx, audit_model.UserAccessTokenAdd, ctx.ContextUser, "token", t.Name, "token_scope", t.Scope)
+	if stored, err := auth_model.GetAccessTokenByID(ctx, t.ID, ctx.ContextUser.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.StringSlice("new_token_scopes_after", stored.Scope.StringSlice()), attribute.Int64("token_owner_id_after", stored.UID))
+	}
 
 	ctx.JSON(http.StatusCreated, &api.AccessToken{
 		Name:           t.Name,
@@ -190,6 +217,8 @@ func DeleteAccessToken(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_user_delete_access_token")
+	defer span.End()
 
 	token := ctx.PathParam("id")
 	tokenID, _ := strconv.ParseInt(token, 0, 64)
@@ -221,10 +250,18 @@ func DeleteAccessToken(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.Int64("token_id", t.ID), attribute.Int64("token_owner_id", t.UID))
 
 	if err := auth_model.DeleteAccessTokenByID(ctx, t.ID, ctx.ContextUser.ID); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if _, err := auth_model.GetAccessTokenByID(ctx, t.ID, ctx.ContextUser.ID); err == nil {
+		span.LogAPIAttrs(attribute.Bool("token_exists_after", true))
+	} else if errors.Is(err, util.ErrNotExist) {
+		span.LogAPIAttrs(attribute.Bool("token_exists_after", false))
+	} else {
+		span.Fail(err)
 	}
 
 	audit.Record(ctx, audit_model.UserAccessTokenRemove, ctx.ContextUser, "token", t.Name)
@@ -250,8 +287,12 @@ func CreateOauth2Application(ctx *context.APIContext) {
 	//     "$ref": "#/responses/OAuth2Application"
 	//   "400":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_user_create_oauth2_application")
+	defer span.End()
 
 	data := web.GetForm[*api.CreateOAuth2ApplicationOptions](ctx)
+	span.LogAPIAttrs(attribute.Int("oauth2_redirect_uri_count", len(data.RedirectURIs)), attribute.Bool("oauth2_app_confidential_requested", data.ConfidentialClient))
+	span.LogAPIAttrs(redirectURIAttrs(data.RedirectURIs)...)
 	if invalidURI := forms.DetectInvalidOAuth2ApplicationRedirectURI(data.RedirectURIs); invalidURI != "" {
 		ctx.APIError(http.StatusBadRequest, "invalid redirect URI: "+invalidURI)
 		return
@@ -264,11 +305,14 @@ func CreateOauth2Application(ctx *context.APIContext) {
 		SkipSecondaryAuthorization: data.SkipSecondaryAuthorization,
 	})
 	if err != nil {
+		span.Fail(err) // a database error answered 400
 		ctx.APIError(http.StatusBadRequest, "error creating oauth2 application")
 		return
 	}
+	logStoredOAuth2App(ctx, span, app.ID)
 	secret, err := app.GenerateClientSecret(ctx)
 	if err != nil {
+		span.Fail(err)
 		ctx.APIError(http.StatusBadRequest, "error creating application secret")
 		return
 	}
@@ -298,9 +342,12 @@ func ListOauth2Applications(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/OAuth2ApplicationList"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListOauth2Applications"))
+	defer span.End()
 
+	listOptions := utils.GetListOptions(ctx)
 	apps, total, err := db.FindAndCount[auth_model.OAuth2Application](ctx, auth_model.FindOAuth2ApplicationsOptions{
-		ListOptions: utils.GetListOptions(ctx),
+		ListOptions: listOptions,
 		OwnerID:     ctx.Doer.ID,
 	})
 	if err != nil {
@@ -309,11 +356,16 @@ func ListOauth2Applications(ctx *context.APIContext) {
 	}
 
 	apiApps := make([]*api.OAuth2Application, len(apps))
+	otherOwner := 0
 	for i := range apps {
+		if apps[i].UID != ctx.Doer.ID {
+			otherOwner++
+		}
 		apiApps[i] = convert.ToOAuth2Application(apps[i])
 		apiApps[i].ClientSecret = "" // Hide secret on application list
 	}
 
+	span.LogAPIAttrs(listAttrs(ctx, ctx.Doer.ID, listOptions.PageSize, len(apiApps), total, otherOwner, 0)...)
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, &apiApps)
 }
@@ -337,6 +389,9 @@ func DeleteOauth2Application(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_delete_oauth2_application")
+	defer span.End()
+
 	appID := ctx.PathParamInt64("id")
 	app, err := auth_model.GetOAuth2ApplicationByID(ctx, appID)
 	if err != nil {
@@ -347,6 +402,14 @@ func DeleteOauth2Application(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("oauth2_app_id", app.ID), attribute.Int64("oauth2_app_owner_id", app.UID))
+	defer func() {
+		if left, err := db.GetEngine(ctx).ID(appID).Count(new(auth_model.OAuth2Application)); err != nil {
+			span.Fail(err)
+		} else {
+			span.LogAPIAttrs(attribute.Int64("oauth2_app_rows_left", left))
+		}
+	}()
 	if err := auth_model.DeleteOAuth2Application(ctx, appID, ctx.Doer.ID); err != nil {
 		if auth_model.IsErrOAuthApplicationNotFound(err) {
 			ctx.APIErrorNotFound()
@@ -380,6 +443,9 @@ func GetOauth2Application(ctx *context.APIContext) {
 	//     "$ref": "#/responses/OAuth2Application"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.GetOauth2Application"))
+	defer span.End()
+
 	appID := ctx.PathParamInt64("id")
 	app, err := auth_model.GetOAuth2ApplicationByID(ctx, appID)
 	if err != nil {
@@ -390,6 +456,7 @@ func GetOauth2Application(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("oauth2_app_id", app.ID), attribute.Int64("oauth2_app_owner_id", app.UID))
 	if app.UID != ctx.Doer.ID {
 		ctx.APIErrorNotFound()
 		return
@@ -426,9 +493,17 @@ func UpdateOauth2Application(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_update_oauth2_application")
+	defer span.End()
+
 	appID := ctx.PathParamInt64("id")
 
 	data := web.GetForm[*api.CreateOAuth2ApplicationOptions](ctx)
+	span.LogAPIAttrs(attribute.Int64("oauth2_app_id", appID), attribute.Int("oauth2_redirect_uri_count", len(data.RedirectURIs)), attribute.Bool("oauth2_app_confidential_requested", data.ConfidentialClient))
+	span.LogAPIAttrs(redirectURIAttrs(data.RedirectURIs)...)
+	if found, err := auth_model.GetOAuth2ApplicationByID(ctx, appID); err == nil {
+		span.LogAPIAttrs(attribute.Int64("oauth2_app_owner_id", found.UID))
+	}
 	if invalidURI := forms.DetectInvalidOAuth2ApplicationRedirectURI(data.RedirectURIs); invalidURI != "" {
 		ctx.APIError(http.StatusBadRequest, "invalid redirect URI: "+invalidURI)
 		return
@@ -450,8 +525,10 @@ func UpdateOauth2Application(ctx *context.APIContext) {
 		}
 		return
 	}
+	logStoredOAuth2App(ctx, span, app.ID)
 	app.ClientSecret, err = app.GenerateClientSecret(ctx)
 	if err != nil {
+		span.Fail(err) // a database error answered 400
 		ctx.APIError(http.StatusBadRequest, "error updating application secret")
 		return
 	}
@@ -459,4 +536,38 @@ func UpdateOauth2Application(ctx *context.APIContext) {
 	audit.Record(ctx, audit_model.UserOAuth2ApplicationUpdate, ctx.Doer, "oauth2_application", app.Name)
 
 	ctx.JSON(http.StatusOK, convert.ToOAuth2Application(app))
+}
+
+// logStoredOAuth2App reads the application back, so the rule sees what was stored rather than what was meant.
+func logStoredOAuth2App(ctx *context.APIContext, span *utils.APISpan, id int64) {
+	stored, err := auth_model.GetOAuth2ApplicationByID(ctx, id)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(
+		attribute.Int64("oauth2_app_id", stored.ID),
+		attribute.Int64("oauth2_app_owner_id_after", stored.UID),
+		attribute.Int("oauth2_redirect_uri_count_after", len(stored.RedirectURIs)),
+		attribute.Bool("oauth2_app_confidential_after", stored.ConfidentialClient),
+	)
+}
+
+func redirectURIAttrs(uris []string) []attribute.KeyValue {
+	nonHTTP, customAllowed := 0, 0
+	for _, u := range uris {
+		scheme, _, _ := strings.Cut(u, ":")
+		if s := strings.ToLower(scheme); s == "http" || s == "https" {
+			continue
+		}
+		nonHTTP++
+		if slices.Contains(setting.OAuth2.CustomSchemes, scheme) {
+			customAllowed++
+		}
+	}
+	return []attribute.KeyValue{
+		attribute.Int("oauth2_redirect_uri_non_http_count", nonHTTP),
+		attribute.Int("oauth2_redirect_uri_custom_allowed_count", customAllowed),
+		attribute.Bool("oauth2_custom_schemes_allowed", len(setting.OAuth2.CustomSchemes) > 0),
+	}
 }

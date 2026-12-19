@@ -4,6 +4,7 @@
 package base
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -11,12 +12,19 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
+	"math"
 	"strconv"
 	"time"
 
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/base")
 
 // EncodeSha256 string to sha256 hex value.
 func EncodeSha256(str string) string {
@@ -32,8 +40,19 @@ func ShortSha(sha1 string) string {
 }
 
 // VerifyTimeLimitCode verify time limit code
-func VerifyTimeLimitCode(now time.Time, data string, minutes int, code string) bool {
+func VerifyTimeLimitCode(now time.Time, data string, minutes int, code string) (valid bool) {
+	outcome, ageMinutes := "valid", int64(-1)
+	defer func() {
+		_, span := tracer.Start(context.Background(), "time_limit_code_verify", trace.WithAttributes(
+			attribute.Int64("code_length", int64(len(code))),
+			attribute.Int64("code_lifetime_minutes", int64(minutes)),
+			attribute.Int64("code_age_minutes", ageMinutes),
+			attribute.String("outcome", outcome),
+		))
+		span.End()
+	}()
 	if len(code) <= 18 {
+		outcome = "refused_malformed"
 		return false
 	}
 
@@ -44,12 +63,18 @@ func VerifyTimeLimitCode(now time.Time, data string, minutes int, code string) b
 	// check code
 	retCode := CreateTimeLimitCode(data, aliveTime, startTimeStr, nil)
 	if subtle.ConstantTimeCompare([]byte(retCode), []byte(code)) != 1 {
+		outcome = "refused_mismatch"
 		return false
 	}
 
 	// check time is expired or not: startTime <= now && now < startTime + minutes
 	startTime, _ := time.ParseInLocation("200601021504", startTimeStr, time.Local)
-	return (startTime.Before(now) || startTime.Equal(now)) && now.Before(startTime.Add(time.Minute*time.Duration(minutes)))
+	ageMinutes = int64(math.Floor(now.Sub(startTime).Minutes()))
+	valid = (startTime.Before(now) || startTime.Equal(now)) && now.Before(startTime.Add(time.Minute*time.Duration(minutes)))
+	if !valid {
+		outcome = util.Iif(now.Before(startTime), "refused_not_yet_valid", "refused_expired")
+	}
+	return valid
 }
 
 // TimeLimitCodeLength default value for time limit code

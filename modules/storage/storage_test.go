@@ -167,7 +167,11 @@ func testStorageURLContentTypeAndDisposition(t *testing.T, objStore ObjectStorag
 func testStorageGeneral(t *testing.T, objStore ObjectStorage) {
 	t.Run("StorageAccess", func(t *testing.T) { testStorageAccess(t, objStore) })
 
-	if _, ok := objStore.(*LocalStorage); ok {
+	inner := objStore
+	if o, ok := objStore.(*observedStorage); ok {
+		inner = o.ObjectStorage
+	}
+	if _, ok := inner.(*LocalStorage); ok {
 		t.Skipf("Skipping tests for local storage")
 	}
 	t.Run("StorageURLContentTypeAndDisposition", func(t *testing.T) { testStorageURLContentTypeAndDisposition(t, objStore) })

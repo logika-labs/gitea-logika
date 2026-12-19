@@ -5,13 +5,22 @@ package queue
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"runtime/pprof"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"gitea.dev/modules/log"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/queue")
 
 var (
 	noNotifyChan   chan struct{}
@@ -102,11 +111,64 @@ func (q *WorkerPoolQueue[T]) doWorkerHandle(batch []T) {
 		q.workerNumMu.Unlock()
 	}()
 
-	unhandled := q.safeHandler(batch...)
+	q.handleBatch(handleModeWorker, batch)
+}
+
+const (
+	handleModeWorker    = "worker"    // returned items are requeued
+	handleModeImmediate = "immediate" // the "immediate" queue has nowhere to requeue
+	handleModeShutdown  = "shutdown"  // the last try: returned items are lost
+)
+
+// handleBatch is one unit of work of the queue: the handler's call on a batch and what becomes of the items it returns
+func (q *WorkerPoolQueue[T]) handleBatch(mode string, batch []T) {
+	var err error
+	var returned, requeued, lost int
+	outcome := "done"
+	_, span := tracer.Start(context.Background(), "queue_batch_handle", trace.WithNewRoot(), trace.WithAttributes(
+		attribute.String("queue_name", q.GetName()),
+		attribute.String("queue_type", q.baseQueueType),
+		attribute.String("queue_handle_mode", mode),
+		attribute.Int64("queue_items_in", int64(len(batch))),
+	))
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("queue_items_returned", int64(returned)),
+			attribute.Int64("queue_items_requeued", int64(requeued)),
+			attribute.Int64("queue_items_lost", int64(lost)),
+			attribute.String("outcome", outcome),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
+	unhandled, panicErr := q.safeHandler(batch...)
+	if panicErr != nil {
+		outcome, lost, err = "panicked", len(batch), panicErr
+		return
+	}
+	returned = len(unhandled)
+	if returned == 0 {
+		return
+	}
+	switch mode {
+	case handleModeImmediate:
+		outcome, lost = "dropped_immediate", returned
+		return
+	case handleModeShutdown:
+		outcome, lost = "lost_on_shutdown", returned
+		err = fmt.Errorf("queue %q lost %d items its handler returned while shutting down", q.GetName(), returned)
+		return
+	}
+
 	// if none of the items were handled, it should back-off for a few seconds
 	// in this case the handler (eg: document indexer) may have encountered some errors/failures
 	if len(unhandled) == len(batch) && unhandledItemRequeueDuration.Load() != 0 {
 		if q.isFlushing.Load() {
+			outcome, lost = "dropped_flushing", returned
 			return // do not requeue items when flushing, since all items failed, requeue them will continue failing.
 		}
 		log.Error("Queue %q failed to handle batch of %d items, backoff for a few seconds", q.GetName(), len(batch))
@@ -117,32 +179,50 @@ func (q *WorkerPoolQueue[T]) doWorkerHandle(batch []T) {
 		case <-time.After(time.Duration(unhandledItemRequeueDuration.Load())):
 		}
 	}
+	var pushErrs []error
 	for _, item := range unhandled {
-		if err := q.Push(item); err != nil {
-			if !q.basePushForShutdown(item) {
-				log.Error("Failed to requeue item for queue %q when calling handler: %v", q.GetName(), err)
-			}
+		pushErr := q.Push(item)
+		if pushErr == nil {
+			requeued++
+			continue
 		}
+		if shuttingDown, failed := q.basePushForShutdown(item); shuttingDown {
+			requeued += 1 - failed
+			lost += failed
+			if failed > 0 {
+				pushErrs = append(pushErrs, pushErr)
+			}
+		} else {
+			lost++
+			pushErrs = append(pushErrs, pushErr)
+			log.Error("Failed to requeue item for queue %q when calling handler: %v", q.GetName(), pushErr)
+		}
+	}
+	outcome = "requeued"
+	if lost > 0 {
+		outcome = "requeue_failed"
+		err = fmt.Errorf("queue %q lost %d of %d items to requeue: %w", q.GetName(), lost, returned, errors.Join(pushErrs...))
 	}
 }
 
 // basePushForShutdown tries to requeue items into the base queue when the WorkerPoolQueue is shutting down.
-// If the queue is shutting down, it returns true and try to push the items
+// If the queue is shutting down, it returns true and try to push the items, with how many of them failed
 // Otherwise it does nothing and returns false
-func (q *WorkerPoolQueue[T]) basePushForShutdown(items ...T) bool {
+func (q *WorkerPoolQueue[T]) basePushForShutdown(items ...T) (shuttingDown bool, failed int) {
 	shutdownTimeout := time.Duration(q.shutdownTimeout.Load())
 	if shutdownTimeout == 0 {
-		return false
+		return false, 0
 	}
 	ctxShutdown, ctxShutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer ctxShutdownCancel()
 	for _, item := range items {
 		// if there is still any error, the queue can do nothing instead of losing the items
 		if err := q.baseQueue.PushItem(ctxShutdown, q.marshal(item)); err != nil {
+			failed++
 			log.Error("Failed to requeue item for queue %q when shutting down: %v", q.GetName(), err)
 		}
 	}
-	return true
+	return true, failed
 }
 
 func resetIdleTicker(t *time.Ticker, dur time.Duration) {
@@ -283,6 +363,78 @@ func (q *WorkerPoolQueue[T]) isCtxRunCanceled() bool {
 	}
 }
 
+// doShutdown drains the items still on the fly when the queue stops, and requeues or handles them
+func (q *WorkerPoolQueue[T]) doShutdown(wg *workerGroup[T]) {
+	defer close(q.shutdownDone)
+	q.ctxRunCancel()
+
+	var err error
+	var drained, corrupt, requeued, lost int
+	outcome := "requeued"
+	shutdownTimeout := time.Duration(q.shutdownTimeout.Load())
+	_, span := tracer.Start(context.Background(), "queue_shutdown", trace.WithNewRoot(), trace.WithAttributes(
+		attribute.String("queue_name", q.GetName()),
+		attribute.String("queue_type", q.baseQueueType),
+		attribute.Int64("queue_shutdown_timeout_ms", shutdownTimeout.Milliseconds()),
+	))
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("queue_items_in", int64(drained)),
+			attribute.Int64("queue_items_corrupt", int64(corrupt)),
+			attribute.Int64("queue_items_requeued", int64(requeued)),
+			attribute.Int64("queue_items_lost", int64(lost)),
+			attribute.String("outcome", outcome),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
+	// drain all data on the fly
+	// since the queue is shutting down, the items can't be dispatched to workers because the context is canceled
+	// it can't call doWorkerHandle either, because there is no chance to push unhandled items back to the queue
+	var unhandled []T
+	close(q.batchChan)
+	for batch := range q.batchChan {
+		unhandled = append(unhandled, batch...)
+	}
+	unhandled = append(unhandled, wg.batchBuffer...)
+	for data := range wg.popItemChan {
+		if v, ok := q.unmarshal(data); ok {
+			unhandled = append(unhandled, v)
+		} else {
+			corrupt++
+		}
+	}
+	drained = len(unhandled) + corrupt
+
+	if shutdownTimeout != 0 {
+		// if there is a shutdown context, try to push the items back to the base queue
+		_, failed := q.basePushForShutdown(unhandled...)
+		requeued, lost = len(unhandled)-failed, failed+corrupt
+		workerDone := make(chan struct{})
+		// the only way to wait for the workers, because the handlers do not have context to wait for
+		go func() { wg.wg.Wait(); close(workerDone) }()
+		select {
+		case <-workerDone:
+		case <-time.After(shutdownTimeout):
+			outcome = "workers_timed_out"
+			err = fmt.Errorf("queue %q is shutting down, but workers are still running after %v", q.GetName(), shutdownTimeout)
+			log.Error("Queue %q is shutting down, but workers are still running after timeout", q.GetName())
+		}
+	} else {
+		// if there is no shutdown context, just call the handler to try to handle the items. if the handler fails again, the items are lost
+		outcome, lost = "handled", corrupt
+		q.handleBatch(handleModeShutdown, unhandled)
+	}
+	if lost > 0 && err == nil {
+		outcome = "items_lost"
+		err = fmt.Errorf("queue %q lost %d of %d items while shutting down", q.GetName(), lost, drained)
+	}
+}
+
 var skipFlushChan = make(chan flushType) // an empty flush chan, used to skip reading other flush requests
 
 // doRun is the main loop of the queue. All related "doXxx" functions are executed in its context.
@@ -296,43 +448,7 @@ func (q *WorkerPoolQueue[T]) doRun() {
 	wg.doPrepareWorkerContext()
 	wg.popItemChan, wg.popItemErr = popItemByChan(q.ctxRun, q.baseQueue.PopItem)
 
-	defer func() {
-		q.ctxRunCancel()
-
-		// drain all data on the fly
-		// since the queue is shutting down, the items can't be dispatched to workers because the context is canceled
-		// it can't call doWorkerHandle either, because there is no chance to push unhandled items back to the queue
-		var unhandled []T
-		close(q.batchChan)
-		for batch := range q.batchChan {
-			unhandled = append(unhandled, batch...)
-		}
-		unhandled = append(unhandled, wg.batchBuffer...)
-		for data := range wg.popItemChan {
-			if v, ok := q.unmarshal(data); ok {
-				unhandled = append(unhandled, v)
-			}
-		}
-
-		shutdownTimeout := time.Duration(q.shutdownTimeout.Load())
-		if shutdownTimeout != 0 {
-			// if there is a shutdown context, try to push the items back to the base queue
-			q.basePushForShutdown(unhandled...)
-			workerDone := make(chan struct{})
-			// the only way to wait for the workers, because the handlers do not have context to wait for
-			go func() { wg.wg.Wait(); close(workerDone) }()
-			select {
-			case <-workerDone:
-			case <-time.After(shutdownTimeout):
-				log.Error("Queue %q is shutting down, but workers are still running after timeout", q.GetName())
-			}
-		} else {
-			// if there is no shutdown context, just call the handler to try to handle the items. if the handler fails again, the items are lost
-			q.safeHandler(unhandled...)
-		}
-
-		close(q.shutdownDone)
-	}()
+	defer q.doShutdown(wg)
 
 	var batchDispatchC <-chan time.Time = infiniteTimerC
 	for {

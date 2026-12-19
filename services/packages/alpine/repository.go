@@ -50,7 +50,10 @@ func GetOrCreateKeyPair(ctx context.Context, ownerID int64) (string, string, err
 }
 
 // BuildAllRepositoryFiles (re)builds all repository files for every available branches, repositories and architectures
-func BuildAllRepositoryFiles(ctx context.Context, ownerID int64) error {
+func BuildAllRepositoryFiles(ctx context.Context, ownerID int64) (err error) {
+	ctx, span := packages_service.StartIndexBuild(ctx, packages_model.TypeAlpine, ownerID, "all")
+	defer func() { packages_service.FinishIndexBuild(span, err) }()
+
 	pv, err := GetOrCreateRepositoryVersion(ctx, ownerID)
 	if err != nil {
 		return err
@@ -95,7 +98,10 @@ func BuildAllRepositoryFiles(ctx context.Context, ownerID int64) error {
 }
 
 // BuildSpecificRepositoryFiles builds index files for the repository
-func BuildSpecificRepositoryFiles(ctx context.Context, ownerID int64, branch, repository, architecture string) error {
+func BuildSpecificRepositoryFiles(ctx context.Context, ownerID int64, branch, repository, architecture string) (err error) {
+	ctx, span := packages_service.StartIndexBuild(ctx, packages_model.TypeAlpine, ownerID, "specific")
+	defer func() { packages_service.FinishIndexBuild(span, err) }()
+
 	pv, err := GetOrCreateRepositoryVersion(ctx, ownerID)
 	if err != nil {
 		return err

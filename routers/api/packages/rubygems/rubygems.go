@@ -22,6 +22,8 @@ import (
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func apiError(ctx *context.Context, status int, obj any) {
@@ -31,6 +33,7 @@ func apiError(ctx *context.Context, status int, obj any) {
 
 // EnumeratePackages serves the package list
 func EnumeratePackages(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRubyGems).End()
 	packages, err := packages_model.GetVersionsByPackageType(ctx, ctx.Package.Owner.ID, packages_model.TypeRubyGems)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -42,6 +45,7 @@ func EnumeratePackages(ctx *context.Context) {
 
 // EnumeratePackagesLatest serves the list of the latest version of every package
 func EnumeratePackagesLatest(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRubyGems).End()
 	pvs, _, err := packages_model.SearchLatestVersions(ctx, &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages_model.TypeRubyGems,
@@ -57,6 +61,7 @@ func EnumeratePackagesLatest(ctx *context.Context) {
 
 // EnumeratePackagesPreRelease is not supported and serves an empty list
 func EnumeratePackagesPreRelease(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRubyGems).End()
 	enumeratePackages(ctx, "prerelease_specs.4.8", []*packages_model.PackageVersion{})
 }
 
@@ -95,6 +100,7 @@ func enumeratePackages(ctx *context.Context, filename string, pvs []*packages_mo
 
 // ServePackageSpecification serves the compressed Gemspec file of a package
 func ServePackageSpecification(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRubyGems).End()
 	filename := ctx.PathParam("filename")
 
 	if !strings.HasSuffix(filename, ".gemspec.rz") {
@@ -164,6 +170,7 @@ func ServePackageSpecification(ctx *context.Context) {
 
 // DownloadPackageFile serves the content of a package
 func DownloadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeRubyGems).End()
 	filename := ctx.PathParam("filename")
 
 	pvs, err := getVersionsByFilename(ctx, filename)
@@ -199,6 +206,7 @@ func DownloadPackageFile(ctx *context.Context) {
 
 // UploadPackageFile adds a file to the package. If the package does not exist, it gets created.
 func UploadPackageFile(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeRubyGems).End()
 	upload, needToClose, err := ctx.UploadStream()
 	if err != nil {
 		apiError(ctx, http.StatusBadRequest, err)
@@ -214,6 +222,7 @@ func UploadPackageFile(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	rp, err := rubygems_module.ParsePackageMetaData(buf)
 	if err != nil {
@@ -270,6 +279,7 @@ func UploadPackageFile(ctx *context.Context) {
 
 // DeletePackage deletes a package
 func DeletePackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeRubyGems).End()
 	// Go populates the form only for POST, PUT and PATCH requests
 	if err := ctx.Req.ParseMultipartForm(32 << 20); err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -294,12 +304,15 @@ func DeletePackage(ctx *context.Context) {
 			return
 		}
 		apiError(ctx, http.StatusInternalServerError, err)
+		return
 	}
+	helper.LogVersionRemaining(ctx, ctx.Package.Owner.ID, packages_model.TypeRubyGems, packageName, packageVersion)
 }
 
 // GetPackageInfo returns a custom text based format for the single rubygem with a line for each version of the rubygem
 // ref: https://guides.rubygems.org/rubygems-org-compact-index-api/
 func GetPackageInfo(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRubyGems).End()
 	packageName := ctx.PathParam("packagename")
 	versions, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeRubyGems, packageName)
 	if err != nil {
@@ -321,6 +334,7 @@ func GetPackageInfo(ctx *context.Context) {
 // GetAllPackagesVersions returns a custom text-based format containing information about all versions of all rubygems.
 // ref: https://guides.rubygems.org/rubygems-org-compact-index-api/
 func GetAllPackagesVersions(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeRubyGems).End()
 	packages, err := packages_model.GetPackagesByType(ctx, ctx.Package.Owner.ID, packages_model.TypeRubyGems)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)

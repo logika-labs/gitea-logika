@@ -4,13 +4,21 @@
 package private
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/json"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/private")
 
 // ResponseText is used to get the response as text, instead of parsing it as JSON.
 type ResponseText struct {
@@ -52,7 +60,28 @@ func (re responseError) Error() string {
 // * If the "res" is a struct pointer, the response will be parsed as JSON
 // * If the "res" is ResponseText pointer, the response will be stored as text in it
 // * If the "res" is responseCallback pointer, the callback function should set the ResponseExtra fields accordingly
-func requestJSONResp[T any](req *httplib.ClientRequest, res *T) (ret *T, extra ResponseExtra) {
+func requestJSONResp[T any](ctx context.Context, endpoint string, req *httplib.ClientRequest, res *T) (ret *T, extra ResponseExtra) {
+	_, span := tracer.Start(ctx, "private_api_call", trace.WithAttributes(attribute.String("private_api_endpoint", endpoint)))
+	errorInBody := false
+	defer func() {
+		outcome := "done"
+		switch {
+		case extra.Error == nil:
+		case extra.StatusCode >= 400 && extra.StatusCode < 500:
+			outcome = "refused" // the server's answer to the caller's request, e.g. a push the pre-receive hook rejects
+		default:
+			outcome = "failed"
+			span.RecordError(extra.Error)
+			span.SetStatus(codes.Error, extra.Error.Error())
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("private_api_status", int64(extra.StatusCode)),
+			attribute.Bool("private_api_error_in_body", errorInBody),
+		)
+		span.End()
+	}()
+
 	resp, err := req.Response()
 	if err != nil {
 		extra.UserMsg = "Internal Server Connection Error"
@@ -110,6 +139,7 @@ func requestJSONResp[T any](req *httplib.ClientRequest, res *T) (ret *T, extra R
 			// usually this shouldn't happen, because the StatusCode is 2xx, there should be no error.
 			// but we still handle the "err" response, in case some people return error messages by status code 200.
 			extra.Error = responseError{statusCode: resp.StatusCode, errorString: respMsg.Err}
+			errorInBody = true
 		}
 	}
 
@@ -118,8 +148,8 @@ func requestJSONResp[T any](req *httplib.ClientRequest, res *T) (ret *T, extra R
 
 // requestJSONClientMsg sends a request to the gitea server, server only responds text message status=200 with "success" body
 // If the request succeeds (200), the argument clientSuccessMsg will be used as ResponseExtra.UserMsg.
-func requestJSONClientMsg(req *httplib.ClientRequest, clientSuccessMsg string) ResponseExtra {
-	_, extra := requestJSONResp(req, &ResponseText{})
+func requestJSONClientMsg(ctx context.Context, endpoint string, req *httplib.ClientRequest, clientSuccessMsg string) ResponseExtra {
+	_, extra := requestJSONResp(ctx, endpoint, req, &ResponseText{})
 	if extra.HasError() {
 		return extra
 	}

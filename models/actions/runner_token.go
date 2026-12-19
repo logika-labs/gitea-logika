@@ -12,6 +12,9 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ActionRunnerToken represents runner tokens
@@ -84,16 +87,29 @@ func NewRunnerTokenWithValue(ctx context.Context, ownerID, repoID int64, token s
 		Token:    token,
 	}
 
-	return runnerToken, db.WithTx(ctx, func(ctx context.Context) error {
-		if _, err := db.GetEngine(ctx).Where("owner_id =? AND repo_id = ?", ownerID, repoID).Cols("is_active").Update(&ActionRunnerToken{
+	ctx, span := tracer.Start(ctx, "actions_runner_token_create", trace.WithAttributes(
+		attribute.Int64("owner_id", ownerID),
+		attribute.Int64("repo_id", repoID),
+		attribute.Int("token_length", len(token)),
+	))
+	err := db.WithTx(ctx, func(ctx context.Context) error {
+		deactivated, err := db.GetEngine(ctx).Where("owner_id =? AND repo_id = ?", ownerID, repoID).Cols("is_active").Update(&ActionRunnerToken{
 			IsActive: false,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("runner_tokens_deactivated", deactivated))
 
-		_, err := db.GetEngine(ctx).Insert(runnerToken)
+		if _, err := db.GetEngine(ctx).Insert(runnerToken); err != nil {
+			return err
+		}
+		active, err := db.GetEngine(ctx).Where("owner_id = ? AND repo_id = ? AND is_active = ?", ownerID, repoID, true).Count(new(ActionRunnerToken))
+		span.SetAttributes(attribute.Int64("runner_tokens_active_after", active))
 		return err
 	})
+	endSpan(span, err, "done")
+	return runnerToken, err
 }
 
 func NewRunnerToken(ctx context.Context, ownerID, repoID int64) (*ActionRunnerToken, error) {

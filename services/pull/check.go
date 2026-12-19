@@ -32,6 +32,9 @@ import (
 	"gitea.dev/modules/util"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/automergequeue"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // prPatchCheckerQueue represents a queue to handle update pull request tests
@@ -139,7 +142,47 @@ const (
 //   - merge: both the head commits must be verified and Gitea must sign the merge commit.
 //   - rebase, rebase-merge, squash: Gitea rewrites the commits and signs each, so only Gitea's
 //     signing ability is checked.
-func CheckPullMergeable(stdCtx context.Context, doer *user_model.User, perm *access_model.Permission, pr *issues_model.PullRequest, mergeCheckType MergeCheckType, mergeStyle repo_model.MergeStyle, forceMerge bool) error {
+func CheckPullMergeable(stdCtx context.Context, doer *user_model.User, perm *access_model.Permission, pr *issues_model.PullRequest, mergeCheckType MergeCheckType, mergeStyle repo_model.MergeStyle, forceMerge bool) (err error) {
+	stdCtx, span := tracer.Start(stdCtx, "pull_merge_check", trace.WithAttributes(
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.Int64("actor_id", idOf(doer)),
+		attribute.String("merge_check_type", [...]string{"general", "manually", "auto"}[mergeCheckType]),
+		attribute.String("merge_style", string(mergeStyle)),
+		attribute.Bool("force_merge", forceMerge),
+		attribute.Bool("pr_has_merged", pr.HasMerged),
+		attribute.String("pr_status", PullRequestStatusName(pr.Status)),
+		attribute.Bool("actor_can_write_code", perm.CanWrite(unit.TypeCode)),
+	))
+	defer func() {
+		outcome := "done"
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrHasMerged):
+			outcome = "refused_has_merged"
+		case errors.Is(err, ErrIsClosed):
+			outcome = "refused_closed"
+		case errors.Is(err, ErrNoPermissionToMerge):
+			outcome = "refused_no_permission"
+		case errors.Is(err, ErrIsWorkInProgress):
+			outcome = "refused_work_in_progress"
+		case errors.Is(err, ErrNotMergeableState):
+			outcome = "refused_not_mergeable"
+		case errors.Is(err, ErrIsChecking):
+			outcome = "refused_checking"
+		case errors.Is(err, ErrNotReadyToMerge):
+			outcome = "refused_branch_protection"
+		case errors.Is(err, ErrHeadCommitsNotAllVerified), asymkey_service.IsErrWontSign(err):
+			outcome = "refused_signing"
+		case errors.Is(err, ErrDependenciesLeft):
+			outcome = "refused_dependencies"
+		default:
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
 	return db.WithTx(stdCtx, func(ctx context.Context) error {
 		if pr.HasMerged {
 			return ErrHasMerged
@@ -148,10 +191,19 @@ func CheckPullMergeable(stdCtx context.Context, doer *user_model.User, perm *acc
 		if err := pr.LoadIssue(ctx); err != nil {
 			log.Error("Unable to load issue[%d] for %-v: %v", pr.IssueID, pr, err)
 			return err
-		} else if pr.Issue.IsClosed {
+		}
+		span.SetAttributes(attribute.Bool("issue_is_closed", pr.Issue.IsClosed))
+		if pr.Issue.IsClosed {
 			return ErrIsClosed
 		}
 
+		if rule, err := git_model.GetFirstMatchProtectedBranchRule(ctx, pr.BaseRepoID, pr.BaseBranch); err != nil {
+			return err
+		} else if rule != nil && doer != nil {
+			span.SetAttributes(attribute.Int64("protected_branch_rule_id", rule.ID), attribute.Bool("actor_merge_whitelisted", git_model.IsUserMergeWhitelisted(ctx, rule, doer.ID, *perm)))
+		} else {
+			span.SetAttributes(attribute.Int64("protected_branch_rule_id", ruleIDOf(rule)))
+		}
 		if allowedMerge, err := IsUserAllowedToMerge(ctx, pr, *perm, doer); err != nil {
 			log.Error("Error whilst checking if %-v is allowed to merge %-v: %v", doer, pr, err)
 			return err
@@ -164,7 +216,9 @@ func CheckPullMergeable(stdCtx context.Context, doer *user_model.User, perm *acc
 			return nil
 		}
 
-		if pr.IsWorkInProgress(ctx) {
+		isWIP := pr.IsWorkInProgress(ctx)
+		span.SetAttributes(attribute.Bool("pr_is_work_in_progress", isWIP))
+		if isWIP {
 			return ErrIsWorkInProgress
 		}
 
@@ -176,7 +230,9 @@ func CheckPullMergeable(stdCtx context.Context, doer *user_model.User, perm *acc
 			return ErrIsChecking
 		}
 
-		if errProtection := CheckPullBranchProtections(ctx, pr, false); errProtection != nil {
+		errProtection := CheckPullBranchProtections(ctx, pr, false)
+		span.SetAttributes(attribute.Bool("protection_blocked", errProtection != nil && errors.Is(errProtection, ErrNotReadyToMerge)))
+		if errProtection != nil {
 			if !errors.Is(errProtection, ErrNotReadyToMerge) {
 				log.Error("Error whilst checking pull branch protection for %-v: %v", pr, errProtection)
 				return errProtection
@@ -201,10 +257,12 @@ func CheckPullMergeable(stdCtx context.Context, doer *user_model.User, perm *acc
 				if protectedBranchRule != nil {
 					canForceMerge = git_model.CanBypassBranchProtection(ctx, protectedBranchRule, doer, isRepoAdmin)
 				}
+				span.SetAttributes(attribute.Bool("actor_is_repo_admin", isRepoAdmin), attribute.Bool("actor_can_bypass_protection", canForceMerge))
 				if canForceMerge {
 					errProtection = nil
 				}
 			}
+			span.SetAttributes(attribute.Bool("protection_waived", errProtection == nil))
 
 			// If there is still a branch protection check error, return it
 			if errProtection != nil {
@@ -279,10 +337,12 @@ func markPullRequestAsMergeable(ctx context.Context, pr *issues_model.PullReques
 	has, err := prPatchCheckerQueue.Has(strconv.FormatInt(pr.ID, 10))
 	if err != nil {
 		log.Error("Unable to check if the queue is waiting to reprocess %-v. Error: %v", pr, err)
+		failSpan(trace.SpanFromContext(ctx), err)
 	}
 
 	if has {
 		log.Trace("Not updating status for %-v as it is due to be rechecked", pr)
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("requeued", true))
 		return nil
 	}
 
@@ -390,18 +450,22 @@ func getMergerForManuallyMergedPullRequest(ctx context.Context, pr *issues_model
 // manuallyMergedByPushedCommit checks if a pull request got manually merged
 // When a pull request got manually merged mark the pull request as merged
 func manuallyMergedByPushedCommit(ctx context.Context, pr *issues_model.PullRequest) bool {
+	span := trace.SpanFromContext(ctx)
 	if err := pr.LoadBaseRepo(ctx); err != nil {
 		log.Error("%-v LoadBaseRepo: %v", pr, err)
+		failSpan(span, err)
 		return false
 	}
 
 	if unit, err := pr.BaseRepo.GetUnit(ctx, unit.TypePullRequests); err == nil {
 		config := unit.PullRequestsConfig()
+		span.SetAttributes(attribute.Bool("autodetect_manual_merge", config.AutodetectManualMerge))
 		if !config.AutodetectManualMerge {
 			return false
 		}
 	} else {
 		log.Error("%-v BaseRepo.GetUnit(unit.TypePullRequests): %v", pr, err)
+		failSpan(span, err)
 		return false
 	}
 
@@ -410,18 +474,22 @@ func manuallyMergedByPushedCommit(ctx context.Context, pr *issues_model.PullRequ
 		return false
 	} else if err != nil {
 		log.Error("%-v getMergeCommit: %v", pr, err)
+		failSpan(span, err)
 		return false
 	}
+	span.SetAttributes(attribute.String("manual_merge_commit_sha", commit.ID.String()))
 
 	merger, err := getMergerForManuallyMergedPullRequest(ctx, pr)
 	if err != nil {
 		log.Error("%-v getMergerForManuallyMergedPullRequest: %v", pr, err)
+		failSpan(span, err)
 		return false
 	}
 
 	merged, err := MarkAsMerged(ctx, pr, commit.ID.String(), timeutil.TimeStamp(commit.Author.When.Unix()), merger, issues_model.PullRequestStatusManuallyMerged)
 	if err != nil {
 		log.Error("%-v MarkAsMerged : %v", pr, err)
+		failSpan(span, err)
 	}
 	return merged
 }
@@ -474,25 +542,55 @@ func checkPullRequestMergeable(prID int64) {
 	ctx, _, finished := process.GetManager().AddContext(ctx, fmt.Sprintf("Test PR[%d] from patch checking queue", prID))
 	defer finished()
 
+	ctx, span := tracer.Start(ctx, "pull_patch_check", trace.WithNewRoot(), trace.WithAttributes(attribute.Int64("pull_id", prID)))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "checked" {
+			var stored issues_model.PullRequest
+			if has, errGet := db.GetEngine(ctx).ID(prID).Get(&stored); errGet == nil && has {
+				span.SetAttributes(
+					attribute.String("pr_status_after", PullRequestStatusName(stored.Status)),
+					attribute.Int("conflicted_files_after", len(stored.ConflictedFiles)),
+					attribute.String("merge_base_after", stored.MergeBase),
+				)
+			} else if errGet != nil {
+				failSpan(span, errGet)
+			}
+		}
+		span.End()
+	}()
+
 	err := globallock.LockAndDo(ctx, getPullWorkingLockKey(prID), func(ctx context.Context) error {
 		pr, err := issues_model.GetPullRequestByID(ctx, prID)
 		if err != nil {
+			if issues_model.IsErrPullRequestNotExist(err) {
+				outcome = "skipped_gone"
+			}
 			return err
 		}
+		span.SetAttributes(
+			attribute.Int64("repo_id", pr.BaseRepoID),
+			attribute.Bool("pr_has_merged_before", pr.HasMerged),
+			attribute.String("pr_status_before", PullRequestStatusName(pr.Status)),
+		)
 
 		if pr.HasMerged {
 			log.Trace("%-v is already merged (status: %s, merge commit: %s)", pr, pr.Status, pr.MergedCommitID)
+			outcome = "skipped_merged"
 			return nil
 		}
 
 		if ok, err := restoreInterruptedMerge(ctx, pr); err != nil {
 			return err
 		} else if ok {
+			outcome = "restored_interrupted_merge"
 			return nil
 		}
 
 		if manuallyMergedByPushedCommit(ctx, pr) {
 			log.Trace("%-v is manually merged (status: %s, merge commit: %s)", pr, pr.Status, pr.MergedCommitID)
+			outcome = "manually_merged"
 			return nil
 		}
 
@@ -501,14 +599,22 @@ func checkPullRequestMergeable(prID int64) {
 			pr.Status = issues_model.PullRequestStatusError
 			if err := pr.UpdateCols(ctx, "status"); err != nil {
 				log.Error("update pr [%-v] status to PullRequestStatusError failed: %v", pr, err)
+				failSpan(span, err)
 			}
 			return err
 		}
 
-		return markPullRequestAsMergeable(ctx, pr)
+		if err := markPullRequestAsMergeable(ctx, pr); err != nil {
+			return err
+		}
+		outcome = "checked"
+		return nil
 	})
 	if err != nil {
 		log.Error("Unable to checkPullRequestMergeable[%d]: %v", prID, err)
+		if outcome != "skipped_gone" {
+			failSpan(span, err)
+		}
 	}
 }
 

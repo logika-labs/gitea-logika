@@ -18,7 +18,7 @@ import (
 const eventStopwatches = "stopwatches" // keep in sync with web_src/js/types.ts
 
 func (n *wsNotifier) StopwatchChanged(ctx context.Context, user *user_model.User) {
-	publishUserEvent(user.ID, func() []byte { return stopwatchesEvent(ctx, user) })
+	publishUserEvent(ctx, user.ID, eventStopwatches, func(ctx context.Context) []byte { return stopwatchesEvent(ctx, user) })
 }
 
 func stopwatchesEvent(ctx context.Context, user *user_model.User) []byte {

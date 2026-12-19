@@ -37,6 +37,7 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/typesniffer"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/context"
 	repo_service "gitea.dev/services/repository"
@@ -234,6 +235,9 @@ func checkHomeCodeViewable(ctx *context.Context) {
 
 // LastCommit returns lastCommit data for the provided branch/tag/commit and directory (in url) and filenames in body
 func LastCommit(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "last_commit", unit_model.TypeCode)
+	defer span.End()
+
 	checkHomeCodeViewable(ctx)
 	if ctx.Written() {
 		return
@@ -360,6 +364,9 @@ func RenderUserCards(ctx *context.Context, total int, getter func(opts db.ListOp
 
 // Watchers render repository's watch users
 func Watchers(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "watchers")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.watchers")
 	ctx.Data["CardsTitle"] = ctx.Tr("repo.watchers")
 	RenderUserCards(ctx, ctx.Repo.Repository.NumWatches, func(opts db.ListOptions) ([]*user_model.User, error) {
@@ -369,6 +376,9 @@ func Watchers(ctx *context.Context) {
 
 // Stars render repository's starred users
 func Stars(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "stars")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.stargazers")
 	ctx.Data["CardsTitle"] = ctx.Tr("repo.stargazers")
 	RenderUserCards(ctx, ctx.Repo.Repository.NumStars, func(opts db.ListOptions) ([]*user_model.User, error) {
@@ -378,6 +388,9 @@ func Stars(ctx *context.Context) {
 
 // Forks render repository's forked users
 func Forks(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "forks")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.forks")
 
 	page := ctx.FormInt("page")

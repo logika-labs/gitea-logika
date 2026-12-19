@@ -5,10 +5,13 @@ package user
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	audit_model "gitea.dev/models/audit"
 	auth_model "gitea.dev/models/auth"
+	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 	password_module "gitea.dev/modules/auth/password"
 	"gitea.dev/modules/optional"
@@ -16,6 +19,9 @@ import (
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/audit"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type UpdateOptionField[T any] struct {
@@ -62,10 +68,55 @@ type UpdateOptions struct {
 	RepoAdminChangeTeamAccess    optional.Option[bool]
 }
 
-func UpdateUser(ctx context.Context, u *user_model.User, opts *UpdateOptions) error {
+func UpdateUser(ctx context.Context, u *user_model.User, opts *UpdateOptions) (err error) {
 	cols := make([]string, 0, 20)
 
 	oldIsActive, oldIsRestricted, oldIsAdmin, oldVisibility, oldType := u.IsActive, u.IsRestricted, u.IsAdmin, u.Visibility, u.Type
+
+	attrs := []attribute.KeyValue{
+		attribute.Int64("user_id", u.ID),
+		attribute.Bool("user_is_admin_before", oldIsAdmin),
+		attribute.Bool("user_is_active_before", oldIsActive),
+		attribute.Bool("user_is_restricted_before", oldIsRestricted),
+		attribute.String("user_visibility_before", oldVisibility.String()),
+		attribute.String("user_type_before", oldType.DisplayName()),
+	}
+	if opts.IsAdmin.Has() {
+		attrs = append(attrs, attribute.Bool("user_is_admin_requested", opts.IsAdmin.Value().FieldValue), attribute.Bool("user_is_admin_from_sync", opts.IsAdmin.Value().FromSync))
+	}
+	if opts.IsActive.Has() {
+		attrs = append(attrs, attribute.Bool("user_is_active_requested", opts.IsActive.Value()))
+	}
+	if opts.IsRestricted.Has() {
+		attrs = append(attrs, attribute.Bool("user_is_restricted_requested", opts.IsRestricted.Value()))
+	}
+	if opts.Visibility.Has() {
+		attrs = append(attrs, attribute.String("user_visibility_requested", opts.Visibility.Value().String()))
+	}
+	ctx, span := tracer.Start(ctx, "user_account_update", trace.WithAttributes(attrs...))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "updated" {
+			span.SetAttributes(
+				attribute.StringSlice("user_fields_changed", cols),
+				attribute.Bool("user_is_admin_after", u.IsAdmin),
+				attribute.Bool("user_is_active_after", u.IsActive),
+				attribute.Bool("user_is_restricted_after", u.IsRestricted),
+				attribute.String("user_visibility_after", u.Visibility.String()),
+				attribute.String("user_type_after", u.Type.DisplayName()),
+			)
+		}
+		if outcome == "failed" && errors.Is(err, user_model.ErrBotCanNotBeAdmin) {
+			outcome = "refused_bot_admin"
+			span.SetAttributes(attribute.String("outcome", outcome))
+		}
+		if strings.HasPrefix(outcome, "refused_") {
+			endSpan(span, nil)
+			return
+		}
+		endSpan(span, err)
+	}()
 
 	if opts.KeepEmailPrivate.Has() {
 		u.KeepEmailPrivate = opts.KeepEmailPrivate.Value()
@@ -137,6 +188,9 @@ func UpdateUser(ctx context.Context, u *user_model.User, opts *UpdateOptions) er
 		cols = append(cols, "is_restricted")
 	}
 	if opts.IsAdmin.Has() {
+		if !opts.IsAdmin.Value().FieldValue && u.IsAdmin {
+			span.SetAttributes(attribute.Int64("admins_before", countAdmins(ctx)))
+		}
 		if opts.IsAdmin.Value().FieldValue /* true */ {
 			u.IsAdmin = opts.IsAdmin.Value().FieldValue // set IsAdmin=true
 			cols = append(cols, "is_admin")
@@ -145,6 +199,7 @@ func UpdateUser(ctx context.Context, u *user_model.User, opts *UpdateOptions) er
 			cols = append(cols, "is_admin")
 		} else /* IsAdmin=false but this is the last admin user */ { //nolint:gocritic // make it easier to read
 			if !opts.IsAdmin.Value().FromSync {
+				outcome = "refused_last_admin"
 				return user_model.ErrDeleteLastAdminUser{UID: u.ID}
 			}
 			// else: syncing from external-source, this user is the last admin, so skip the "IsAdmin=false" change
@@ -154,6 +209,7 @@ func UpdateUser(ctx context.Context, u *user_model.User, opts *UpdateOptions) er
 	// only validate and persist the visibility when it actually changes
 	if opts.Visibility.Has() && opts.Visibility.Value() != u.Visibility {
 		if !u.IsOrganization() && !setting.Service.AllowedUserVisibilityModesSlice.IsAllowedVisibility(opts.Visibility.Value()) {
+			outcome = "refused_visibility_not_allowed"
 			return fmt.Errorf("visibility mode not allowed: %s", opts.Visibility.Value().String())
 		}
 		u.Visibility = opts.Visibility.Value()
@@ -179,6 +235,7 @@ func UpdateUser(ctx context.Context, u *user_model.User, opts *UpdateOptions) er
 
 	if opts.UserType.Has() && opts.UserType.Value() != u.Type {
 		if err := CheckConvertUserType(u); err != nil {
+			outcome = "refused_type_conversion"
 			return err
 		}
 		u.Type = opts.UserType.Value()
@@ -200,6 +257,7 @@ func UpdateUser(ctx context.Context, u *user_model.User, opts *UpdateOptions) er
 	if err := user_model.UpdateUserCols(ctx, u, cols...); err != nil {
 		return err
 	}
+	outcome = "updated"
 
 	if u.IsActive != oldIsActive {
 		audit.Record(ctx, audit_model.UserActive, u, "active", u.IsActive)
@@ -228,8 +286,48 @@ type UpdateAuthOptions struct {
 	ProhibitLogin      optional.Option[bool]
 }
 
-func UpdateAuth(ctx context.Context, u *user_model.User, opts *UpdateAuthOptions) error {
+func UpdateAuth(ctx context.Context, u *user_model.User, opts *UpdateAuthOptions) (err error) {
+	attrs := []attribute.KeyValue{
+		attribute.Int64("user_id", u.ID),
+		attribute.String("user_type_before", u.Type.DisplayName()),
+		attribute.Bool("password_requested", opts.Password.Has()),
+		attribute.Int64("min_password_length", int64(setting.MinPasswordLength)),
+	}
+	if opts.Password.Has() {
+		attrs = append(attrs, attribute.Int64("password_length", int64(len(opts.Password.Value()))))
+	}
+	if opts.ProhibitLogin.Has() {
+		attrs = append(attrs, attribute.Bool("user_prohibit_login_requested", opts.ProhibitLogin.Value()))
+	}
+	if opts.MustChangePassword.Has() {
+		attrs = append(attrs, attribute.Bool("user_must_change_password_requested", opts.MustChangePassword.Value()))
+	}
+	ctx, span := tracer.Start(ctx, "user_auth_update", trace.WithAttributes(attrs...))
+	outcome := "failed"
+	passwordChanged := false
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "updated" {
+			span.SetAttributes(
+				attribute.Bool("password_changed", passwordChanged),
+				attribute.Bool("user_prohibit_login_after", u.ProhibitLogin),
+				attribute.Bool("user_must_change_password_after", u.MustChangePassword),
+			)
+			if passwordChanged {
+				left, err := db.GetEngine(ctx).Where("user_id = ?", u.ID).Count(new(auth_model.AuthToken))
+				if err == nil {
+					span.SetAttributes(attribute.Int64("auth_tokens_left", left))
+				}
+			}
+		}
+		if strings.HasPrefix(outcome, "refused_") {
+			endSpan(span, nil)
+			return
+		}
+		endSpan(span, err)
+	}()
 	if u.IsTypeBot() && (opts.Password.Has() || opts.LoginSource.Value() != 0 || opts.LoginName.Value() != "") {
+		outcome = "refused_bot_credentials"
 		return util.NewInvalidArgumentErrorf("a bot account cannot have a password or authentication source")
 	}
 	loginSourceChanged := false
@@ -255,12 +353,17 @@ func UpdateAuth(ctx context.Context, u *user_model.User, opts *UpdateAuthOptions
 		password := opts.Password.Value()
 
 		if len(password) < setting.MinPasswordLength {
+			outcome = "refused_password_too_short"
 			return password_module.ErrMinLength
 		}
 		if !password_module.IsComplexEnough(password) {
+			outcome = "refused_password_complexity"
 			return password_module.ErrComplexity
 		}
 		if err := password_module.IsPwned(ctx, password); err != nil {
+			if errors.Is(err, password_module.ErrIsPwned) {
+				outcome = "refused_password_pwned"
+			}
 			return err
 		}
 
@@ -269,6 +372,7 @@ func UpdateAuth(ctx context.Context, u *user_model.User, opts *UpdateAuthOptions
 		}
 
 		deleteAuthTokens = true
+		passwordChanged = true
 	}
 
 	if opts.MustChangePassword.Has() {
@@ -293,6 +397,7 @@ func UpdateAuth(ctx context.Context, u *user_model.User, opts *UpdateAuthOptions
 		audit.Record(ctx, audit_model.UserAuthenticationSource, u, "auth_source", authSourceName)
 	}
 
+	outcome = "updated"
 	return nil
 }
 

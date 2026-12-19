@@ -6,6 +6,7 @@ package pull
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -39,6 +40,9 @@ import (
 	"gitea.dev/modules/util"
 	issue_service "gitea.dev/services/issue"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // getMergeMessage composes the message used when merging a pull request.
@@ -236,13 +240,14 @@ func (err ErrInvalidMergeStyle) Unwrap() error {
 	return util.ErrInvalidArgument
 }
 
-func addTestPullRequestTaskAfterWebOperation(pr *issues_model.PullRequest, doer *user_model.User) {
+func addTestPullRequestTaskAfterWebOperation(ctx context.Context, pr *issues_model.PullRequest, doer *user_model.User) {
 	// This is a duplicated call to AddTestPullRequestTask (it will also be called by the post-receive hook, via a push queue).
 	// This call will do some operations (push to base repo, sync commit divergence, add PR conflict check queue task, etc)
 	// immediately instead of waiting for the "push queue"'s task. The code is from https://github.com/go-gitea/gitea/pull/7082.
 	// But it's really questionable whether it's worth to do it ahead without waiting for the "push queue" task to run.
 	// TODO: DUPLICATE-PR-TASK: maybe can try to remove this in 1.26 to see if there is any issue.
 	go AddTestPullRequestTask(TestPullRequestOptions{
+		CausedBy:    trace.SpanContextFromContext(ctx),
 		RepoID:      pr.BaseRepoID,
 		Doer:        doer,
 		Branch:      pr.BaseBranch,
@@ -304,15 +309,30 @@ func hasPullRequestCommitBeenMerged(ctx context.Context, pr *issues_model.PullRe
 
 // Merge merges pull request to base repository.
 // Caller should check PR is ready to be merged (review and status checks)
-func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeStyle repo_model.MergeStyle, expectedHeadCommitID, message string, wasAutoMerged bool) error {
+func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeStyle repo_model.MergeStyle, expectedHeadCommitID, message string, wasAutoMerged bool) (err error) {
+	outerCtx, mergeSpan := tracer.Start(outerCtx, "pull_merge_perform", trace.WithAttributes(
+		attribute.Int64("pull_id", prID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.String("merge_style", string(mergeStyle)),
+		attribute.String("expected_head_sha", expectedHeadCommitID),
+		attribute.Bool("was_auto_merged", wasAutoMerged),
+	))
+	outcome := "failed"
+	defer func() {
+		mergeSpan.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(mergeSpan, err)
+		}
+		mergeSpan.End()
+	}()
 	outerCtxId := uuid.NewV4().String()
 
 	_, outerSpan := gtprof.GetTracer().Start(outerCtx, gtprof.TraceSpanContext) // logika: ignore[dynamic-span-name] -- Gitea's built-in gtprof profiler, not OpenTelemetry
-	outerSpan.SetAttributeString("context.trace-id", outerCtxId) // this attribute is only used internally for debugging purpose
+	outerSpan.SetAttributeString("context.trace-id", outerCtxId)                // this attribute is only used internally for debugging purpose
 	defer outerSpan.End()
 
 	// TODO: in the future, the contexts from graceful.GetManager() should be wrapped with gtprof tracing, refactor the code to framework-level support
-	ctx := graceful.GetManager().HammerContext() // don't abort the git operation even if the user's request is canceled
+	ctx := trace.ContextWithSpan(graceful.GetManager().HammerContext(), mergeSpan) // don't abort the git operation even if the user's request is canceled
 
 	ctx, span := gtprof.GetTracer().Start(ctx, gtprof.TraceSpanContext) // logika: ignore[dynamic-span-name] -- Gitea's built-in gtprof profiler, not OpenTelemetry
 	span.SetAttributeString(gtprof.TraceAttrGeneralName, "merge-pull-request")
@@ -320,11 +340,16 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 	span.SetAttributeString("context.trace-id-outer", outerCtxId) // this attribute is only used internally for debugging purpose
 	defer span.End()
 
-	err := globallock.LockAndDo(ctx, getPullWorkingLockKey(prID), func(ctx context.Context) error {
+	err = globallock.LockAndDo(ctx, getPullWorkingLockKey(prID), func(ctx context.Context) error {
 		pr, err := issues_model.GetPullRequestByID(ctx, prID)
 		if err != nil {
 			return err
 		}
+		mergeSpan.SetAttributes(
+			attribute.Int64("repo_id", pr.BaseRepoID),
+			attribute.Bool("pr_has_merged_before", pr.HasMerged),
+			attribute.String("base_branch", pr.BaseBranch),
+		)
 		if err := pr.LoadBaseRepo(ctx); err != nil {
 			return fmt.Errorf("unable to load base repo: %w", err)
 		} else if err := pr.LoadHeadRepo(ctx); err != nil {
@@ -334,9 +359,11 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 		}
 
 		prConfig := pr.BaseRepo.MustGetUnit(ctx, unit.TypePullRequests).PullRequestsConfig()
+		mergeSpan.SetAttributes(attribute.StringSlice("merge_styles_allowed", allowedMergeStyles(prConfig)))
 
 		// Check if merge style is correct and allowed
 		if !prConfig.IsMergeStyleAllowed(mergeStyle) {
+			outcome = "refused_style_not_allowed"
 			return ErrInvalidMergeStyle{ID: pr.BaseRepo.ID, Style: mergeStyle}
 		}
 
@@ -344,6 +371,7 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 		if err != nil {
 			return err
 		}
+		mergeSpan.SetAttributes(attribute.Bool("recorded_merge_in_base", hasCommitBeenMerged))
 
 		if !hasCommitBeenMerged {
 			_, err = doMergeAndPush(ctx, pr, doer, mergeStyle, message, mergeAndPushOptions{
@@ -357,8 +385,12 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 				if merged, checkErr := hasPullRequestCommitBeenMerged(ctx, pr); checkErr == nil && !merged && pr.MergedCommitID != "" {
 					if clearErr := clearMergeIntent(ctx, pr); clearErr != nil {
 						log.Error("Unable to clear merge intent of %-v: %v", pr, clearErr)
+						failSpan(mergeSpan, clearErr)
 					}
+				} else if checkErr != nil {
+					failSpan(mergeSpan, checkErr)
 				}
+				outcome = mergeRefusalOutcome(err)
 				return err
 			}
 		}
@@ -378,8 +410,44 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 	if err != nil {
 		return err
 	}
-	addTestPullRequestTaskAfterWebOperation(pr, doer) // keep the same behavior as old code: always call AddTestPullRequestTask
+	mergeSpan.SetAttributes(
+		attribute.Bool("pr_has_merged_after", pr.HasMerged),
+		attribute.String("merged_commit_sha_after", pr.MergedCommitID),
+		attribute.Int64("merger_id_after", pr.MergerID),
+	)
+	if err := pr.LoadBaseRepo(ctx); err == nil {
+		if sha, err := git.GetFullCommitID(ctx, pr.BaseRepo, git.BranchPrefix+pr.BaseBranch); err == nil {
+			mergeSpan.SetAttributes(attribute.String("base_branch_sha_after", sha))
+		} else {
+			failSpan(mergeSpan, err)
+		}
+	} else {
+		failSpan(mergeSpan, err)
+	}
+	outcome = "done"
+	addTestPullRequestTaskAfterWebOperation(ctx, pr, doer) // keep the same behavior as old code: always call AddTestPullRequestTask
 	return nil
+}
+
+// mergeRefusalOutcome names the refusals a merge answers for the user to resolve; anything else failed
+func mergeRefusalOutcome(err error) string {
+	switch {
+	case IsErrMergeConflicts(err):
+		return "refused_conflicts"
+	case IsErrMergeUnrelatedHistories(err):
+		return "refused_unrelated_histories"
+	case IsErrMergeDivergingFastForwardOnly(err):
+		return "refused_ff_diverging"
+	case IsErrRebaseConflicts(err):
+		return "refused_rebase_conflicts"
+	case IsErrSHADoesNotMatch(err):
+		return "refused_head_changed"
+	case git.IsErrPushOutOfDate(err):
+		return "refused_base_changed"
+	case git.IsErrPushRejected(err):
+		return "refused_push_rejected"
+	}
+	return "failed"
 }
 
 func markAsMergedPostProcess(ctx context.Context, prID int64, doer *user_model.User, wasAutoMerged bool) error {
@@ -391,13 +459,16 @@ func markAsMergedPostProcess(ctx context.Context, prID int64, doer *user_model.U
 
 	if err := pr.LoadIssue(ctx); err != nil {
 		log.Error("LoadIssue %-v: %v", pr, err)
+		failSpan(trace.SpanFromContext(ctx), err)
 	}
 
 	if err := pr.Issue.LoadRepo(ctx); err != nil {
 		log.Error("pr.Issue.LoadRepo %-v: %v", pr, err)
+		failSpan(trace.SpanFromContext(ctx), err)
 	}
 	if err := pr.Issue.Repo.LoadOwner(ctx); err != nil {
 		log.Error("LoadOwner for %-v: %v", pr, err)
+		failSpan(trace.SpanFromContext(ctx), err)
 	}
 
 	if wasAutoMerged {
@@ -416,8 +487,13 @@ func handleCloseCrossReferences(ctx context.Context, pr *issues_model.PullReques
 	refs, err := pr.ResolveCrossReferences(ctx)
 	if err != nil {
 		log.Error("ResolveCrossReferences: %v", err)
+		failSpan(trace.SpanFromContext(ctx), err)
 		return nil
 	}
+	closed, reopened := 0, 0
+	defer func() {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Int("xref_issues_found", len(refs)), attribute.Int("xref_issues_closed", closed), attribute.Int("xref_issues_reopened", reopened))
+	}()
 
 	for _, ref := range refs {
 		if err = ref.LoadIssue(ctx); err != nil {
@@ -432,11 +508,14 @@ func handleCloseCrossReferences(ctx context.Context, pr *issues_model.PullReques
 				if !issues_model.IsErrDependenciesLeft(err) {
 					return err
 				}
+			} else {
+				closed++
 			}
 		} else if ref.RefAction == references.XRefActionReopens && ref.Issue.IsClosed {
 			if err = issue_service.ReopenIssue(ctx, ref.Issue, doer, pr.MergedCommitID); err != nil {
 				return err
 			}
+			reopened++
 		}
 	}
 	return nil
@@ -491,6 +570,13 @@ func doMergeAndPush(ctx context.Context, pr *issues_model.PullRequest, doer *use
 	if err != nil {
 		return "", fmt.Errorf("failed to get full commit id for the new merge: %w", err)
 	}
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.String("base_sha_before", mergeBaseSHA), attribute.String("base_sha_after", mergeCommitID))
+	if headSHA, err := git.GetFullCommitID(ctx, mergeCtx.tmpRepo, tmpRepoTrackingBranch); err == nil {
+		span.SetAttributes(attribute.String("head_sha", headSHA))
+	} else {
+		failSpan(span, err)
+	}
 
 	// Now it's questionable about where this should go - either after or before the push
 	// I think in the interests of data safety - failures to push to the lfs should prevent
@@ -509,6 +595,7 @@ func doMergeAndPush(ctx context.Context, pr *issues_model.PullRequest, doer *use
 			return "", err
 		}
 		log.Warn("Can't find user: %d for head repository in %-v - defaulting to doer: %s - %v", pr.HeadRepo.OwnerID, pr, doer.Name, err)
+		span.SetAttributes(attribute.Bool("head_owner_missing", true))
 		headUser = doer
 	} else {
 		headUser = pr.HeadRepo.Owner
@@ -692,6 +779,18 @@ func isUserAllowedToMergeInRepoBranch(ctx context.Context, repoID int64, branch 
 
 // CheckPullBranchProtections checks whether the PR is ready to be merged (reviews and status checks)
 func CheckPullBranchProtections(ctx context.Context, pr *issues_model.PullRequest, skipProtectedFilesCheck bool) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_protection_check", trace.WithAttributes(
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.String("base_branch", pr.BaseBranch),
+		attribute.Bool("skip_protected_files_check", skipProtectedFilesCheck),
+	))
+	defer func() {
+		if err != nil && !errors.Is(err, ErrNotReadyToMerge) {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if err = pr.LoadBaseRepo(ctx); err != nil {
 		return fmt.Errorf("LoadBaseRepo: %w", err)
 	}
@@ -700,33 +799,50 @@ func CheckPullBranchProtections(ctx context.Context, pr *issues_model.PullReques
 	if err != nil {
 		return fmt.Errorf("LoadProtectedBranch: %v", err)
 	}
+	span.SetAttributes(attribute.Int64("protected_branch_rule_id", ruleIDOf(pb)))
+	blocked := ""
+	defer func() { span.SetAttributes(attribute.String("protection_blocked_by", blocked)) }()
 	if pb == nil {
 		return nil
 	}
+	span.SetAttributes(
+		attribute.Bool("rule_status_check_enabled", pb.EnableStatusCheck),
+		attribute.StringSlice("required_status_contexts", pb.StatusCheckContexts),
+		attribute.Int64("required_approvals", pb.RequiredApprovals),
+		attribute.Int64("approvals_counted", issues_model.GetGrantedApprovalsCount(ctx, pb, pr)),
+	)
 
 	isPass, err := IsPullCommitStatusPass(ctx, pr)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("required_status_checks_passed", isPass))
 	if !isPass {
+		blocked = "status_checks"
 		return util.ErrorWrap(ErrNotReadyToMerge, "Not all required status checks successful")
 	}
 
 	if !issues_model.HasEnoughApprovals(ctx, pb, pr) {
+		blocked = "approvals"
 		return util.ErrorWrap(ErrNotReadyToMerge, "Does not have enough approvals")
 	}
 	if issues_model.MergeBlockedByRejectedReview(ctx, pb, pr) {
+		blocked = "rejected_review"
 		return util.ErrorWrap(ErrNotReadyToMerge, "There are requested changes")
 	}
 	if issues_model.MergeBlockedByOfficialReviewRequests(ctx, pb, pr) {
+		blocked = "review_requests"
 		return util.ErrorWrap(ErrNotReadyToMerge, "There are official review requests")
 	}
 
+	span.SetAttributes(attribute.Bool("rule_blocks_outdated_branch", pb.BlockOnOutdatedBranch), attribute.Int("head_commits_behind", pr.CommitsBehind))
 	if issues_model.MergeBlockedByOutdatedBranch(pb, pr) {
+		blocked = "outdated_branch"
 		return util.ErrorWrap(ErrNotReadyToMerge, "The head branch is behind the base branch")
 	}
 
 	if !issue_service.HasAllRequiredCodeownerReviews(ctx, pb, pr) {
+		blocked = "codeowner_reviews"
 		return util.ErrorWrap(ErrNotReadyToMerge, "There are missing code owner reviews")
 	}
 
@@ -734,7 +850,9 @@ func CheckPullBranchProtections(ctx context.Context, pr *issues_model.PullReques
 		return nil
 	}
 
+	span.SetAttributes(attribute.Int("protected_files_changed", len(pr.ChangedProtectedFiles)))
 	if pb.MergeBlockedByProtectedFiles(pr.ChangedProtectedFiles) {
+		blocked = "protected_files"
 		return util.ErrorWrap(ErrNotReadyToMerge, "Changed protected files")
 	}
 
@@ -742,7 +860,21 @@ func CheckPullBranchProtections(ctx context.Context, pr *issues_model.PullReques
 }
 
 // MergedManually mark pr as merged manually
-func MergedManually(ctx context.Context, pr *issues_model.PullRequest, doer *user_model.User, baseGitRepo *git.Repository, mergeCommitRef string) error {
+func MergedManually(ctx context.Context, pr *issues_model.PullRequest, doer *user_model.User, baseGitRepo *git.Repository, mergeCommitRef string) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_merge_manual", trace.WithAttributes(
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.Int64("actor_id", doer.ID),
+		attribute.String("merge_commit_requested", mergeCommitRef),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	return globallock.LockAndDo(ctx, getPullWorkingLockKey(pr.ID), func(ctx context.Context) error {
 		if err := pr.LoadBaseRepo(ctx); err != nil {
 			return err
@@ -752,26 +884,32 @@ func MergedManually(ctx context.Context, pr *issues_model.PullRequest, doer *use
 			return err
 		}
 		prConfig := prUnit.PullRequestsConfig()
+		span.SetAttributes(attribute.StringSlice("merge_styles_allowed", allowedMergeStyles(prConfig)))
 
 		// Check if merge style is correct and allowed
 		if !prConfig.IsMergeStyleAllowed(repo_model.MergeStyleManuallyMerged) {
+			outcome = "refused_style_not_allowed"
 			return ErrInvalidMergeStyle{ID: pr.BaseRepo.ID, Style: repo_model.MergeStyleManuallyMerged}
 		}
 
 		commit, err := baseGitRepo.GetCommit(ctx, mergeCommitRef)
 		if err != nil {
 			if git.IsErrNotExist(err) {
+				outcome = "refused_commit_not_found"
 				return util.NewInvalidArgumentErrorf("commit not found in base repository")
 			}
 			return err
 		}
 		mergeCommitRef = commit.ID.String()
+		span.SetAttributes(attribute.String("merge_commit_sha", mergeCommitRef))
 
 		ok, err := git.IsCommitInBranch(ctx, baseGitRepo, mergeCommitRef, pr.BaseBranch)
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("commit_in_base_branch", ok))
 		if !ok {
+			outcome = "refused_commit_not_in_base"
 			return util.NewInvalidArgumentErrorf("commit not found in base branch")
 		}
 
@@ -779,6 +917,7 @@ func MergedManually(ctx context.Context, pr *issues_model.PullRequest, doer *use
 		if err != nil {
 			return err
 		}
+		outcome = "done"
 		return nil
 	})
 }
@@ -792,8 +931,40 @@ func MergedManually(ctx context.Context, pr *issues_model.PullRequest, doer *use
 //
 // If failure occurs in step 1/2/3: the pull request is still open, the base repo is not changed, the doer can start a new merge.
 // If failure occurs in step 4: the pull request can be marked as merged by the merged commit ID stored in it later.
-func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommitID string, mergedTimeStamp timeutil.TimeStamp, merger *user_model.User, mergeStatus issues_model.PullRequestStatus) (bool, error) {
+func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommitID string, mergedTimeStamp timeutil.TimeStamp, merger *user_model.User, mergeStatus issues_model.PullRequestStatus) (_ bool, err error) {
+	ctx, span := tracer.Start(ctx, "pull_mark_merged", trace.WithAttributes(
+		attribute.Int64("pull_id", pr.ID),
+		attribute.Int64("repo_id", pr.BaseRepoID),
+		attribute.String("merged_commit_sha", mergedCommitID),
+		attribute.Int64("actor_id", idOf(merger)),
+		attribute.String("pr_status_requested", PullRequestStatusName(mergeStatus)),
+		attribute.Bool("pr_has_merged_before", pr.HasMerged),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if outcome == "done" {
+			var stored issues_model.PullRequest
+			if has, errGet := db.GetEngine(ctx).ID(pr.ID).Get(&stored); errGet != nil || !has {
+				failSpan(span, util.Iif(errGet != nil, errGet, error(util.ErrNotExist)))
+			} else {
+				span.SetAttributes(
+					attribute.Bool("pr_has_merged_after", stored.HasMerged),
+					attribute.String("merged_commit_sha_after", stored.MergedCommitID),
+					attribute.Int64("merger_id_after", stored.MergerID),
+					attribute.String("pr_status_after", PullRequestStatusName(stored.Status)),
+					attribute.Bool("issue_closed_after", readBool(ctx, "issue", "is_closed", stored.IssueID)),
+					attribute.Int64("scheduled_auto_merges_after", countRows(ctx, "pull_auto_merge", "pull_id=?", pr.ID)),
+				)
+			}
+		}
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if pr.HasMerged {
+		outcome = "refused_already_merged"
 		return false, fmt.Errorf("PullRequest[%d] already merged", pr.Index)
 	}
 
@@ -809,6 +980,7 @@ func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommi
 	if pr.MergedCommitID == "" || pr.MergedUnix == 0 || pr.Merger == nil {
 		return false, fmt.Errorf("unable to merge PullRequest[%d], some required fields are empty", pr.Index)
 	}
+	span.SetAttributes(attribute.Bool("issue_closed_before", readBool(ctx, "issue", "is_closed", pr.IssueID)))
 
 	wasAutoMerged := false
 	ok, err := db.WithTx2(ctx, func(ctx context.Context) (bool, error) {
@@ -830,6 +1002,7 @@ func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommi
 		if err != nil {
 			return false, err
 		}
+		span.SetAttributes(attribute.Bool("scheduled_auto_merge_found", scheduledAutoMerge != nil))
 		if scheduledAutoMerge != nil {
 			wasAutoMerged = scheduledAutoMerge.MergedCommitID == pr.MergedCommitID
 			if _, err := pull_model.DeleteScheduledAutoMerge(ctx, pr.ID); err != nil {
@@ -855,15 +1028,20 @@ func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommi
 		return true, nil
 	})
 	if err != nil {
+		if errors.Is(err, issues_model.ErrIssueAlreadyChanged) {
+			outcome = "refused_changed_concurrently"
+		}
 		return false, err
 	} else if !ok {
 		return false, err
 	}
+	outcome = "done"
+	span.SetAttributes(attribute.Bool("was_auto_merged", wasAutoMerged))
 
-	err = markAsMergedPostProcess(ctx, pr.ID, merger, wasAutoMerged)
-	if err != nil {
+	if errPost := markAsMergedPostProcess(ctx, pr.ID, merger, wasAutoMerged); errPost != nil {
 		// the merge has succeeded, so any other errors are not critical (the merge can't be undone), just log them
-		log.Error("markAsMergedPostProcess: %v", err)
+		log.Error("markAsMergedPostProcess: %v", errPost)
+		failSpan(span, errPost)
 	}
 	return true, nil
 }

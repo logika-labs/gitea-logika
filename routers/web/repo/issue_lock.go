@@ -13,6 +13,8 @@ import (
 // LockIssue locks an issue. This would limit commenting abilities to
 // users with write access to the repo.
 func LockIssue(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "lock")
+	defer span.End()
 	form := web.GetForm[*forms.IssueLockForm](ctx)
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
@@ -20,6 +22,7 @@ func LockIssue(ctx *context.Context) {
 	}
 
 	if issue.IsLocked {
+		span.Refuse("already_locked")
 		ctx.JSONError(ctx.Tr("repo.issues.lock_duplicate"))
 		return
 	}
@@ -29,6 +32,7 @@ func LockIssue(ctx *context.Context) {
 		Issue:  issue,
 		Reason: form.Reason,
 	}); err != nil {
+		span.Fail(err)
 		ctx.ServerError("LockIssue", err)
 		return
 	}
@@ -38,12 +42,15 @@ func LockIssue(ctx *context.Context) {
 
 // UnlockIssue unlocks a previously locked issue.
 func UnlockIssue(ctx *context.Context) {
+	span := startIssueUpdate(ctx, "unlock")
+	defer span.End()
 	issue := GetActionIssue(ctx)
 	if ctx.Written() {
 		return
 	}
 
 	if !issue.IsLocked {
+		span.Refuse("not_locked")
 		ctx.JSONError(ctx.Tr("repo.issues.unlock_error"))
 		return
 	}
@@ -52,6 +59,7 @@ func UnlockIssue(ctx *context.Context) {
 		Doer:  ctx.Doer,
 		Issue: issue,
 	}); err != nil {
+		span.Fail(err)
 		ctx.ServerError("UnlockIssue", err)
 		return
 	}

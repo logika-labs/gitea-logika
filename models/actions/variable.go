@@ -13,6 +13,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -136,7 +138,12 @@ func DeleteVariable(ctx context.Context, id int64) error {
 	return nil
 }
 
-func GetVariablesOfRun(ctx context.Context, run *ActionRun) (map[string]string, error) {
+func GetVariablesOfRun(ctx context.Context, run *ActionRun) (_ map[string]string, err error) {
+	ctx, span := tracer.Start(ctx, "actions_run_variables_load", trace.WithAttributes(
+		attribute.Int64("run_id", run.ID),
+		attribute.Int64("repo_id", run.RepoID),
+	))
+	defer func() { endSpan(span, err, "done") }()
 	variables := map[string]string{}
 
 	if err := run.LoadRepo(ctx); err != nil {
@@ -164,6 +171,25 @@ func GetVariablesOfRun(ctx context.Context, run *ActionRun) (map[string]string, 
 		log.Error("find variables of repo: %d, error: %v", run.RepoID, err)
 		return nil, err
 	}
+
+	// counted apart from the queries: a variable whose stored scope is not the level it was loaded for
+	outOfScope := 0
+	for _, v := range globalVariables {
+		outOfScope += util.Iif(v.OwnerID != 0 || v.RepoID != 0, 1, 0)
+	}
+	for _, v := range ownerVariables {
+		outOfScope += util.Iif(v.OwnerID != run.Repo.OwnerID || v.RepoID != 0, 1, 0)
+	}
+	for _, v := range repoVariables {
+		outOfScope += util.Iif(v.RepoID != run.RepoID, 1, 0)
+	}
+	span.SetAttributes(
+		attribute.Int64("owner_id", run.Repo.OwnerID),
+		attribute.Int("variables_global", len(globalVariables)),
+		attribute.Int("variables_owner", len(ownerVariables)),
+		attribute.Int("variables_repo", len(repoVariables)),
+		attribute.Int("variables_out_of_scope", outOfScope),
+	)
 
 	// Level precedence: Repo > Org / User > Global
 	for _, v := range append(globalVariables, append(ownerVariables, repoVariables...)...) {

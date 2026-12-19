@@ -31,6 +31,7 @@ import (
 	packages_service "gitea.dev/services/packages"
 
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // errInvalidTagName indicates an invalid tag name
@@ -79,6 +80,7 @@ func packageMetadata(ctx *context.Context) *npm_module.PackageMetadata {
 
 // PackageMetadata returns the metadata for a single package
 func PackageMetadata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNpm).End()
 	if metadata := packageMetadata(ctx); metadata != nil {
 		serveMetadata(ctx, metadata)
 	}
@@ -96,6 +98,7 @@ func serveMetadata(ctx *context.Context, obj any) {
 
 // PackageVersionMetadata returns the metadata for a single version or dist-tag
 func PackageVersionMetadata(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNpm).End()
 	versionOrTag := ctx.PathParam("version")
 
 	opts := &packages_model.PackageSearchOptions{
@@ -153,6 +156,7 @@ func packageVersionByFilename(ctx *context.Context) *packages_model.PackageVersi
 
 // DownloadPackageFileByName finds the version and serves the contents of a package
 func DownloadPackageFileByName(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_download", packages_model.TypeNpm).End()
 	pv := packageVersionByFilename(ctx)
 	if pv == nil {
 		return
@@ -176,6 +180,7 @@ func DownloadPackageFileByName(ctx *context.Context) {
 
 // UploadPackage creates a new package
 func UploadPackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_upload", packages_model.TypeNpm).End()
 	// about the npmjs and GitHub Packages limit, fits base64 tarballs up to ~200 MB
 	npmPackage, deprecation, err := npm_module.ParseUpload(http.MaxBytesReader(ctx.Resp, ctx.Req.Body, 256*1024*1024))
 	if err != nil {
@@ -221,6 +226,7 @@ func UploadPackage(ctx *context.Context) {
 		return
 	}
 	defer buf.Close()
+	helper.SetPackageAttrs(ctx, attribute.Int64("package_file_size", buf.Size()))
 
 	pv, _, err := packages_service.CreatePackageAndAddFile(
 		ctx,
@@ -280,6 +286,7 @@ func UploadPackage(ctx *context.Context) {
 // DeletePreview does nothing
 // The client tells the server what package version it knows about after deleting a version.
 func DeletePreview(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeNpm).End()
 	ctx.Status(http.StatusOK)
 }
 
@@ -336,6 +343,7 @@ func deprecatePackage(ctx *context.Context, dep *npm_module.PackageDeprecation) 
 
 // DeletePackageVersion deletes the package version, which `npm unpublish` addresses by its tarball
 func DeletePackageVersion(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeNpm).End()
 	pv := packageVersionByFilename(ctx)
 	if pv == nil {
 		return
@@ -345,12 +353,14 @@ func DeletePackageVersion(ctx *context.Context) {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	helper.LogVersionRemainingByID(ctx, pv.ID)
 
 	ctx.Status(http.StatusOK)
 }
 
 // DeletePackage deletes the package and all versions
 func DeletePackage(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_delete", packages_model.TypeNpm).End()
 	packageName := packageNameFromParams(ctx)
 
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeNpm, packageName)
@@ -376,6 +386,7 @@ func DeletePackage(ctx *context.Context) {
 
 // ListPackageTags returns all tags for a package
 func ListPackageTags(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNpm).End()
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeNpm, packageNameFromParams(ctx))
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
@@ -403,6 +414,7 @@ func ListPackageTags(ctx *context.Context) {
 
 // AddPackageTag adds a tag to the package
 func AddPackageTag(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeNpm).End()
 	packageName := packageNameFromParams(ctx)
 
 	// the dist-tag body is only a quoted version string; bound it to avoid an unbounded
@@ -441,6 +453,7 @@ func AddPackageTag(ctx *context.Context) {
 
 // DeletePackageTag deletes a package tag
 func DeletePackageTag(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_version_update", packages_model.TypeNpm).End()
 	packageName := packageNameFromParams(ctx)
 
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypeNpm, packageName)
@@ -509,10 +522,12 @@ func setPackageTag(ctx std_ctx.Context, tag string, pv *packages_model.PackageVe
 }
 
 func Ping(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNpm).End()
 	ctx.JSON(http.StatusOK, map[string]any{})
 }
 
 func Whoami(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNpm).End()
 	if ctx.Doer == nil {
 		apiError(ctx, http.StatusUnauthorized, "Unauthorized")
 		return
@@ -521,6 +536,7 @@ func Whoami(ctx *context.Context) {
 }
 
 func PackageSearch(ctx *context.Context) {
+	defer helper.StartPackageOp(ctx, "package_api_read", packages_model.TypeNpm).End()
 	pvs, total, err := packages_model.SearchLatestVersions(ctx, &packages_model.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages_model.TypeNpm,

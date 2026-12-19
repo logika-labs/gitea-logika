@@ -13,6 +13,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // listUserRepos - List the repositories owned by the given user.
@@ -50,6 +52,14 @@ func listUserRepos(ctx *context.APIContext, u *user_model.User, private bool) {
 		}
 	}
 
+	otherOwner := 0
+	for _, r := range apiRepos {
+		if r.Owner == nil || r.Owner.ID != u.ID {
+			otherOwner++
+		}
+	}
+	utils.LogCurrentAPIAttrs(ctx, append(listAttrs(ctx, u.ID, opts.PageSize, len(apiRepos), count, otherOwner, countPrivateRepos(apiRepos)),
+		attribute.Bool("list_private_requested", private))...)
 	ctx.SetLinkHeader(count, opts.PageSize)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, &apiRepos)
@@ -81,6 +91,8 @@ func ListUserRepos(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepositoryList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListUserRepos"))
+	defer span.End()
 
 	listUserRepos(ctx, ctx.ContextUser, ctx.IsSigned)
 }
@@ -104,6 +116,8 @@ func ListMyRepos(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/RepositoryList"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListMyRepos"))
+	defer span.End()
 
 	opts := repo_model.SearchRepoOptions{
 		ListOptions:        utils.GetListOptions(ctx),
@@ -134,6 +148,14 @@ func ListMyRepos(ctx *context.APIContext) {
 		results[i] = convert.ToRepo(ctx, repo, permission)
 	}
 
+	otherOwner := 0
+	for _, r := range repos {
+		if r.OwnerID != ctx.Doer.ID {
+			otherOwner++
+		}
+	}
+	span.LogAPIAttrs(append(listAttrs(ctx, ctx.Doer.ID, opts.ListOptions.PageSize, len(results), count, otherOwner, countPrivateRepos(results)),
+		attribute.Bool("list_private_requested", opts.Private))...)
 	ctx.SetLinkHeader(count, opts.ListOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, &results)
@@ -165,6 +187,8 @@ func ListOrgRepos(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepositoryList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListOrgRepos"))
+	defer span.End()
 
 	listUserRepos(ctx, ctx.Org.Organization.AsUser(), ctx.IsSigned)
 }

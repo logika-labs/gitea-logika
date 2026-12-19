@@ -4,6 +4,7 @@
 package webtheme
 
 import (
+	"context"
 	"io/fs"
 	"net/url"
 	"os"
@@ -19,7 +20,14 @@ import (
 	"gitea.dev/modules/public"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/services/webtheme")
 
 type themeCollectionStruct struct {
 	lastCheckTime    time.Time
@@ -170,6 +178,28 @@ func collectThemeFiles(dirFS fs.FS, fsPath string) (themes []*ThemeMetaInfo, _ e
 }
 
 func loadThemesFromAssets(isViteDevMode bool) (themeList []*ThemeMetaInfo, themeMap map[string]*ThemeMetaInfo) {
+	// loaded lazily from template helpers that hold no context
+	_, span := tracer.Start(context.Background(), "webtheme_load", trace.WithAttributes(
+		attribute.Bool("webtheme_vite_dev_mode", isViteDevMode),
+		attribute.Int64("webtheme_allowed", int64(len(setting.UI.Themes))),
+	))
+	var loadErr error
+	found := 0
+	defer func() {
+		outcome := "loaded"
+		if loadErr != nil {
+			outcome = "failed"
+			span.RecordError(loadErr)
+			span.SetStatus(codes.Error, loadErr.Error())
+		}
+		span.SetAttributes(
+			attribute.Int64("webtheme_found", int64(found)),
+			attribute.Int64("webtheme_listed", int64(len(themeList))),
+			attribute.Bool("webtheme_default_listed", themeMap[setting.UI.DefaultTheme] != nil),
+			attribute.String("outcome", outcome),
+		)
+		span.End()
+	}()
 	var themeDir fs.FS
 	var themePath string
 
@@ -183,9 +213,11 @@ func loadThemesFromAssets(isViteDevMode bool) (themeList []*ThemeMetaInfo, theme
 
 	foundThemes, err := collectThemeFiles(themeDir, themePath)
 	if err != nil {
+		loadErr = err
 		log.Error("Failed to load theme files: %v", err)
 		return themeList, themeMap
 	}
+	found = len(foundThemes)
 
 	themeList = foundThemes
 	if len(setting.UI.Themes) > 0 {

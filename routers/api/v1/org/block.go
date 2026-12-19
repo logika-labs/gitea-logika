@@ -5,7 +5,10 @@ package org
 
 import (
 	"gitea.dev/routers/api/v1/shared"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func ListBlocks(ctx *context.APIContext) {
@@ -31,6 +34,8 @@ func ListBlocks(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/UserList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListBlocks"))
+	defer span.End()
 
 	shared.ListBlocks(ctx, ctx.Org.Organization.AsUser())
 }
@@ -55,6 +60,8 @@ func CheckUserBlock(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.CheckUserBlock"))
+	defer span.End()
 
 	shared.CheckUserBlock(ctx, ctx.Org.Organization.AsUser())
 }
@@ -85,8 +92,12 @@ func BlockUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_block_user")
+	defer span.End()
 
+	logBlockState(ctx, span, "_before")
 	shared.BlockUser(ctx, ctx.Org.Organization.AsUser())
+	logBlockState(ctx, span, "_after")
 }
 
 func UnblockUser(ctx *context.APIContext) {
@@ -111,6 +122,10 @@ func UnblockUser(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_org_unblock_user")
+	defer span.End()
 
+	logBlockState(ctx, span, "_before")
 	shared.UnblockUser(ctx, ctx.Doer, ctx.Org.Organization.AsUser())
+	logBlockState(ctx, span, "_after")
 }

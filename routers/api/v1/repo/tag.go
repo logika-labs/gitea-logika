@@ -10,10 +10,13 @@ import (
 	"strings"
 
 	audit_model "gitea.dev/models/audit"
+	"gitea.dev/models/db"
 	git_model "gitea.dev/models/git"
 	"gitea.dev/models/organization"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/git"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -21,6 +24,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	release_service "gitea.dev/services/release"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListTags list all the tags of a repository
@@ -54,6 +59,8 @@ func ListTags(ctx *context.APIContext) {
 	//     "$ref": "#/responses/TagList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListTags"))
+	defer span.End()
 
 	listOpts := utils.GetListOptions(ctx)
 
@@ -102,6 +109,8 @@ func GetAnnotatedTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetAnnotatedTag"))
+	defer span.End()
 
 	sha := ctx.PathParam("sha")
 	if len(sha) == 0 {
@@ -151,6 +160,9 @@ func GetTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Tag"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetTag"))
+	defer span.End()
+
 	tagName := ctx.PathParam("*")
 
 	tag, err := ctx.Repo.GitRepo.GetTag(ctx, tagName)
@@ -196,7 +208,12 @@ func CreateTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_tag")
+	defer span.End()
+
 	form := web.GetForm[*api.CreateTagOption](ctx)
+	span.LogAPIAttrs(attribute.String("tag_name", form.TagName), attribute.String("tag_target_requested", form.Target),
+		attribute.Bool("annotated", form.Message != ""), attribute.Int("code_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeCode))))
 
 	// If target is not provided use default branch
 	if len(form.Target) == 0 {
@@ -205,16 +222,23 @@ func CreateTag(ctx *context.APIContext) {
 
 	commit, err := ctx.Repo.GitRepo.GetCommit(ctx, form.Target)
 	if err != nil {
+		if !git.IsErrNotExist(err) {
+			span.Fail(err)
+		}
+		span.Outcome("refused_target_not_found")
 		ctx.APIError(http.StatusNotFound, fmt.Sprintf("target not found: %v", err))
 		return
 	}
+	span.LogAPIAttrs(attribute.String("source_commit_sha", commit.ID.String()))
 
 	if err := release_service.CreateNewTag(ctx, ctx.Doer, ctx.Repo.Repository, commit.ID.String(), form.TagName, form.Message); err != nil {
 		if release_service.IsErrTagAlreadyExists(err) {
+			span.Outcome("refused_tag_exists")
 			ctx.APIError(http.StatusConflict, err.Error())
 			return
 		}
 		if release_service.IsErrProtectedTagName(err) {
+			span.Outcome("refused_protected_tag")
 			ctx.APIError(http.StatusUnprocessableEntity, "user not allowed to create protected tag")
 			return
 		}
@@ -228,6 +252,7 @@ func CreateTag(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.String("tag_commit_sha", tag.Object.String()))
 	ctx.JSON(http.StatusCreated, convert.ToTag(ctx.Repo.Repository, tag))
 }
 
@@ -267,7 +292,11 @@ func DeleteTag(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_tag")
+	defer span.End()
+
 	tagName := ctx.PathParam("*")
+	span.LogAPIAttrs(attribute.String("tag_name", tagName), attribute.Int("code_access_mode", int(ctx.Repo.Permission.UnitAccessMode(unit.TypeCode))))
 
 	tag, err := repo_model.GetRelease(ctx, ctx.Repo.Repository.ID, tagName)
 	if err != nil {
@@ -278,20 +307,28 @@ func DeleteTag(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logRelease(ctx, tag, "")
 
 	if !tag.IsTag {
+		span.Outcome("refused_tag_has_release")
 		ctx.APIError(http.StatusConflict, "a tag attached to a release cannot be deleted directly")
 		return
 	}
 
 	if err = release_service.DeleteReleaseByID(ctx, ctx.Repo.Repository, tag, ctx.Doer, true); err != nil {
 		if release_service.IsErrProtectedTagName(err) {
+			span.Outcome("refused_protected_tag")
 			ctx.APIError(http.StatusUnprocessableEntity, "user not allowed to delete protected tag")
 			return
 		}
 		ctx.APIErrorInternal(err)
 		return
 	}
+	rowsLeft, err := db.Count[repo_model.Release](ctx, repo_model.FindReleasesOptions{RepoID: ctx.Repo.Repository.ID, TagNames: []string{tagName}, IncludeDrafts: true, IncludeTags: true})
+	if err != nil {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Bool("git_tag_exists_after", ctx.Repo.GitRepo.IsTagExist(ctx, tagName)), attribute.Int64("release_rows_for_tag_after", rowsLeft))
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -317,6 +354,8 @@ func ListTagProtection(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/TagProtectionList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListTagProtection"))
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	pts, err := git_model.GetProtectedTags(ctx, repo.ID)
@@ -360,6 +399,8 @@ func GetTagProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/TagProtection"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetTagProtection"))
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	id := ctx.PathParamInt64("id")
@@ -412,17 +453,24 @@ func CreateTagProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_tag_protection")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateTagProtectionOption](ctx)
 	repo := ctx.Repo.Repository
 
 	namePattern := strings.TrimSpace(form.NamePattern)
+	span.LogAPIAttrs(attribute.String("protected_tag_pattern_requested", namePattern),
+		attribute.Int("allowlist_users_requested", len(form.WhitelistUsernames)), attribute.Int("allowlist_teams_requested", len(form.WhitelistTeams)),
+		attribute.Bool("owner_is_org", repo.Owner.IsOrganization()), attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)))
 	if namePattern == "" {
+		span.Outcome("refused_empty_pattern")
 		ctx.APIError(http.StatusBadRequest, "name_pattern are empty")
 		return
 	}
 
 	if len(form.WhitelistUsernames) == 0 && len(form.WhitelistTeams) == 0 {
+		span.Outcome("refused_empty_allowlist")
 		ctx.APIError(http.StatusBadRequest, "both whitelist_usernames and whitelist_teams are empty")
 		return
 	}
@@ -431,7 +479,10 @@ func CreateTagProtection(ctx *context.APIContext) {
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
-	} else if pt != nil {
+	}
+	span.LogAPIAttrs(attribute.Bool("protected_tag_exists_before", pt != nil))
+	if pt != nil {
+		span.Outcome("refused_pattern_exists")
 		ctx.APIError(http.StatusForbidden, "Tag protection already exist")
 		return
 	}
@@ -440,6 +491,7 @@ func CreateTagProtection(ctx *context.APIContext) {
 	whitelistUsers, err = user_model.GetUserIDsByNames(ctx, form.WhitelistUsernames, false)
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			span.Outcome("refused_unknown_user")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return
 		}
@@ -451,6 +503,7 @@ func CreateTagProtection(ctx *context.APIContext) {
 		whitelistTeams, err = organization.GetTeamIDsByNames(ctx, repo.OwnerID, form.WhitelistTeams, false)
 		if err != nil {
 			if organization.IsErrTeamNotExist(err) {
+				span.Outcome("refused_unknown_team")
 				ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 				return
 			}
@@ -481,6 +534,7 @@ func CreateTagProtection(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logProtectedTag(span, pt, "_after")
 
 	ctx.JSON(http.StatusCreated, convert.ToTagProtection(ctx, pt, repo))
 }
@@ -523,6 +577,8 @@ func EditTagProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_tag_protection")
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	form := web.GetForm[*api.EditTagProtectionOption](ctx)
@@ -538,6 +594,17 @@ func EditTagProtection(ctx *context.APIContext) {
 		ctx.APIErrorNotFound()
 		return
 	}
+	logProtectedTag(span, pt, "_before")
+	span.LogAPIAttrs(attribute.Bool("owner_is_org", repo.Owner.IsOrganization()), attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)))
+	if form.NamePattern != nil {
+		span.LogAPIAttrs(attribute.String("protected_tag_pattern_requested", *form.NamePattern))
+	}
+	if form.WhitelistUsernames != nil {
+		span.LogAPIAttrs(attribute.Int("allowlist_users_requested", len(form.WhitelistUsernames)))
+	}
+	if form.WhitelistTeams != nil {
+		span.LogAPIAttrs(attribute.Int("allowlist_teams_requested", len(form.WhitelistTeams)))
+	}
 
 	if form.NamePattern != nil {
 		pt.NamePattern = *form.NamePattern
@@ -549,6 +616,7 @@ func EditTagProtection(ctx *context.APIContext) {
 			whitelistTeams, err = organization.GetTeamIDsByNames(ctx, repo.OwnerID, form.WhitelistTeams, false)
 			if err != nil {
 				if organization.IsErrTeamNotExist(err) {
+					span.Outcome("refused_unknown_team")
 					ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 					return
 				}
@@ -563,6 +631,7 @@ func EditTagProtection(ctx *context.APIContext) {
 		whitelistUsers, err = user_model.GetUserIDsByNames(ctx, form.WhitelistUsernames, false)
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
+				span.Outcome("refused_unknown_user")
 				ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 				return
 			}
@@ -589,6 +658,7 @@ func EditTagProtection(ctx *context.APIContext) {
 		ctx.APIErrorInternal(errors.New("new tag protection not found"))
 		return
 	}
+	logProtectedTag(span, pt, "_after")
 
 	ctx.JSON(http.StatusOK, convert.ToTagProtection(ctx, pt, repo))
 }
@@ -621,6 +691,8 @@ func DeleteTagProtection(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_tag_protection")
+	defer span.End()
 
 	repo := ctx.Repo.Repository
 	id := ctx.PathParamInt64("id")
@@ -635,12 +707,25 @@ func DeleteTagProtection(ctx *context.APIContext) {
 		return
 	}
 
+	logProtectedTag(span, pt, "_before")
+	span.LogAPIAttrs(attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)))
 	err = git_model.DeleteProtectedTag(ctx, pt)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
 	audit.Record(ctx, audit_model.RepositoryTagProtectionRemove, repo, "pattern", pt.NamePattern)
+	if left, err := git_model.GetProtectedTagByID(ctx, id); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("protected_tag_exists_after", left != nil))
+	}
 
 	ctx.Status(http.StatusNoContent)
+}
+
+func logProtectedTag(span *utils.APISpan, pt *git_model.ProtectedTag, suffix string) {
+	span.LogAPIAttrs(attribute.Int64("protected_tag_id", pt.ID), attribute.Int64("protected_tag_repo_id"+suffix, pt.RepoID),
+		attribute.String("protected_tag_pattern"+suffix, pt.NamePattern),
+		attribute.Int64Slice("allowlist_user_ids"+suffix, pt.AllowlistUserIDs), attribute.Int64Slice("allowlist_team_ids"+suffix, pt.AllowlistTeamIDs))
 }

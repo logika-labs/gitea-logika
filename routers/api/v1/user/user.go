@@ -14,6 +14,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	feed_service "gitea.dev/services/feed"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Search search users
@@ -53,6 +55,8 @@ func Search(ctx *context.APIContext) {
 	//           type: array
 	//           items:
 	//             "$ref": "#/definitions/User"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.Search"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -75,9 +79,11 @@ func Search(ctx *context.APIContext) {
 			ListOptions:   listOptions,
 		}
 		opts.ApplyPublicOnly(ctx.PublicOnly)
+		span.LogAPIAttrs(attribute.Int("search_keyword_length", len(opts.Keyword)), attribute.Int64("user_id", opts.UID))
 		var err error
 		users, maxResults, err = user_model.SearchUsers(ctx, opts)
 		if err != nil {
+			span.Fail(err)
 			ctx.JSON(http.StatusInternalServerError, map[string]any{
 				"ok":    false,
 				"error": err.Error(),
@@ -86,6 +92,13 @@ func Search(ctx *context.APIContext) {
 		}
 	}
 
+	otherUID := 0
+	for _, u := range users {
+		if uid != 0 && u.ID != uid {
+			otherUID++
+		}
+	}
+	span.LogAPIAttrs(listAttrs(ctx, uid, listOptions.PageSize, len(users), maxResults, otherUID, countHiddenUsers(ctx, users))...)
 	ctx.SetLinkHeader(maxResults, listOptions.PageSize)
 	ctx.SetTotalCountHeader(maxResults)
 
@@ -113,7 +126,11 @@ func GetInfo(ctx *context.APIContext) {
 	//     "$ref": "#/responses/User"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.GetInfo"))
+	defer span.End()
 
+	span.LogAPIAttrs(attribute.Int64("user_id", ctx.ContextUser.ID), attribute.String("user_visibility", ctx.ContextUser.Visibility.String()),
+		attribute.Bool("is_signed_in", ctx.IsSigned), attribute.Bool("actor_is_admin", ctx.Doer != nil && ctx.Doer.IsAdmin))
 	if !user_model.IsUserVisibleToViewer(ctx, ctx.ContextUser, ctx.Doer) {
 		// fake ErrUserNotExist error message to not leak information about existence
 		ctx.APIErrorNotFound()
@@ -132,6 +149,8 @@ func GetAuthenticatedUser(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/User"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.GetAuthenticatedUser"))
+	defer span.End()
 
 	ctx.JSON(http.StatusOK, convert.ToUser(ctx, ctx.Doer, ctx.Doer))
 }
@@ -154,6 +173,8 @@ func GetUserHeatmapData(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserHeatmapData"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.GetUserHeatmapData"))
+	defer span.End()
 
 	heatmap, err := activities_model.GetUserHeatmapDataByUser(ctx, ctx.ContextUser, util.Iif(ctx.PublicOnly, nil, ctx.Doer))
 	if err != nil {
@@ -197,6 +218,8 @@ func ListUserActivityFeeds(ctx *context.APIContext) {
 	//     "$ref": "#/responses/ActivityFeedsList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.ListUserActivityFeeds"))
+	defer span.End()
 
 	includePrivate := ctx.IsSigned && (ctx.Doer.IsAdmin || ctx.Doer.ID == ctx.ContextUser.ID)
 	listOptions := utils.GetListOptions(ctx)

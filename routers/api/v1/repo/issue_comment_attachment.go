@@ -16,11 +16,14 @@ import (
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
 	attachment_service "gitea.dev/services/attachment"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetIssueCommentAttachment gets a single attachment of the comment
@@ -58,6 +61,8 @@ func GetIssueCommentAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Attachment"
 	//   "404":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_repo_get_issue_comment_attachment")
+	defer span.End()
 
 	comment := getIssueCommentSafe(ctx)
 	if comment == nil {
@@ -105,6 +110,9 @@ func ListIssueCommentAttachments(ctx *context.APIContext) {
 	//     "$ref": "#/responses/AttachmentList"
 	//   "404":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_repo_list_issue_comment_attachments")
+	defer span.End()
+
 	comment := getIssueCommentSafe(ctx)
 	if comment == nil {
 		return
@@ -114,6 +122,13 @@ func ListIssueCommentAttachments(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	otherComment := 0
+	for _, a := range comment.Attachments {
+		if a.CommentID != comment.ID || a.RepoID != ctx.Repo.Repository.ID {
+			otherComment++
+		}
+	}
+	span.LogAPIAttrs(attribute.Int("listed_count", len(comment.Attachments)), attribute.Int("listed_other_comment_count", otherComment))
 
 	ctx.JSON(http.StatusOK, convert.ToAPIAttachments(ctx, ctx.Repo.Repository, comment.Attachments))
 }
@@ -169,6 +184,8 @@ func CreateIssueCommentAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_issue_comment_attachment")
+	defer span.End()
 
 	// Check if comment exists and load comment
 	comment := getIssueCommentSafe(ctx)
@@ -192,6 +209,8 @@ func CreateIssueCommentAttachment(ctx *context.APIContext) {
 	if query := ctx.FormString("name"); query != "" {
 		filename = query
 	}
+	span.LogAPIAttrs(attribute.Int64("attachment_size_requested", header.Size), attribute.Int64("attachment_name_length_requested", int64(len(filename))),
+		attribute.Int64("attachment_size_limit", setting.Attachment.MaxSize*1024*1024))
 
 	uploaderFile := attachment_service.NewLimitedUploaderKnownSize(file, header.Size)
 	attachment, err := attachment_service.UploadAttachmentForIssue(ctx, uploaderFile, &repo_model.Attachment{
@@ -203,14 +222,17 @@ func CreateIssueCommentAttachment(ctx *context.APIContext) {
 	})
 	if err != nil {
 		if upload.IsErrFileTypeForbidden(err) {
+			span.Outcome("refused_file_type")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		} else if errors.Is(err, util.ErrContentTooLarge) {
+			span.Outcome("refused_too_large")
 			ctx.APIError(http.StatusRequestEntityTooLarge, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	logAttachmentAfter(ctx, attachment.ID)
 
 	if err := comment.LoadAttachments(ctx); err != nil {
 		ctx.APIErrorInternal(err)
@@ -219,6 +241,7 @@ func CreateIssueCommentAttachment(ctx *context.APIContext) {
 
 	if err = issue_service.UpdateComment(ctx, comment, comment.ContentVersion, ctx.Doer, comment.Content); err != nil {
 		if errors.Is(err, user_model.ErrBlockedUser) {
+			span.Outcome("refused_blocked")
 			ctx.APIError(http.StatusForbidden, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
@@ -274,24 +297,30 @@ func EditIssueCommentAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_issue_comment_attachment")
+	defer span.End()
+
 	attach := getIssueCommentAttachmentSafeWrite(ctx)
 	if attach == nil {
 		return
 	}
 
 	form := web.GetForm[*api.EditAttachmentOptions](ctx)
+	span.LogAPIAttrs(attribute.Int64("attachment_name_length_requested", int64(len(form.Name))))
 	if form.Name != "" {
 		attach.Name = form.Name
 	}
 
 	if err := attachment_service.UpdateAttachment(ctx, setting.Attachment.AllowedTypes, attach); err != nil {
 		if upload.IsErrFileTypeForbidden(err) {
+			span.Outcome("refused_file_type")
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logAttachmentAfter(ctx, attach.ID)
 	ctx.JSON(http.StatusCreated, convert.ToAPIAttachment(ctx, ctx.Repo.Repository, attach))
 }
 
@@ -332,6 +361,9 @@ func DeleteIssueCommentAttachment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_issue_comment_attachment")
+	defer span.End()
+
 	attach := getIssueCommentAttachmentSafeWrite(ctx)
 	if attach == nil {
 		return
@@ -341,6 +373,7 @@ func DeleteIssueCommentAttachment(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logAttachmentAfter(ctx, attach.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -350,7 +383,9 @@ func getIssueCommentSafe(ctx *context.APIContext) *issues_model.Comment {
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	logCommentFound(ctx, comment)
 	if !ctx.Repo.Permission.CanReadIssuesOrPulls(comment.Issue.IsPull) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_read")
 		ctx.APIErrorNotFound()
 		return nil
 	}
@@ -374,6 +409,7 @@ func getIssueCommentAttachmentSafeWrite(ctx *context.APIContext) *repo_model.Att
 func canUserWriteIssueCommentAttachment(ctx *context.APIContext, comment *issues_model.Comment) bool {
 	canEditComment := issue_service.CanSelfChangeOrAccessContent(ctx.Doer, ctx.Repo.Permission, comment.Issue, comment.PosterID, perm.AccessModeWrite)
 	if !canEditComment {
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_edit_comment")
 		ctx.APIError(http.StatusForbidden, "user should have permission to edit comment")
 		return false
 	}
@@ -387,6 +423,7 @@ func getIssueCommentAttachmentSafeRead(ctx *context.APIContext, comment *issues_
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	logAttachmentFound(ctx, attachment)
 	if !attachmentBelongsToRepoOrComment(ctx, attachment, comment) {
 		return nil
 	}
@@ -396,16 +433,19 @@ func getIssueCommentAttachmentSafeRead(ctx *context.APIContext, comment *issues_
 func attachmentBelongsToRepoOrComment(ctx *context.APIContext, attachment *repo_model.Attachment, comment *issues_model.Comment) bool {
 	if attachment.RepoID != ctx.Repo.Repository.ID {
 		log.Debug("Requested attachment[%d] does not belong to repo[%-v].", attachment.ID, ctx.Repo.Repository)
+		utils.CurrentAPISpan(ctx).Outcome("refused_attachment_other_repo")
 		ctx.APIErrorNotFound("no such attachment in repo")
 		return false
 	}
 	if attachment.IssueID == 0 || attachment.CommentID == 0 {
 		log.Debug("Requested attachment[%d] is not in a comment.", attachment.ID)
+		utils.CurrentAPISpan(ctx).Outcome("refused_attachment_not_on_comment")
 		ctx.APIErrorNotFound("no such attachment in comment")
 		return false
 	}
 	if comment != nil && attachment.CommentID != comment.ID {
 		log.Debug("Requested attachment[%d] does not belong to comment[%d].", attachment.ID, comment.ID)
+		utils.CurrentAPISpan(ctx).Outcome("refused_attachment_other_comment")
 		ctx.APIErrorNotFound("no such attachment in comment")
 		return false
 	}

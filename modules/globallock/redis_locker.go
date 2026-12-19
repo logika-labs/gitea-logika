@@ -6,6 +6,7 @@ package globallock
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,9 @@ import (
 	"github.com/go-redsync/redsync/v4"
 	"github.com/go-redsync/redsync/v4/redis/goredis/v9"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const redisLockKeyPrefix = "gitea:globallock:"
@@ -125,8 +129,13 @@ func (l *redisLocker) startExtend() {
 		return true
 	})
 	for _, v := range toExtend {
-		// If it failed to extend, it will be released automatically after the lock expires.
-		_, _ = v.Extend()
+		// If it failed to extend, it will be released automatically after the lock expires, while its holder still runs
+		if _, err := v.Extend(); err != nil {
+			_, span := tracer.Start(context.Background(), "globallock_extend_failed", trace.WithAttributes(attribute.String("globallock_key", strings.TrimPrefix(v.Name(), redisLockKeyPrefix))))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			span.End()
+		}
 	}
 
 	time.AfterFunc(redisLockExpiry/2, l.startExtend)

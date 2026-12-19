@@ -25,6 +25,9 @@ import (
 	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
 	notify_service "gitea.dev/services/notify"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func deleteFailedAdoptRepository(repoID int64) error {
@@ -40,7 +43,30 @@ func deleteFailedAdoptRepository(repoID int64) error {
 }
 
 // AdoptRepository adopts pre-existing repository files for the user/organization.
-func AdoptRepository(ctx context.Context, doer, owner *user_model.User, opts CreateRepoOptions) (*repo_model.Repository, error) {
+func AdoptRepository(ctx context.Context, doer, owner *user_model.User, opts CreateRepoOptions) (_ *repo_model.Repository, err error) {
+	ctx, span := tracer.Start(ctx, "repo_adopt", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Int64("owner_id", owner.ID),
+		attribute.Bool("owner_is_org", owner.IsOrganization()),
+		attribute.Int("owner_repo_limit", owner.MaxCreationLimit()),
+		attribute.Int64("owner_num_repos_before", readIntCol(ctx, "user", "num_repos", owner.ID)),
+		attribute.String("repo_name_requested", opts.Name),
+		attribute.Bool("is_private_requested", opts.IsPrivate),
+		attribute.String("default_branch_requested", opts.DefaultBranch),
+	))
+	var adopted *repo_model.Repository
+	defer func() {
+		if adopted != nil && err == nil {
+			span.SetAttributes(
+				attribute.String("default_branch_after", readStrCol(ctx, "repository", "default_branch", adopted.ID)),
+				attribute.Bool("repo_is_empty_after", readBoolCol(ctx, "repository", "is_empty", adopted.ID)),
+				attribute.Int64("active_branches_after", countRows(ctx, "branch", "repo_id=? AND is_deleted=?", adopted.ID, false)),
+				attribute.Int64("default_branch_active_after", countRows(ctx, "branch", "repo_id=? AND is_deleted=? AND name=?", adopted.ID, false, readStrCol(ctx, "repository", "default_branch", adopted.ID))),
+			)
+		}
+		endRepoCreateSpan(ctx, span, doer, adopted, err)
+	}()
 	if !doer.CanCreateRepoIn(owner) {
 		return nil, repo_model.ErrReachLimitOfRepo{
 			Limit: owner.MaxRepoCreation,
@@ -64,12 +90,13 @@ func AdoptRepository(ctx context.Context, doer, owner *user_model.User, opts Cre
 	}
 
 	// 1 - create the repository database operations first
-	err := db.WithTx(ctx, func(ctx context.Context) error {
+	err = db.WithTx(ctx, func(ctx context.Context) error {
 		return createRepositoryInDB(ctx, doer, owner, repo, false)
 	})
 	if err != nil {
 		return nil, err
 	}
+	adopted = repo
 
 	// last - clean up if something goes wrong
 	// WARNING: Don't override all later err with local variables
@@ -78,6 +105,7 @@ func AdoptRepository(ctx context.Context, doer, owner *user_model.User, opts Cre
 			// we can not use `ctx` because it may be canceled or timed out
 			if errDel := deleteFailedAdoptRepository(repo.ID); errDel != nil {
 				log.Error("Failed to delete repository %s that could not be adopted: %v", repo.FullName(), errDel)
+				failSpan(span, errDel)
 			}
 		}
 	}()
@@ -203,14 +231,29 @@ func adoptRepository(ctx context.Context, repo *repo_model.Repository, defaultBr
 
 	if err = repo_module.UpdateRepoSize(ctx, repo); err != nil {
 		log.Error("Failed to update size for repository: %v", err)
+		failSpan(trace.SpanFromContext(ctx), err)
 	}
 
 	return nil
 }
 
 // DeleteUnadoptedRepository deletes unadopted repository files from the filesystem
-func DeleteUnadoptedRepository(ctx context.Context, doer, u *user_model.User, repoName string) error {
+func DeleteUnadoptedRepository(ctx context.Context, doer, u *user_model.User, repoName string) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_unadopted_delete", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("owner_id", u.ID),
+		attribute.String("repo_name_requested", repoName),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if err := repo_model.IsUsableRepoName(repoName); err != nil {
+		outcome = "refused_name_invalid"
 		return err
 	}
 
@@ -221,22 +264,36 @@ func DeleteUnadoptedRepository(ctx context.Context, doer, u *user_model.User, re
 		return err
 	}
 	if !exist {
+		outcome = "refused_not_exist"
 		return repo_model.ErrRepoNotExist{
 			OwnerName: u.Name,
 			Name:      repoName,
 		}
 	}
 
-	if exist, err := repo_model.IsRepositoryModelExist(ctx, u, repoName); err != nil {
+	modelExist, err := repo_model.IsRepositoryModelExist(ctx, u, repoName)
+	if err != nil {
 		return err
-	} else if exist {
+	}
+	span.SetAttributes(attribute.Bool("repo_model_exists", modelExist))
+	if modelExist {
+		outcome = "refused_adopted"
 		return repo_model.ErrRepoAlreadyExist{
 			Uname: u.Name,
 			Name:  repoName,
 		}
 	}
 
-	return git.DeleteRepository(ctx, codeRepo)
+	if err = git.DeleteRepository(ctx, codeRepo); err != nil {
+		return err
+	}
+	stillExists, errExist := git.IsRepositoryExist(ctx, codeRepo)
+	if errExist != nil {
+		failSpan(span, errExist)
+	}
+	span.SetAttributes(attribute.Bool("git_repo_exists_after", stillExists))
+	outcome = "done"
+	return nil
 }
 
 type unadoptedRepositories struct {

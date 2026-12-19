@@ -9,6 +9,8 @@ import (
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -56,14 +58,32 @@ func GetUserFork(ctx context.Context, repoID, userID int64) (*Repository, error)
 
 // IncrementRepoForkNum increment repository fork number
 func IncrementRepoForkNum(ctx context.Context, repoID int64) error {
-	_, err := db.GetEngine(ctx).Exec("UPDATE `repository` SET num_forks=num_forks+1 WHERE id=?", repoID)
-	return err
+	return changeRepoForkNum(ctx, repoID, 1)
 }
 
 // DecrementRepoForkNum decrement repository fork number
 func DecrementRepoForkNum(ctx context.Context, repoID int64) error {
-	_, err := db.GetEngine(ctx).Exec("UPDATE `repository` SET num_forks=num_forks-1 WHERE id=?", repoID)
-	return err
+	return changeRepoForkNum(ctx, repoID, -1)
+}
+
+func changeRepoForkNum(ctx context.Context, repoID int64, delta int) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_fork_count_change", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("fork_count_delta", int64(delta)),
+		attribute.Int64("repo_num_forks_before", countSQL(ctx, "SELECT num_forks FROM `repository` WHERE id = ?", repoID)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("repo_num_forks_after", countSQL(ctx, "SELECT num_forks FROM `repository` WHERE id = ?", repoID)))
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).Exec("UPDATE `repository` SET num_forks=num_forks+? WHERE id=?", delta, repoID); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 // FindUserOrgForks returns the forked repositories for one user from a repository

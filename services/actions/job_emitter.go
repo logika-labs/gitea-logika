@@ -19,6 +19,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -63,7 +65,19 @@ func jobEmitterQueueHandler(items ...*jobUpdate) []*jobUpdate {
 	return ret
 }
 
-func checkJobsByRunID(ctx context.Context, runID int64) error {
+func checkJobsByRunID(ctx context.Context, runID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_job_emit", trace.WithAttributes(attribute.Int64("run_id", runID)))
+	outcome := "failed"
+	var result jobsCheckResult
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("jobs_checked", int64(len(result.Jobs))),
+			attribute.Int64("jobs_updated", int64(len(result.UpdatedJobs))),
+			attribute.Int64("jobs_cancelled", int64(len(result.CancelledJobs))),
+			attribute.Int64("runs_reemitted", int64(len(result.RunIDsToReEmit))),
+		)
+		finishSpan(span, err, outcome)
+	}()
 	run, exist, err := db.GetByID[actions_model.ActionRun](ctx, runID)
 	if err != nil {
 		return fmt.Errorf("get action run: %w", err)
@@ -71,9 +85,14 @@ func checkJobsByRunID(ctx context.Context, runID int64) error {
 	if !exist {
 		// a deleted run never comes back, returning an error here would requeue the update forever
 		log.Debug("check run %d: run no longer exists, dropping the queued update", runID)
+		outcome = "skipped_run_missing"
 		return nil
 	}
-	var result jobsCheckResult
+	span.SetAttributes(
+		attribute.Int64("repo_id", run.RepoID),
+		attribute.String("run_status_before", run.Status.String()),
+		attribute.Bool("run_need_approval", run.NeedApproval),
+	)
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		// check jobs of the current run
 		r, err := checkJobsOfCurrentRunAttempt(ctx, run)
@@ -132,6 +151,7 @@ func checkJobsByRunID(ctx context.Context, runID int64) error {
 			NotifyWorkflowRunStatusUpdateWithReload(ctx, js[0].RepoID, js[0].RunID)
 		}
 	}
+	outcome = "done"
 	return nil
 }
 
@@ -342,7 +362,7 @@ func checkJobsOfCurrentRunAttempt(ctx context.Context, run *actions_model.Action
 				continue
 			}
 
-			if err := updateBlockedJobStatus(ctx, job, status); err != nil {
+			if err := resolver.updateBlockedJobStatus(ctx, job, status); err != nil {
 				return err
 			}
 			result.UpdatedJobs = append(result.UpdatedJobs, job)
@@ -490,7 +510,7 @@ func (r *jobStatusResolver) Resolve(ctx context.Context) (map[int64]actions_mode
 		}
 		for id, status := range updated {
 			if status.IsDone() { // later rounds evaluate `if:` against needs read from the database
-				if err := updateBlockedJobStatus(ctx, r.jobMap[id], status); err != nil {
+				if err := r.updateBlockedJobStatus(ctx, r.jobMap[id], status); err != nil {
 					return nil, err
 				}
 			}
@@ -528,17 +548,39 @@ func (r *jobStatusResolver) resolveCheckNeeds(id int64) (allDone, allSucceed boo
 	return allDone, allSucceed
 }
 
-func updateBlockedJobStatus(ctx context.Context, job *actions_model.ActionRunJob, status actions_model.Status) error {
+// logJobStatusWrite logs a job's stored status transition with its needs as the resolver saw them
+func (r *jobStatusResolver) logJobStatusWrite(ctx context.Context, job *actions_model.ActionRunJob, before, after actions_model.Status) {
+	done := 0
+	for _, need := range r.needs[job.ID] {
+		if r.statuses[need].IsDone() {
+			done++
+		}
+	}
+	_, span := tracer.Start(ctx, "actions_job_emit.job_status", trace.WithAttributes(
+		attribute.Int64("job_id", job.ID),
+		attribute.Int64("run_id", job.RunID),
+		attribute.String("job_status_before", before.String()),
+		attribute.String("job_status_after", after.String()),
+		attribute.Int64("job_needs_total", int64(len(r.needs[job.ID]))),
+		attribute.Int64("job_needs_done", int64(done)),
+	))
+	span.End()
+}
+
+func (r *jobStatusResolver) updateBlockedJobStatus(ctx context.Context, job *actions_model.ActionRunJob, status actions_model.Status) error {
+	before := job.Status
 	job.Status = status
 	if n, err := actions_model.UpdateRunJob(ctx, job, builder.Eq{"status": actions_model.StatusBlocked}, "status"); err != nil {
 		return err
 	} else if n != 1 {
 		return fmt.Errorf("no affected for updating blocked job %v", job.ID)
 	}
+	r.logJobStatusWrite(ctx, job, before, status)
 	return nil
 }
 
 func (r *jobStatusResolver) updateStatus(ctx context.Context, job *actions_model.ActionRunJob, status actions_model.Status) error {
+	before := job.Status
 	cond := builder.Eq{"status": job.Status}
 	job.Status = status
 	affected, err := actions_model.UpdateRunJob(ctx, job, cond, "status")
@@ -549,6 +591,7 @@ func (r *jobStatusResolver) updateStatus(ctx context.Context, job *actions_model
 		return fmt.Errorf("no affected for updating job %d", job.ID)
 	}
 	r.statuses[job.ID] = status
+	r.logJobStatusWrite(ctx, job, before, status)
 	return nil
 }
 

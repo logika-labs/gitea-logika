@@ -16,6 +16,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func listGPGKeys(ctx *context.APIContext, uid int64, listOptions db.ListOptions) {
@@ -34,9 +36,14 @@ func listGPGKeys(ctx *context.APIContext, uid int64, listOptions db.ListOptions)
 	}
 
 	apiKeys := make([]*api.GPGKey, len(keys))
+	otherOwner := 0
 	for i := range keys {
+		if keys[i].OwnerID != uid {
+			otherOwner++
+		}
 		apiKeys[i] = convert.ToGPGKey(keys[i])
 	}
+	utils.LogCurrentAPIAttrs(ctx, listAttrs(ctx, uid, listOptions.PageSize, len(apiKeys), total, otherOwner, 0)...)
 
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, &apiKeys)
@@ -68,6 +75,8 @@ func ListGPGKeys(ctx *context.APIContext) {
 	//     "$ref": "#/responses/GPGKeyList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListGPGKeys"))
+	defer span.End()
 
 	listGPGKeys(ctx, ctx.ContextUser.ID, utils.GetListOptions(ctx))
 }
@@ -95,6 +104,8 @@ func ListMyGPGKeys(ctx *context.APIContext) {
 	//     "$ref": "#/responses/unauthorized"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListMyGPGKeys"))
+	defer span.End()
 
 	listGPGKeys(ctx, ctx.Doer.ID, utils.GetListOptions(ctx))
 }
@@ -122,6 +133,8 @@ func GetGPGKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.GetGPGKey"))
+	defer span.End()
 
 	key, err := asymkey_model.GetGPGKeyForUserByID(ctx, ctx.Doer.ID, ctx.PathParamInt64("id"))
 	if err != nil {
@@ -132,6 +145,7 @@ func GetGPGKey(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("key_id", key.ID), attribute.Int64("key_owner_id", key.OwnerID))
 	if err := key.LoadSubKeys(ctx); err != nil {
 		ctx.APIErrorInternal(err)
 		return
@@ -141,7 +155,10 @@ func GetGPGKey(ctx *context.APIContext) {
 
 // CreateUserGPGKey creates new GPG key to given user by ID.
 func CreateUserGPGKey(ctx *context.APIContext, form api.CreateGPGKeyOption, uid int64) {
-	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys) {
+	disabled := user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys)
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("user_id", uid), attribute.Bool("gpg_keys_management_disabled", disabled), attribute.Int("signature_length", len(form.Signature)))
+	if disabled {
+		utils.CurrentAPISpan(ctx).Outcome("refused_feature_disabled")
 		ctx.APIErrorNotFound("gpg keys setting is not allowed to be changed")
 		return
 	}
@@ -157,6 +174,7 @@ func CreateUserGPGKey(ctx *context.APIContext, form api.CreateGPGKeyOption, uid 
 		HandleAddGPGKeyError(ctx, err, token)
 		return
 	}
+	logStoredGPGKey(ctx, keys[0].ID)
 	ctx.JSON(http.StatusCreated, convert.ToGPGKey(keys[0]))
 }
 
@@ -177,6 +195,8 @@ func GetVerificationToken(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.GetVerificationToken"))
+	defer span.End()
 
 	token := asymkey_model.VerificationToken(ctx.Doer, 1)
 	ctx.PlainText(http.StatusOK, token)
@@ -202,11 +222,14 @@ func VerifyUserGPGKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_user_verify_user_gpg_key")
+	defer span.End()
 
 	form := web.GetForm[*api.VerifyGPGKeyOption](ctx)
 	token := asymkey_model.VerificationToken(ctx.Doer, 1)
 	lastToken := asymkey_model.VerificationToken(ctx.Doer, 0)
 
+	span.LogAPIAttrs(attribute.Int("gpg_key_id_length", len(form.KeyID)), attribute.Int("signature_length", len(form.Signature)))
 	form.KeyID = strings.TrimLeft(form.KeyID, "0")
 	if form.KeyID == "" {
 		ctx.APIErrorNotFound()
@@ -223,6 +246,7 @@ func VerifyUserGPGKey(ctx *context.APIContext) {
 			ctx.APIError(http.StatusUnprocessableEntity, "The provided GPG key, signature and token do not match or token is out of date. Provide a valid signature for the token: "+token)
 			return
 		}
+		span.Fail(err) // a key id the actor does not own is answered 500 too, and the handler goes on
 		ctx.APIErrorInternal(err)
 	}
 
@@ -237,6 +261,10 @@ func VerifyUserGPGKey(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 		}
 		return
+	}
+	span.LogAPIAttrs(attribute.Int("gpg_keys_found", len(keys)))
+	if len(keys) > 0 {
+		logStoredGPGKey(ctx, keys[0].ID)
 	}
 	ctx.JSON(http.StatusOK, convert.ToGPGKey(keys[0]))
 }
@@ -267,6 +295,8 @@ func CreateGPGKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_user_create_gpg_key")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateGPGKeyOption](ctx)
 	CreateUserGPGKey(ctx, *form, ctx.Doer.ID)
@@ -295,15 +325,37 @@ func DeleteGPGKey(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_delete_gpg_key")
+	defer span.End()
 
-	if user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys) {
+	disabled := user_model.IsFeatureDisabledWithLoginType(ctx.Doer, setting.UserFeatureManageGPGKeys)
+	span.LogAPIAttrs(attribute.Bool("gpg_keys_management_disabled", disabled))
+	if disabled {
+		span.Outcome("refused_feature_disabled")
 		ctx.APIErrorNotFound("gpg keys setting is not allowed to be changed")
 		return
 	}
 
-	if err := asymkey_model.DeleteGPGKey(ctx, ctx.Doer, ctx.PathParamInt64("id")); err != nil {
+	id := ctx.PathParamInt64("id")
+	found, has, err := db.GetByID[asymkey_model.GPGKey](ctx, id)
+	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	var ownerID int64
+	if has {
+		ownerID = found.OwnerID
+	}
+	span.LogAPIAttrs(attribute.Int64("key_id", id), attribute.Int64("key_owner_id", ownerID))
+
+	if err := asymkey_model.DeleteGPGKey(ctx, ctx.Doer, id); err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	if exists, err := db.ExistByID[asymkey_model.GPGKey](ctx, id); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("key_exists_after", exists))
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -311,6 +363,7 @@ func DeleteGPGKey(ctx *context.APIContext) {
 
 // HandleAddGPGKeyError handle add GPGKey error
 func HandleAddGPGKeyError(ctx *context.APIContext, err error, token string) {
+	defer func() { utils.LogCurrentAPIAttrs(ctx, attribute.String("gpg_key_error_kind", gpgKeyErrorKind(err))) }()
 	switch {
 	case asymkey_model.IsErrGPGKeyIDAlreadyUsed(err):
 		ctx.APIError(http.StatusUnprocessableEntity, "A key with the same id already exists")
@@ -322,5 +375,31 @@ func HandleAddGPGKeyError(ctx *context.APIContext, err error, token string) {
 		ctx.APIError(http.StatusUnprocessableEntity, "The provided GPG key, signature and token do not match or token is out of date. Provide a valid signature for the token: "+token)
 	default:
 		ctx.APIErrorInternal(err)
+	}
+}
+
+func gpgKeyErrorKind(err error) string {
+	switch {
+	case asymkey_model.IsErrGPGKeyIDAlreadyUsed(err):
+		return "key_id_used"
+	case asymkey_model.IsErrGPGKeyParsing(err):
+		return "unparsable"
+	case asymkey_model.IsErrGPGNoEmailFound(err):
+		return "no_email_found"
+	case asymkey_model.IsErrGPGInvalidTokenSignature(err):
+		return "invalid_signature"
+	}
+	return "other"
+}
+
+// logStoredGPGKey reads the key back by its id alone, so the rule sees whose it is as stored.
+func logStoredGPGKey(ctx *context.APIContext, id int64) {
+	stored, has, err := db.GetByID[asymkey_model.GPGKey](ctx, id)
+	if err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	if has {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Int64("key_id", stored.ID), attribute.Int64("gpg_key_owner_id_after", stored.OwnerID), attribute.Bool("gpg_key_verified_after", stored.Verified))
 	}
 }

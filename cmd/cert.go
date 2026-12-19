@@ -11,6 +11,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -22,7 +23,11 @@ import (
 	"strings"
 	"time"
 
+	"gitea.dev/modules/util"
+
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // cmdCert represents the available cert sub-command.
@@ -103,9 +108,28 @@ func pemBlockForKey(priv any) *pem.Block {
 	}
 }
 
-func runCert(_ context.Context, c *cli.Command) error {
+func runCert(ctx context.Context, c *cli.Command) (err error) {
+	keyKind := c.String("ecdsa-curve")
+	if keyKind == "" {
+		keyKind = "rsa"
+	}
+	_, span := tracer.Start(ctx, "cert_generate", trace.WithAttributes(
+		attribute.Int64("cert_hosts_requested", int64(len(strings.Split(c.String("host"), ",")))),
+		attribute.String("cert_key_kind_requested", keyKind),
+		attribute.Int64("cert_rsa_bits_requested", int64(c.Int("rsa-bits"))),
+		attribute.Int64("cert_validity_seconds_requested", int64(c.Duration("duration")/time.Second)),
+		attribute.Bool("cert_is_ca_requested", c.Bool("ca")),
+	))
+	var outcome string
+	defer func() {
+		if err == nil {
+			setWrittenCert(span, c.String("out"), c.String("keyout"))
+		} else if outcome == "" {
+			outcome = refusalOf(err)
+		}
+		endSpan(span, outcome, err)
+	}()
 	var priv any
-	var err error
 	switch c.String("ecdsa-curve") {
 	case "":
 		priv, err = rsa.GenerateKey(rand.Reader, c.Int("rsa-bits"))
@@ -118,7 +142,7 @@ func runCert(_ context.Context, c *cli.Command) error {
 	case "P521":
 		priv, err = ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	default:
-		err = fmt.Errorf("unrecognized elliptic curve: %q", c.String("ecdsa-curve"))
+		err = util.NewInvalidArgumentErrorf("unrecognized elliptic curve: %q", c.String("ecdsa-curve"))
 	}
 	if err != nil {
 		return fmt.Errorf("failed to generate private key: %w", err)
@@ -128,7 +152,7 @@ func runCert(_ context.Context, c *cli.Command) error {
 	if startDate := c.String("start-date"); startDate != "" {
 		notBefore, err = time.Parse("Jan 2 15:04:05 2006", startDate)
 		if err != nil {
-			return fmt.Errorf("failed to parse creation date %w", err)
+			return util.NewInvalidArgumentErrorf("failed to parse creation date %v", err)
 		}
 	} else {
 		notBefore = time.Now()
@@ -203,4 +227,31 @@ func runCert(_ context.Context, c *cli.Command) error {
 	}
 	fmt.Fprintf(c.Writer, "Written key to %s\n", c.String("keyout"))
 	return nil
+}
+
+// setWrittenCert logs the certificate and key as read back from disk, apart from the template they were made from
+func setWrittenCert(span trace.Span, certFile, keyFile string) {
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	span.SetAttributes(attribute.Bool("cert_key_pair_valid", err == nil))
+	if err != nil {
+		span.RecordError(err)
+		return
+	}
+	cert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		span.RecordError(err)
+		return
+	}
+	attrs := []attribute.KeyValue{
+		attribute.Int64("cert_hosts_written", int64(len(cert.DNSNames)+len(cert.IPAddresses))),
+		attribute.Int64("cert_validity_seconds_written", int64(cert.NotAfter.Sub(cert.NotBefore)/time.Second)),
+		attribute.Bool("cert_is_ca_written", cert.IsCA),
+	}
+	switch k := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		attrs = append(attrs, attribute.String("cert_key_kind_written", "rsa"), attribute.Int64("cert_rsa_bits_written", int64(k.N.BitLen())))
+	case *ecdsa.PublicKey:
+		attrs = append(attrs, attribute.String("cert_key_kind_written", strings.ReplaceAll(k.Curve.Params().Name, "-", "")))
+	}
+	span.SetAttributes(attrs...)
 }

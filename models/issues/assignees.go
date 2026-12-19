@@ -11,6 +11,8 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -106,10 +108,31 @@ func ToggleIssueAssignee(ctx context.Context, issue *Issue, doer *user_model.Use
 }
 
 func toggleIssueAssignee(ctx context.Context, issue *Issue, doer *user_model.User, assigneeID int64, isCreate bool) (removed bool, comment *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "issue_assignee_toggle", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("user_id", assigneeID),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	linkedBefore, err := countRows(ctx, "issue_assignees", "issue_id = ? AND assignee_id = ?", issue.ID, assigneeID)
+	if err != nil {
+		return false, nil, err
+	}
+	span.SetAttributes(attribute.Int64("assignee_links_before", linkedBefore))
+
 	removed, err = toggleUserAssignee(ctx, issue, assigneeID)
 	if err != nil {
+		if user_model.IsErrUserNotExist(err) {
+			outcome = "refused_user_not_exist"
+		}
 		return false, nil, fmt.Errorf("UpdateIssueUserByAssignee: %w", err)
 	}
+	linkedAfter, err := countRows(ctx, "issue_assignees", "issue_id = ? AND assignee_id = ?", issue.ID, assigneeID)
+	if err != nil {
+		return false, nil, err
+	}
+	span.SetAttributes(attribute.Bool("assignee_removed", removed), attribute.Int64("assignee_links_after", linkedAfter))
 
 	// Repo infos
 	if err = issue.LoadRepo(ctx); err != nil {

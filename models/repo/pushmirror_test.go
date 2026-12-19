@@ -47,3 +47,11 @@ func TestPushMirrorsIterate(t *testing.T) {
 		return nil
 	})
 }
+
+func TestDeleteMirrorByRepoID(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+
+	assert.NoError(t, repo_model.DeleteMirrorByRepoID(t.Context(), 5))
+	unittest.AssertNotExistsBean(t, &repo_model.Mirror{RepoID: 5})
+	unittest.AssertExistsAndLoadBean(t, &repo_model.Mirror{RepoID: 25})
+}

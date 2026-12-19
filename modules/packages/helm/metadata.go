@@ -7,17 +7,24 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"strings"
 
 	"gitea.dev/modules/packages"
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
 	"github.com/hashicorp/go-version"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.yaml.in/yaml/v4"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/helm")
 
 var (
 	// ErrMissingChartFile indicates a missing Chart.yaml file
@@ -72,8 +79,21 @@ type Dependency struct {
 
 const maxArchiveSize = 256 * 1024 * 1024 // tar members are inflated while looking for Chart.yaml
 
-// ParseChartArchive parses the metadata of a Helm archive
-func ParseChartArchive(r io.Reader) (*Metadata, error) {
+// ParseChartArchive parses the metadata of an uploaded package
+func ParseChartArchive(r io.Reader) (p *Metadata, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "helm")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParseChartArchive(r)
+}
+
+// doParseChartArchive parses the metadata of a Helm archive
+func doParseChartArchive(r io.Reader) (*Metadata, error) {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, err

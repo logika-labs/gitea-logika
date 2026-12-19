@@ -19,21 +19,21 @@ import (
 func Shutdown(ctx context.Context) ResponseExtra {
 	reqURL := setting.LocalURL + "api/internal/manager/shutdown"
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	return requestJSONClientMsg(req, "Shutting down")
+	return requestJSONClientMsg(ctx, "manager/shutdown", req, "Shutting down")
 }
 
 // Restart calls the internal restart function
 func Restart(ctx context.Context) ResponseExtra {
 	reqURL := setting.LocalURL + "api/internal/manager/restart"
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	return requestJSONClientMsg(req, "Restarting")
+	return requestJSONClientMsg(ctx, "manager/restart", req, "Restarting")
 }
 
 // ReloadTemplates calls the internal reload-templates function
 func ReloadTemplates(ctx context.Context) ResponseExtra {
 	reqURL := setting.LocalURL + "api/internal/manager/reload-templates"
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	return requestJSONClientMsg(req, "Reloaded")
+	return requestJSONClientMsg(ctx, "manager/reload-templates", req, "Reloaded")
 }
 
 // FlushOptions represents the options for the flush call
@@ -49,35 +49,35 @@ func FlushQueues(ctx context.Context, timeout time.Duration, nonBlocking bool) R
 	if timeout > 0 {
 		req.SetReadWriteTimeout(timeout + 10*time.Second)
 	}
-	return requestJSONClientMsg(req, "Flushed")
+	return requestJSONClientMsg(ctx, "manager/flush-queues", req, "Flushed")
 }
 
 // PauseLogging pauses logging
 func PauseLogging(ctx context.Context) ResponseExtra {
 	reqURL := setting.LocalURL + "api/internal/manager/pause-logging"
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	return requestJSONClientMsg(req, "Logging Paused")
+	return requestJSONClientMsg(ctx, "manager/pause-logging", req, "Logging Paused")
 }
 
 // ResumeLogging resumes logging
 func ResumeLogging(ctx context.Context) ResponseExtra {
 	reqURL := setting.LocalURL + "api/internal/manager/resume-logging"
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	return requestJSONClientMsg(req, "Logging Restarted")
+	return requestJSONClientMsg(ctx, "manager/resume-logging", req, "Logging Restarted")
 }
 
 // ReleaseReopenLogging releases and reopens logging files
 func ReleaseReopenLogging(ctx context.Context) ResponseExtra {
 	reqURL := setting.LocalURL + "api/internal/manager/release-and-reopen-logging"
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	return requestJSONClientMsg(req, "Logging Restarted")
+	return requestJSONClientMsg(ctx, "manager/release-and-reopen-logging", req, "Logging Restarted")
 }
 
 // SetLogSQL sets database logging
 func SetLogSQL(ctx context.Context, on bool) ResponseExtra {
 	reqURL := setting.LocalURL + "api/internal/manager/set-log-sql?on=" + strconv.FormatBool(on)
 	req := newInternalRequestAPI(ctx, reqURL, "POST")
-	return requestJSONClientMsg(req, "Log SQL setting set")
+	return requestJSONClientMsg(ctx, "manager/set-log-sql", req, "Log SQL setting set")
 }
 
 // Processes return the current processes from this gitea instance
@@ -88,6 +88,6 @@ func Processes(ctx context.Context, out io.Writer, flat, noSystem, stacktraces, 
 	callback := func(resp *http.Response, extra *ResponseExtra) {
 		_, extra.Error = io.Copy(out, resp.Body)
 	}
-	_, extra := requestJSONResp(req, &responseCallback{callback})
+	_, extra := requestJSONResp(ctx, "manager/processes", req, &responseCallback{callback})
 	return extra
 }

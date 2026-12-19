@@ -34,12 +34,11 @@ const authorizedPrincipalsFile = "authorized_principals"
 // outside any session scope independently.
 func RewriteAllPrincipalKeys(ctx context.Context) error {
 	// Don't rewrite key if internal server
-	if setting.SSH.StartBuiltinServer || !setting.SSH.CreateAuthorizedPrincipalsFile {
-		return nil
-	}
-
-	return asymkey_model.WithSSHOpLocker(func() error {
-		return rewriteAllPrincipalKeys(ctx)
+	enabled := !setting.SSH.StartBuiltinServer && setting.SSH.CreateAuthorizedPrincipalsFile
+	return rewriteAuthorizedFile(ctx, "authorized_principals", authorizedPrincipalsFile, enabled, builder.Eq{"type": asymkey_model.KeyTypePrincipal}, func() error {
+		return asymkey_model.WithSSHOpLocker(func() error {
+			return rewriteAllPrincipalKeys(ctx)
+		})
 	})
 }
 

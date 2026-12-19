@@ -26,11 +26,14 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	webhook_module "gitea.dev/modules/webhook"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	"gitea.dev/services/forms"
 	webhook_service "gitea.dev/services/webhook"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -43,6 +46,9 @@ const (
 
 // Webhooks render web hooks list page
 func Webhooks(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_webhooks")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.settings.hooks")
 	ctx.Data["PageIsSettingsHooks"] = true
 	ctx.Data["BaseLink"] = ctx.Repo.RepoLink + "/settings/hooks"
@@ -135,6 +141,9 @@ func checkHookType(ctx *context.Context) string {
 
 // WebhooksNew render creating webhook page
 func WebhooksNew(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_webhook_new")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.settings.add_webhook")
 	ctx.Data["Webhook"] = webhook.Webhook{HookEvent: &webhook_module.HookEvent{}}
 
@@ -219,6 +228,9 @@ type webhookParams struct {
 }
 
 func createWebhook(ctx *context.Context, params webhookParams) {
+	span := startWebhookWrite(ctx, "create")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.settings.add_webhook")
 	ctx.Data["PageIsSettingsHooks"] = true
 	ctx.Data["PageIsSettingsHooksNew"] = true
@@ -260,6 +272,11 @@ func createWebhook(ctx *context.Context, params webhookParams) {
 		OwnerID:         orCtx.OwnerID,
 		IsSystemWebhook: orCtx.IsSystemWebhook,
 	}
+	span.Span.SetAttributes(
+		attribute.String("hook_type", w.Type),
+		attribute.Bool("hook_is_active_requested", params.WebhookForm.Active),
+		attribute.Bool("hook_is_system_requested", orCtx.IsSystemWebhook),
+	)
 	err = w.SetHeaderAuthorization(params.WebhookForm.AuthorizationHeader)
 	if err != nil {
 		ctx.ServerError("SetHeaderAuthorization", err)
@@ -272,7 +289,7 @@ func createWebhook(ctx *context.Context, params webhookParams) {
 		ctx.ServerError("CreateWebhook", err)
 		return
 	}
-
+	logHookStored(ctx, span, w.ID)
 	orCtx.recordWebhookAudit(ctx, audit.WebhookAdd, w.URL)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.add_hook_success"))
@@ -280,6 +297,9 @@ func createWebhook(ctx *context.Context, params webhookParams) {
 }
 
 func editWebhook(ctx *context.Context, params webhookParams) {
+	span := startWebhookWrite(ctx, "edit")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.settings.update_webhook")
 	ctx.Data["PageIsSettingsHooks"] = true
 	ctx.Data["PageIsSettingsHooksEdit"] = true
@@ -288,6 +308,7 @@ func editWebhook(ctx *context.Context, params webhookParams) {
 	if ctx.Written() {
 		return
 	}
+	logHookFound(ctx, w)
 	ctx.Data["Webhook"] = w
 
 	if ctx.HasError() {
@@ -311,6 +332,7 @@ func editWebhook(ctx *context.Context, params webhookParams) {
 	w.Secret = params.WebhookForm.Secret
 	w.HookEvent = ParseHookEvent(params.WebhookForm)
 	w.IsActive = params.WebhookForm.Active
+	span.Span.SetAttributes(attribute.Bool("hook_is_active_requested", params.WebhookForm.Active))
 	w.HTTPMethod = params.HTTPMethod
 	w.Meta = string(meta)
 
@@ -327,7 +349,7 @@ func editWebhook(ctx *context.Context, params webhookParams) {
 		ctx.ServerError("UpdateWebhook", err)
 		return
 	}
-
+	logHookStored(ctx, span, w.ID)
 	orCtx.recordWebhookAudit(ctx, audit.WebhookUpdate, w.URL)
 
 	ctx.Flash.Success(ctx.Tr("repo.settings.update_hook_success"))
@@ -660,6 +682,9 @@ func checkWebhook(ctx *context.Context) (*ownerRepoCtx, *webhook.Webhook) {
 
 // WebHooksEdit render editing web hook page
 func WebHooksEdit(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "settings_webhook")
+	defer span.End()
+
 	ctx.Data["Title"] = ctx.Tr("repo.settings.update_webhook")
 	ctx.Data["PageIsSettingsHooks"] = true
 	ctx.Data["PageIsSettingsHooksEdit"] = true
@@ -675,13 +700,19 @@ func WebHooksEdit(ctx *context.Context) {
 
 // TestWebhook test if web hook is work fine
 func TestWebhook(ctx *context.Context) {
+	span := startWebhookWrite(ctx, "test")
+	defer span.End()
+
 	hookID := ctx.PathParamInt64("id")
+	span.Span.SetAttributes(attribute.Int64("hook_id", hookID))
 	w, err := webhook.GetWebhookByRepoID(ctx, ctx.Repo.Repository.ID, hookID)
 	if err != nil {
 		ctx.Flash.Error("GetWebhookByRepoID: " + err.Error())
 		ctx.Status(http.StatusInternalServerError)
 		return
 	}
+
+	logHookFound(ctx, w)
 
 	// use a fake commit to test webhook
 	ghostUser := user_model.NewGhostUser()
@@ -723,6 +754,7 @@ func TestWebhook(ctx *context.Context) {
 		Sender:       apiUser,
 	}
 	if err := webhook_service.PrepareTestWebhook(ctx, w, webhook_module.HookEventPush, p); err != nil {
+		span.Fail(err)
 		ctx.Flash.Error("PrepareTestWebhook: " + err.Error())
 		ctx.Status(http.StatusInternalServerError)
 	} else {
@@ -733,15 +765,20 @@ func TestWebhook(ctx *context.Context) {
 
 // ReplayWebhook replays a webhook
 func ReplayWebhook(ctx *context.Context) {
+	span := startWebhookWrite(ctx, "replay")
+	defer span.End()
+
 	hookTaskUUID := ctx.PathParam("uuid")
 
 	orCtx, w := checkWebhook(ctx)
 	if ctx.Written() {
 		return
 	}
+	logHookFound(ctx, w)
 
 	if err := webhook_service.ReplayHookTask(ctx, w, hookTaskUUID); err != nil {
 		if webhook.IsErrHookTaskNotExist(err) {
+			span.Refuse("hook_task_not_found")
 			ctx.NotFound(nil)
 		} else {
 			ctx.ServerError("ReplayHookTask", err)
@@ -755,12 +792,27 @@ func ReplayWebhook(ctx *context.Context) {
 
 // DeleteWebhook delete a webhook
 func DeleteWebhook(ctx *context.Context) {
-	hook, err := webhook.GetWebhookByRepoID(ctx, ctx.Repo.Repository.ID, ctx.FormInt64("id"))
+	span := startWebhookWrite(ctx, "delete")
+	defer span.End()
+
+	hookID := ctx.FormInt64("id")
+	span.Span.SetAttributes(attribute.Int64("hook_id", hookID))
+	hook, err := webhook.GetWebhookByRepoID(ctx, ctx.Repo.Repository.ID, hookID)
 	if err != nil {
+		if webhook.IsErrWebhookNotExist(err) {
+			span.Refuse("not_found")
+		} else {
+			span.Fail(err)
+		}
 		ctx.Flash.Error("GetWebhookByRepoID: " + err.Error())
 	} else if err := webhook.DeleteWebhookByRepoID(ctx, ctx.Repo.Repository.ID, hook.ID); err != nil {
+		logHookFound(ctx, hook)
+		span.Fail(err)
 		ctx.Flash.Error("DeleteWebhookByRepoID: " + err.Error())
 	} else {
+		logHookFound(ctx, hook)
+		_, errAfter := webhook.GetWebhookByID(ctx, hook.ID)
+		span.Span.SetAttributes(attribute.Bool("hook_exists_after", !webhook.IsErrWebhookNotExist(errAfter)))
 		audit.RecordScoped(ctx, nil, ctx.Repo.Repository, audit.WebhookRemove, "webhook", hook.URL)
 
 		ctx.Flash.Success(ctx.Tr("repo.settings.webhook_deletion_success"))

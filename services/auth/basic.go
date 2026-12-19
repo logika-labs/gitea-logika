@@ -18,6 +18,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/audit"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Ensure the struct implements the interface.
@@ -73,7 +75,7 @@ func parseAuthBasic(req *http.Request) (ret struct{ authToken, uname, passwd str
 // VerifyAuthToken only the access token provided as parameter, used by other auth methods that want to reuse access token verification logic
 func (b *Basic) VerifyAuthToken(req *http.Request, w http.ResponseWriter, store DataStore, sess SessionStore, authToken string) (*user_model.User, error) {
 	// get oauth2 token's user's ID
-	accessTokenScope, uid, grantID := GetOAuthAccessTokenScopeAndUserID(req.Context(), authToken)
+	accessTokenScope, uid, grantID := getOAuthAccessTokenScopeAndUserID(req.Context(), store, authToken)
 	if uid != 0 {
 		log.Trace("Basic Authorization: Valid OAuthAccessToken for user[%d]", uid)
 
@@ -83,12 +85,14 @@ func (b *Basic) VerifyAuthToken(req *http.Request, w http.ResponseWriter, store 
 			return nil, err
 		}
 		if !u.IsIndividual() {
+			noteAuth(store, attribute.String("auth_refusal", "user_not_individual"))
 			return nil, nil //nolint:nilnil // the auth method is not applicable
 		}
 
 		store.GetData()["LoginMethod"] = OAuth2TokenMethodName
 		store.GetData()["ApiTokenScope"] = accessTokenScope
 		setAuthCredential(store, credentialOAuth2Grant, grantID)
+		noteAuth(store, attribute.String("credential_kind", "oauth2_grant"))
 		return u, nil
 	}
 
@@ -110,6 +114,7 @@ func (b *Basic) VerifyAuthToken(req *http.Request, w http.ResponseWriter, store 
 		store.GetData()["LoginMethod"] = AccessTokenMethodName
 		store.GetData()["ApiTokenScope"] = token.Scope
 		setAuthCredential(store, credentialAccessToken, token.ID)
+		noteAuth(store, attribute.String("credential_kind", "access_token"), attribute.Int64("token_owner_id", token.UID))
 		return u, nil
 	} else if !errors.Is(err, util.ErrNotExist) {
 		log.Error("GetAccessTokenBySHA: %v", err)
@@ -120,8 +125,14 @@ func (b *Basic) VerifyAuthToken(req *http.Request, w http.ResponseWriter, store 
 	if err == nil && task != nil {
 		log.Trace("Basic Authorization: Valid AccessToken for task[%d]", task.ID)
 		store.GetData()["LoginMethod"] = ActionTokenMethodName
+		noteAuth(store, attribute.String("credential_kind", "action_task"),
+			attribute.Int64("action_task_id", task.ID), attribute.String("action_task_status", task.Status.String()))
 		return user_model.NewActionsUserWithTaskID(task.ID), nil
 	}
+	if err != nil && !errors.Is(err, util.ErrNotExist) {
+		log.Error("GetRunningTaskByToken: %v", err)
+	}
+	noteAuth(store, attribute.String("auth_refusal", "token_not_found"))
 	return nil, nil //nolint:nilnil // the auth method is not applicable
 }
 
@@ -141,6 +152,7 @@ func (b *Basic) Verify(req *http.Request, w http.ResponseWriter, store DataStore
 	}
 
 	if !setting.Service.EnableBasicAuth {
+		noteAuth(store, attribute.String("auth_refusal", "basic_auth_disabled"))
 		return nil, nil //nolint:nilnil // the auth method is not applicable
 	}
 
@@ -153,36 +165,42 @@ func (b *Basic) Verify(req *http.Request, w http.ResponseWriter, store DataStore
 		return nil, err
 	}
 
-	if !source.TwoFactorShouldSkip() {
+	twoFactorSkipped := source.TwoFactorShouldSkip()
+	noteAuth(store, attribute.Bool("twofa_skipped_by_source", twoFactorSkipped))
+	if !twoFactorSkipped {
 		// Check if the user has WebAuthn registration
 		hasWebAuthn, err := auth_model.HasWebAuthnRegistrationsByUID(req.Context(), u.ID)
 		if err != nil {
 			return nil, err
 		}
+		noteAuth(store, attribute.Bool("user_has_webauthn", hasWebAuthn))
 		if hasWebAuthn {
 			return nil, ErrUserAuthMessage("basic authorization is not allowed while WebAuthn enrolled")
 		}
 
-		if err := validateTOTP(req, u); err != nil {
+		if err := validateTOTP(req, store, u); err != nil {
 			return nil, err
 		}
 	}
 
+	noteAuth(store, attribute.String("credential_kind", "password"))
 	store.GetData()["LoginMethod"] = BasicMethodName
 	log.Trace("Basic Authorization: Logged in user %-v", u)
 
 	return u, nil
 }
 
-func validateTOTP(req *http.Request, u *user_model.User) error {
+func validateTOTP(req *http.Request, store DataStore, u *user_model.User) error {
 	twofa, err := auth_model.GetTwoFactorByUID(req.Context(), u.ID)
 	if err != nil {
 		if auth_model.IsErrTwoFactorNotEnrolled(err) {
+			noteAuth(store, attribute.Bool("user_has_totp", false))
 			// No 2FA enrollment for this user
 			return nil
 		}
 		return err
 	}
+	noteAuth(store, attribute.Bool("user_has_totp", true))
 	// Consume the passcode atomically so a captured OTP cannot be replayed within its validity window.
 	tfaResult, err := twofa.ValidateAndConsumeTOTP(req.Context(), req.Header.Get("X-Gitea-OTP"))
 	if err != nil {
@@ -191,10 +209,13 @@ func validateTOTP(req *http.Request, u *user_model.User) error {
 		audit.RecordAs(req.Context(), u, audit_model.UserAuthenticationFailTwoFactor, u)
 		log.Warn("Failed authentication attempt for %s from %s: invalid provided OTP", u.Name, req.RemoteAddr)
 		if tfaResult == auth_model.TwoFactorResultTooManyAttempts {
+			noteAuth(store, attribute.String("totp_result", "too_many_attempts"))
 			return ErrUserAuthMessage("too many failed OTP attempts, try again later")
 		}
+		noteAuth(store, attribute.String("totp_result", "invalid"))
 		return util.NewInvalidArgumentErrorf("invalid provided OTP")
 	}
+	noteAuth(store, attribute.String("totp_result", "valid"))
 	return nil
 }
 

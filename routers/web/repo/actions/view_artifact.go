@@ -24,6 +24,7 @@ import (
 	actions_model "gitea.dev/models/actions"
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unit"
 	actions_module "gitea.dev/modules/actions"
 	"gitea.dev/modules/htmlutil"
 	"gitea.dev/modules/httplib"
@@ -34,11 +35,18 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/typesniffer"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/repo/repotrace"
 	actions_service "gitea.dev/services/actions"
 	context_module "gitea.dev/services/context"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/routers/web/repo/actions")
 
 type ArtifactPreviewFile struct {
 	Path     string
@@ -339,6 +347,9 @@ func ServeArtifactPreviewContent(ctx *context_module.Base, filePath string, read
 }
 
 func ArtifactsPreviewView(ctx *context_module.Context) {
+	span := repotrace.StartPageView(ctx, "actions_artifact_preview", unit.TypeActions)
+	defer span.End()
+
 	if setting.Actions.ArtifactPreviewMaxSize == 0 {
 		ctx.NotFound(nil)
 		return
@@ -402,13 +413,35 @@ func artifactPreviewRawLink(artifactID int64) string {
 func ArtifactsPreviewRawView(resp http.ResponseWriter, req *http.Request) {
 	ctx := context_module.NewBaseContext(resp, req)
 	artifactID, expires := ctx.PathParamInt64("artifact_id"), ctx.PathParamInt64("expires")
-	if !setting.Actions.Enabled || setting.Actions.ArtifactPreviewMaxSize == 0 || expires < int64(timeutil.TimeStampNow()) ||
-		!hmac.Equal([]byte(ctx.PathParam("signature")), []byte(artifactPreviewSignature(artifactID, expires))) {
+	now := int64(timeutil.TimeStampNow())
+	signatureValid := hmac.Equal([]byte(ctx.PathParam("signature")), []byte(artifactPreviewSignature(artifactID, expires)))
+	_, span := tracer.Start(req.Context(), "actions_artifact_preview_raw", trace.WithAttributes(
+		attribute.Int64("artifact_id", artifactID),
+		attribute.Int64("link_expires_unix", expires),
+		attribute.Int64("link_checked_unix", now),
+		attribute.Bool("signature_valid", signatureValid),
+		attribute.Bool("actions_enabled", setting.Actions.Enabled),
+		attribute.Int64("artifact_preview_max_size", setting.Actions.ArtifactPreviewMaxSize),
+	))
+	outcome := "served"
+	var err error
+	defer func() {
+		if err != nil && !errors.Is(err, util.ErrNotExist) {
+			outcome = "failed"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+	if !setting.Actions.Enabled || setting.Actions.ArtifactPreviewMaxSize == 0 || expires < now || !signatureValid {
+		outcome = "refused_link"
 		ctx.HTTPError(http.StatusNotFound)
 		return
 	}
-	if err := serveArtifactPreviewRaw(ctx, artifactID, normalizeArtifactPreviewPath(ctx.PathParam("*"))); err != nil {
+	if err = serveArtifactPreviewRaw(ctx, artifactID, normalizeArtifactPreviewPath(ctx.PathParam("*"))); err != nil {
 		if errors.Is(err, util.ErrNotExist) {
+			outcome = "refused_not_found"
 			ctx.HTTPError(http.StatusNotFound)
 		} else {
 			log.Error("serveArtifactPreviewRaw: %v", err)

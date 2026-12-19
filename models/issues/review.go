@@ -21,6 +21,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -273,7 +275,13 @@ type CreateReviewOptions struct {
 }
 
 // IsOfficialReviewer check if at least one of the provided reviewers can make official reviews in issue (counts towards required approvals)
-func IsOfficialReviewer(ctx context.Context, issue *Issue, reviewer *user_model.User) (bool, error) {
+func IsOfficialReviewer(ctx context.Context, issue *Issue, reviewer *user_model.User) (official bool, err error) {
+	ctx, span := tracer.Start(ctx, "review_official_check", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", actorID(reviewer)),
+		attribute.Int64("reviewer_team_id", 0),
+	))
+	defer func() { endSpan(span, err, util.Iif(official, "official", "not_official")) }()
 	if err := issue.LoadPullRequest(ctx); err != nil {
 		return false, err
 	}
@@ -284,17 +292,27 @@ func IsOfficialReviewer(ctx context.Context, issue *Issue, reviewer *user_model.
 		return false, err
 	}
 	if rule == nil {
+		span.SetAttributes(attribute.Int64("protected_branch_rule_id", 0))
 		// if no rule is found, then user with write access can make official reviews
 		if err := pr.LoadBaseRepo(ctx); err != nil {
 			return false, err
 		}
-		return access_model.HasAccessUnit(ctx, reviewer, pr.BaseRepo, unit.TypeCode, perm.AccessModeWrite)
+		canWrite, err := access_model.HasAccessUnit(ctx, reviewer, pr.BaseRepo, unit.TypeCode, perm.AccessModeWrite)
+		span.SetAttributes(attribute.Bool("reviewer_can_write_code", canWrite))
+		return canWrite, err
 	}
+	span.SetAttributes(attribute.Int64("protected_branch_rule_id", rule.ID), attribute.Bool("approvals_whitelist_enabled", rule.EnableApprovalsWhitelist))
 	return git_model.IsUserOfficialReviewer(ctx, rule, reviewer)
 }
 
 // IsOfficialReviewerTeam check if reviewer in this team can make official reviews in issue (counts towards required approvals)
-func IsOfficialReviewerTeam(ctx context.Context, issue *Issue, team *organization.Team) (bool, error) {
+func IsOfficialReviewerTeam(ctx context.Context, issue *Issue, team *organization.Team) (official bool, err error) {
+	ctx, span := tracer.Start(ctx, "review_official_check", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", 0),
+		attribute.Int64("reviewer_team_id", team.ID),
+	))
+	defer func() { endSpan(span, err, util.Iif(official, "official", "not_official")) }()
 	if err := issue.LoadPullRequest(ctx); err != nil {
 		return false, err
 	}
@@ -302,10 +320,18 @@ func IsOfficialReviewerTeam(ctx context.Context, issue *Issue, team *organizatio
 	if err != nil {
 		return false, err
 	}
+	if pb != nil {
+		span.SetAttributes(attribute.Int64("protected_branch_rule_id", pb.ID), attribute.Bool("approvals_whitelist_enabled", pb.EnableApprovalsWhitelist))
+	} else {
+		span.SetAttributes(attribute.Int64("protected_branch_rule_id", 0))
+	}
 	if pb != nil && pb.EnableApprovalsWhitelist {
+		span.SetAttributes(attribute.Int64Slice("approvals_whitelist_team_ids", pb.ApprovalsWhitelistTeamIDs))
 		return slices.Contains(pb.ApprovalsWhitelistTeamIDs, team.ID), nil
 	}
-	return team.UnitAccessMode(ctx, unit.TypeCode) >= perm.AccessModeWrite, nil
+	mode := team.UnitAccessMode(ctx, unit.TypeCode)
+	span.SetAttributes(attribute.Int64("reviewer_team_code_access_mode", int64(mode)))
+	return mode >= perm.AccessModeWrite, nil
 }
 
 // updateReviewerOfficial keeps the official flag only on the reviewer's latest approval, rejection or review request, and only if the reviewer is official
@@ -331,11 +357,27 @@ func updateReviewerOfficial(ctx context.Context, issueID, reviewerID int64, offi
 // against its pull request's current base branch. It must be called whenever the target branch changes,
 // otherwise an approval that was official on the previous (possibly unprotected) branch would keep
 // satisfying the new branch's protection rules.
-func RecalculateReviewsOfficial(ctx context.Context, issue *Issue) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func RecalculateReviewsOfficial(ctx context.Context, issue *Issue) (err error) {
+	ctx, span := tracer.Start(ctx, "reviews_official_recalculate", trace.WithAttributes(attribute.Int64("issue_id", issue.ID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	judgedOfficial := int64(0)
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
 		if _, err := db.GetEngine(ctx).Where("issue_id = ?", issue.ID).NoAutoTime().Cols("official").Update(&Review{}); err != nil {
 			return err
 		}
+		defer func() {
+			if err != nil {
+				return
+			}
+			officialRows, cerr := countRows(ctx, "review", "issue_id = ? AND official = ?", issue.ID, true)
+			if cerr != nil {
+				err = cerr
+				return
+			}
+			span.SetAttributes(attribute.Int64("reviewers_judged_official", judgedOfficial), attribute.Int64("reviews_official_after", officialRows))
+		}()
 
 		reviewerIDs := make([]int64, 0, 5)
 		if err := db.GetEngine(ctx).Table("review").Cols("reviewer_id").
@@ -345,6 +387,7 @@ func RecalculateReviewsOfficial(ctx context.Context, issue *Issue) error {
 			Distinct("reviewer_id").Find(&reviewerIDs); err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("reviewers_considered", int64(len(reviewerIDs))))
 		for _, reviewerID := range reviewerIDs {
 			_, reviewer, err := user_model.GetPossibleUserByID(ctx, reviewerID)
 			if err != nil {
@@ -357,6 +400,7 @@ func RecalculateReviewsOfficial(ctx context.Context, issue *Issue) error {
 			if err := updateReviewerOfficial(ctx, issue.ID, reviewerID, official); err != nil {
 				return err
 			}
+			judgedOfficial += int64(util.Iif(official, 1, 0))
 		}
 
 		teamRequests := make([]*Review, 0, 5)
@@ -364,6 +408,7 @@ func RecalculateReviewsOfficial(ctx context.Context, issue *Issue) error {
 			And(builder.Gt{"reviewer_team_id": 0}).Find(&teamRequests); err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("team_review_requests_found", int64(len(teamRequests))))
 		for _, request := range teamRequests {
 			if err := request.LoadReviewerTeam(ctx); organization.IsErrTeamNotExist(err) {
 				continue
@@ -377,13 +422,28 @@ func RecalculateReviewsOfficial(ctx context.Context, issue *Issue) error {
 			if _, err := db.GetEngine(ctx).ID(request.ID).NoAutoTime().Cols("official").Update(&Review{Official: official}); err != nil {
 				return err
 			}
+			judgedOfficial += int64(util.Iif(official, 1, 0))
 		}
 		return nil
 	})
 }
 
 // CreateReview creates a new review based on opts
-func CreateReview(ctx context.Context, opts CreateReviewOptions) (*Review, error) {
+func CreateReview(ctx context.Context, opts CreateReviewOptions) (_ *Review, err error) {
+	var teamID int64
+	if opts.ReviewerTeam != nil {
+		teamID = opts.ReviewerTeam.ID
+	}
+	ctx, span := tracer.Start(ctx, "review_create", trace.WithAttributes(
+		attribute.Int64("issue_id", opts.Issue.ID),
+		attribute.Int64("user_id", actorID(opts.Reviewer)),
+		attribute.Int64("reviewer_team_id", teamID),
+		attribute.String("review_type_requested", reviewTypeName(opts.Type)),
+		attribute.Bool("review_official", opts.Official),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	return db.WithTx2(ctx, func(ctx context.Context) (*Review, error) {
 		sess := db.GetEngine(ctx)
 
@@ -426,6 +486,12 @@ func CreateReview(ctx context.Context, opts CreateReviewOptions) (*Review, error
 
 		if _, err := sess.Insert(review); err != nil {
 			return nil, err
+		}
+		span.SetAttributes(attribute.Int64("review_id", review.ID), attribute.String("review_type_stored", reviewTypeName(review.Type)))
+		if review.ReviewerID != 0 {
+			if err := setReviewerState(ctx, span, review.IssueID, review.ReviewerID, review.ID, true); err != nil {
+				return nil, err
+			}
 		}
 		return review, nil
 	})
@@ -471,13 +537,32 @@ func IsContentEmptyErr(err error) bool {
 }
 
 // SubmitReview creates a review out of the existing pending review or creates a new one if no pending review exist
-func SubmitReview(ctx context.Context, doer *user_model.User, issue *Issue, reviewType ReviewType, content, commitID string, stale bool, attachmentUUIDs []string) (*Review, *Comment, error) {
+func SubmitReview(ctx context.Context, doer *user_model.User, issue *Issue, reviewType ReviewType, content, commitID string, stale bool, attachmentUUIDs []string) (_ *Review, _ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "review_submit", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.String("review_type_requested", reviewTypeName(reviewType)),
+		attribute.Int64("review_content_length", int64(len(strings.TrimSpace(content)))),
+		attribute.Int64("attachments_requested", int64(len(attachmentUUIDs))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
 	ctx, committer, err := db.TxContext(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer committer.Close()
 	sess := db.GetEngine(ctx)
+	if err = setReviewerState(ctx, span, issue.ID, doer.ID, 0, false); err != nil {
+		return nil, nil, err
+	}
+	pendingComments, err := countRows(ctx, "comment", "issue_id = ? AND poster_id = ? AND type = ? AND review_id IN (SELECT id FROM review WHERE issue_id = ? AND reviewer_id = ? AND type = ?)",
+		issue.ID, doer.ID, CommentTypeCode, issue.ID, doer.ID, ReviewTypePending)
+	if err != nil {
+		return nil, nil, err
+	}
+	span.SetAttributes(attribute.Int64("review_pending_code_comments", pendingComments))
 
 	isApproveOrReject := reviewType == ReviewTypeApprove || reviewType == ReviewTypeReject
 	official := false
@@ -494,6 +579,7 @@ func SubmitReview(ctx context.Context, doer *user_model.User, issue *Issue, revi
 		}
 
 		if reviewType != ReviewTypeApprove && len(strings.TrimSpace(content)) == 0 {
+			outcome = "refused_content_empty"
 			return nil, nil, ContentEmptyErr{}
 		}
 
@@ -514,6 +600,7 @@ func SubmitReview(ctx context.Context, doer *user_model.User, issue *Issue, revi
 			return nil, nil, err
 		}
 		if reviewType != ReviewTypeApprove && len(review.CodeComments) == 0 && len(strings.TrimSpace(content)) == 0 {
+			outcome = "refused_content_empty"
 			return nil, nil, ContentEmptyErr{}
 		}
 
@@ -543,7 +630,16 @@ func SubmitReview(ctx context.Context, doer *user_model.User, issue *Issue, revi
 		}
 	}
 
+	span.SetAttributes(attribute.Int64("review_id", review.ID), attribute.Bool("review_official", official))
 	if reviewType == ReviewTypePending {
+		var storedType ReviewType
+		if _, err = sess.Table("review").Where("id = ?", review.ID).Cols("type").Get(&storedType); err != nil {
+			return nil, nil, err
+		}
+		if err = setReviewerState(ctx, span, issue.ID, doer.ID, review.ID, true); err != nil {
+			return nil, nil, err
+		}
+		span.SetAttributes(attribute.String("review_type_stored", reviewTypeName(storedType)))
 		return review, nil, committer.Commit()
 	}
 
@@ -566,6 +662,10 @@ func SubmitReview(ctx context.Context, doer *user_model.User, issue *Issue, revi
 		if err := sess.SQL("SELECT * FROM review WHERE issue_id = ? AND reviewer_team_id > 0 AND type = ?", issue.ID, ReviewTypeRequest).Find(&teamReviewRequests); err != nil {
 			return nil, nil, err
 		}
+		var teamRequestsRemoved int64
+		defer func() {
+			span.SetAttributes(attribute.Int64("team_review_requests_found", int64(len(teamReviewRequests))), attribute.Int64("team_review_requests_removed", teamRequestsRemoved))
+		}()
 
 		for _, teamReviewRequest := range teamReviewRequests {
 			ok, err := organization.IsTeamMember(ctx, issue.Repo.OwnerID, teamReviewRequest.ReviewerTeamID, doer.ID)
@@ -578,9 +678,18 @@ func SubmitReview(ctx context.Context, doer *user_model.User, issue *Issue, revi
 			if _, err := db.DeleteByID[Review](ctx, teamReviewRequest.ID); err != nil {
 				return nil, nil, err
 			}
+			teamRequestsRemoved++
 		}
 	}
 
+	var storedType ReviewType
+	if _, err = sess.Table("review").Where("id = ?", review.ID).Cols("type").Get(&storedType); err != nil {
+		return nil, nil, err
+	}
+	if err = setReviewerState(ctx, span, issue.ID, doer.ID, review.ID, true); err != nil {
+		return nil, nil, err
+	}
+	span.SetAttributes(attribute.String("review_type_stored", reviewTypeName(storedType)))
 	comm.Review = review
 	return review, comm, committer.Commit()
 }
@@ -625,27 +734,77 @@ func GetTeamReviewerByIssueIDAndTeamID(ctx context.Context, issueID, teamID int6
 
 // MarkReviewsAsStale marks existing reviews as stale
 func MarkReviewsAsStale(ctx context.Context, issueID int64) (err error) {
-	_, err = db.GetEngine(ctx).Exec("UPDATE `review` SET stale=? WHERE issue_id=?", true, issueID)
+	ctx, span := tracer.Start(ctx, "review_stale_mark", trace.WithAttributes(
+		attribute.Int64("issue_id", issueID),
+		attribute.Bool("review_stale_requested", true),
+		attribute.Bool("review_commit_scoped", false),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 
+	if _, err = db.GetEngine(ctx).Exec("UPDATE `review` SET stale=? WHERE issue_id=?", true, issueID); err != nil {
+		return err
+	}
+	left, err := countRows(ctx, "review", "issue_id = ? AND stale = ?", issueID, false)
+	span.SetAttributes(attribute.Int64("reviews_unmarked_left", left))
 	return err
 }
 
 // MarkReviewsAsNotStale marks existing reviews as not stale for a giving commit SHA
 func MarkReviewsAsNotStale(ctx context.Context, issueID int64, commitID string) (err error) {
-	_, err = db.GetEngine(ctx).Exec("UPDATE `review` SET stale=? WHERE issue_id=? AND commit_id=?", false, issueID, commitID)
+	ctx, span := tracer.Start(ctx, "review_stale_mark", trace.WithAttributes(
+		attribute.Int64("issue_id", issueID),
+		attribute.Bool("review_stale_requested", false),
+		attribute.Bool("review_commit_scoped", true),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 
+	if _, err = db.GetEngine(ctx).Exec("UPDATE `review` SET stale=? WHERE issue_id=? AND commit_id=?", false, issueID, commitID); err != nil {
+		return err
+	}
+	left, err := countRows(ctx, "review", "issue_id = ? AND commit_id = ? AND stale = ?", issueID, commitID, true)
+	span.SetAttributes(attribute.Int64("reviews_unmarked_left", left))
 	return err
 }
 
 // DismissReview change the dismiss status of a review
 func DismissReview(ctx context.Context, review *Review, isDismiss bool) (err error) {
+	ctx, span := tracer.Start(ctx, "review_dismiss", trace.WithAttributes(
+		attribute.Int64("review_id", review.ID),
+		attribute.Int64("issue_id", review.IssueID),
+		attribute.Bool("review_dismiss_requested", isDismiss),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	var stored struct {
+		Type      ReviewType
+		Dismissed bool
+	}
+	found, err := db.GetEngine(ctx).Table("review").Where("id = ?", review.ID).Cols("type", "dismissed").Get(&stored)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Bool("review_found", found), attribute.String("review_type_stored", reviewTypeName(stored.Type)), attribute.Bool("review_dismissed_before", stored.Dismissed))
+	defer func() {
+		if err != nil {
+			return
+		}
+		var dismissedAfter bool
+		if _, err = db.GetEngine(ctx).Table("review").Where("id = ?", review.ID).Cols("dismissed").Get(&dismissedAfter); err == nil {
+			span.SetAttributes(attribute.Bool("review_dismissed_after", dismissedAfter))
+		}
+	}()
+
 	if review.Dismissed == isDismiss || (review.Type != ReviewTypeApprove && review.Type != ReviewTypeReject) {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
 	review.Dismissed = isDismiss
 
 	if review.ID == 0 {
+		outcome = "refused_not_exist"
 		return ErrReviewNotExist{}
 	}
 
@@ -655,14 +814,27 @@ func DismissReview(ctx context.Context, review *Review, isDismiss bool) (err err
 }
 
 // InsertReviews inserts review and review comments
-func InsertReviews(ctx context.Context, reviews []*Review) error {
+func InsertReviews(ctx context.Context, reviews []*Review) (err error) {
+	ctx, span := tracer.Start(ctx, "migration_records_insert", trace.WithAttributes(
+		attribute.String("migration_record_kind", "review"),
+		attribute.Int64("migration_records_requested", int64(len(reviews))),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		sess := db.GetEngine(ctx)
+		ids := make([]int64, 0, len(reviews))
+		defer func() {
+			if err == nil {
+				err = setMigratedStored(ctx, span, "review", ids)
+			}
+		}()
 
 		for _, review := range reviews {
 			if _, err := sess.NoAutoTime().Insert(review); err != nil {
 				return err
 			}
+			ids = append(ids, review.ID)
 
 			if _, err := sess.NoAutoTime().Insert(&Comment{
 				Type:             CommentTypeReview,
@@ -697,20 +869,41 @@ func InsertReviews(ctx context.Context, reviews []*Review) error {
 }
 
 // AddReviewRequest add a review request from one reviewer
-func AddReviewRequest(ctx context.Context, issue *Issue, reviewer, doer *user_model.User, isCodeOwners bool) (*Comment, error) {
-	return db.WithTx2(ctx, func(ctx context.Context) (*Comment, error) {
+func AddReviewRequest(ctx context.Context, issue *Issue, reviewer, doer *user_model.User, isCodeOwners bool) (_ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "review_request_change", trace.WithAttributes(
+		attribute.String("review_request_mode", "add"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("user_id", reviewer.ID),
+		attribute.Bool("issue_closed_before", issue.IsClosed),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx2(ctx, func(ctx context.Context) (_ *Comment, err error) {
+		if err = setReviewRequests(ctx, span, issue.ID, "reviewer_id", reviewer.ID, false); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err == nil {
+				err = setReviewRequests(ctx, span, issue.ID, "reviewer_id", reviewer.ID, true)
+			}
+		}()
 		review, err := GetReviewByIssueIDAndUserID(ctx, issue.ID, reviewer.ID)
 		if err != nil && !IsErrReviewNotExist(err) {
 			return nil, err
 		}
 
 		if review != nil {
+			span.SetAttributes(attribute.String("review_type_stored", reviewTypeName(review.Type)))
 			// skip it when reviewer has been request to review
 			if review.Type == ReviewTypeRequest {
+				outcome = "skipped_already_requested"
 				return nil, nil // still commit the transaction, or committer.Close() will rollback it, even if it's a reused transaction.
 			}
 
 			if issue.IsClosed {
+				outcome = "refused_closed_pr"
 				return nil, ErrReviewRequestOnClosedPR{}
 			}
 
@@ -718,7 +911,9 @@ func AddReviewRequest(ctx context.Context, issue *Issue, reviewer, doer *user_mo
 				if err := issue.LoadPullRequest(ctx); err != nil {
 					return nil, err
 				}
+				span.SetAttributes(attribute.Bool("pull_merged_before", issue.PullRequest.HasMerged))
 				if issue.PullRequest.HasMerged {
+					outcome = "refused_closed_pr"
 					return nil, ErrReviewRequestOnClosedPR{}
 				}
 			}
@@ -766,14 +961,33 @@ func AddReviewRequest(ctx context.Context, issue *Issue, reviewer, doer *user_mo
 }
 
 // RemoveReviewRequest remove a review request from one reviewer
-func RemoveReviewRequest(ctx context.Context, issue *Issue, reviewer, doer *user_model.User) (*Comment, error) {
-	return db.WithTx2(ctx, func(ctx context.Context) (*Comment, error) {
+func RemoveReviewRequest(ctx context.Context, issue *Issue, reviewer, doer *user_model.User) (_ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "review_request_change", trace.WithAttributes(
+		attribute.String("review_request_mode", "remove"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("user_id", reviewer.ID),
+		attribute.Bool("issue_closed_before", issue.IsClosed),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx2(ctx, func(ctx context.Context) (_ *Comment, err error) {
+		if err = setReviewRequests(ctx, span, issue.ID, "reviewer_id", reviewer.ID, false); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err == nil {
+				err = setReviewRequests(ctx, span, issue.ID, "reviewer_id", reviewer.ID, true)
+			}
+		}()
 		review, err := GetReviewByIssueIDAndUserID(ctx, issue.ID, reviewer.ID)
 		if err != nil && !IsErrReviewNotExist(err) {
 			return nil, err
 		}
 
 		if review == nil || review.Type != ReviewTypeRequest {
+			outcome = "skipped_not_requested"
 			return nil, nil
 		}
 
@@ -801,8 +1015,26 @@ func RemoveReviewRequest(ctx context.Context, issue *Issue, reviewer, doer *user
 }
 
 // AddTeamReviewRequest add a review request from one team
-func AddTeamReviewRequest(ctx context.Context, issue *Issue, reviewer *organization.Team, doer *user_model.User, isCodeOwners bool) (*Comment, error) {
-	return db.WithTx2(ctx, func(ctx context.Context) (*Comment, error) {
+func AddTeamReviewRequest(ctx context.Context, issue *Issue, reviewer *organization.Team, doer *user_model.User, isCodeOwners bool) (_ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "review_request_change", trace.WithAttributes(
+		attribute.String("review_request_mode", "add"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("reviewer_team_id", reviewer.ID),
+		attribute.Bool("issue_closed_before", issue.IsClosed),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx2(ctx, func(ctx context.Context) (_ *Comment, err error) {
+		if err = setReviewRequests(ctx, span, issue.ID, "reviewer_team_id", reviewer.ID, false); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err == nil {
+				err = setReviewRequests(ctx, span, issue.ID, "reviewer_team_id", reviewer.ID, true)
+			}
+		}()
 		review, err := GetTeamReviewerByIssueIDAndTeamID(ctx, issue.ID, reviewer.ID)
 		if err != nil && !IsErrReviewNotExist(err) {
 			return nil, err
@@ -810,6 +1042,7 @@ func AddTeamReviewRequest(ctx context.Context, issue *Issue, reviewer *organizat
 
 		// This team already has been requested to review - therefore skip this.
 		if review != nil {
+			outcome = "skipped_already_requested"
 			return nil, nil
 		}
 
@@ -847,14 +1080,33 @@ func AddTeamReviewRequest(ctx context.Context, issue *Issue, reviewer *organizat
 }
 
 // RemoveTeamReviewRequest remove a review request from one team
-func RemoveTeamReviewRequest(ctx context.Context, issue *Issue, reviewer *organization.Team, doer *user_model.User) (*Comment, error) {
-	return db.WithTx2(ctx, func(ctx context.Context) (*Comment, error) {
+func RemoveTeamReviewRequest(ctx context.Context, issue *Issue, reviewer *organization.Team, doer *user_model.User) (_ *Comment, err error) {
+	ctx, span := tracer.Start(ctx, "review_request_change", trace.WithAttributes(
+		attribute.String("review_request_mode", "remove"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Int64("reviewer_team_id", reviewer.ID),
+		attribute.Bool("issue_closed_before", issue.IsClosed),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx2(ctx, func(ctx context.Context) (_ *Comment, err error) {
+		if err = setReviewRequests(ctx, span, issue.ID, "reviewer_team_id", reviewer.ID, false); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err == nil {
+				err = setReviewRequests(ctx, span, issue.ID, "reviewer_team_id", reviewer.ID, true)
+			}
+		}()
 		review, err := GetTeamReviewerByIssueIDAndTeamID(ctx, issue.ID, reviewer.ID)
 		if err != nil && !IsErrReviewNotExist(err) {
 			return nil, err
 		}
 
 		if review == nil {
+			outcome = "skipped_not_requested"
 			return nil, nil
 		}
 
@@ -884,12 +1136,37 @@ func RemoveTeamReviewRequest(ctx context.Context, issue *Issue, reviewer *organi
 
 // MarkConversation Add or remove Conversation mark for a code comment
 func MarkConversation(ctx context.Context, comment *Comment, doer *user_model.User, isResolve bool) (err error) {
+	ctx, span := tracer.Start(ctx, "review_conversation_mark", trace.WithAttributes(
+		attribute.Int64("comment_id", comment.ID),
+		attribute.Int64("issue_id", comment.IssueID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.String("comment_type", comment.Type.String()),
+		attribute.Bool("conversation_resolve_requested", isResolve),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	resolver, err := readInt64Cols(ctx, "comment", comment.ID, "resolve_doer_id")
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("conversation_resolver_before", resolver[0]))
+	defer func() {
+		if err != nil {
+			return
+		}
+		if resolver, err = readInt64Cols(ctx, "comment", comment.ID, "resolve_doer_id"); err == nil {
+			span.SetAttributes(attribute.Int64("conversation_resolver_after", resolver[0]))
+		}
+	}()
+
 	if comment.Type != CommentTypeCode {
+		outcome = "skipped_not_code_comment"
 		return nil
 	}
 
 	if isResolve {
 		if comment.ResolveDoerID != 0 {
+			outcome = "skipped_unchanged"
 			return nil
 		}
 
@@ -898,6 +1175,7 @@ func MarkConversation(ctx context.Context, comment *Comment, doer *user_model.Us
 		}
 	} else {
 		if comment.ResolveDoerID == 0 {
+			outcome = "skipped_unchanged"
 			return nil
 		}
 
@@ -912,14 +1190,29 @@ func MarkConversation(ctx context.Context, comment *Comment, doer *user_model.Us
 // CanMarkConversation  Add or remove Conversation mark for a code comment permission check
 // the PR writer , official reviewer and poster can do it
 func CanMarkConversation(ctx context.Context, issue *Issue, doer *user_model.User) (permResult bool, err error) {
+	ctx, span := tracer.Start(ctx, "review_conversation_permission", trace.WithAttributes(
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("actor_id", actorID(doer)),
+		attribute.Bool("actor_is_poster", doer != nil && doer.ID == issue.PosterID),
+	))
+	outcome := "refused_no_permission"
+	defer func() {
+		if permResult {
+			outcome = "allowed"
+		}
+		endSpan(span, err, outcome)
+	}()
 	if doer == nil {
+		outcome = "refused_anonymous"
 		return false, nil
 	}
 
 	if err = issue.LoadRepo(ctx); err != nil {
 		return false, err
 	}
+	span.SetAttributes(attribute.Bool("repo_is_archived", issue.Repo.IsArchived))
 	if issue.Repo.IsArchived {
+		outcome = "refused_archived"
 		return false, nil
 	}
 	if doer.ID != issue.PosterID {
@@ -929,10 +1222,12 @@ func CanMarkConversation(ctx context.Context, issue *Issue, doer *user_model.Use
 		}
 
 		permResult = p.CanAccess(perm.AccessModeWrite, unit.TypePullRequests)
+		span.SetAttributes(attribute.Int64("pulls_access_mode", int64(p.UnitAccessMode(unit.TypePullRequests))))
 		if !permResult {
 			if permResult, err = IsOfficialReviewer(ctx, issue, doer); err != nil {
 				return false, err
 			}
+			span.SetAttributes(attribute.Bool("actor_is_official_reviewer", permResult))
 		}
 
 		if !permResult {
@@ -944,15 +1239,34 @@ func CanMarkConversation(ctx context.Context, issue *Issue, doer *user_model.Use
 }
 
 // DeleteReview delete a review and it's code comments
-func DeleteReview(ctx context.Context, r *Review) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func DeleteReview(ctx context.Context, r *Review) (err error) {
+	ctx, span := tracer.Start(ctx, "review_delete", trace.WithAttributes(
+		attribute.Int64("review_id", r.ID),
+		attribute.Int64("issue_id", r.IssueID),
+		attribute.String("review_type_stored", reviewTypeName(r.Type)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
 		if r.ID == 0 {
 			return errors.New("review is not allowed to be 0")
 		}
 
 		if r.Type == ReviewTypeRequest {
+			outcome = "refused_review_request"
 			return errors.New("review request can not be deleted using this method")
 		}
+		commentIDs := make([]int64, 0, 4)
+		if err = db.GetEngine(ctx).Table("comment").Where("review_id = ?", r.ID).Cols("id").Find(&commentIDs); err != nil {
+			return err
+		}
+		span.SetAttributes(attribute.Int64("review_comments_found", int64(len(commentIDs))))
+		defer func() {
+			if err == nil {
+				err = setReviewLeftovers(ctx, span, r, commentIDs)
+			}
+		}()
 
 		opts := FindCommentsOptions{
 			Type:     CommentTypeCode,
@@ -996,6 +1310,48 @@ func DeleteReview(ctx context.Context, r *Review) error {
 }
 
 // GetCodeCommentsCount return count of CodeComments a Review has
+// setReviewRequests logs the stored review requests for one reviewer (user or team) on the issue, by a query of its own.
+func setReviewRequests(ctx context.Context, span trace.Span, issueID int64, reviewerCol string, reviewerID int64, after bool) error {
+	requests, err := countRows(ctx, "review", "issue_id = ? AND type = ? AND "+reviewerCol+" = ?", issueID, ReviewTypeRequest, reviewerID)
+	if err != nil {
+		return err
+	}
+	if after {
+		span.SetAttributes(attribute.Int64("review_requests_after", requests))
+	} else {
+		span.SetAttributes(attribute.Int64("review_requests_before", requests))
+	}
+	return nil
+}
+
+// setReviewLeftovers logs what a deleted review left behind, by queries of its own.
+func setReviewLeftovers(ctx context.Context, span trace.Span, r *Review, commentIDs []int64) error {
+	reviewsLeft, err := countRows(ctx, "review", "id = ?", r.ID)
+	if err != nil {
+		return err
+	}
+	commentsLeft, err := countRows(ctx, "comment", "review_id = ?", r.ID)
+	if err != nil {
+		return err
+	}
+	var reactionsLeft, attachmentsLeft int64
+	if len(commentIDs) > 0 {
+		if reactionsLeft, err = db.GetEngine(ctx).Table("reaction").In("comment_id", commentIDs).Count(); err != nil {
+			return err
+		}
+		if attachmentsLeft, err = db.GetEngine(ctx).Table("attachment").In("comment_id", commentIDs).Count(); err != nil {
+			return err
+		}
+	}
+	span.SetAttributes(
+		attribute.Int64("reviews_left", reviewsLeft),
+		attribute.Int64("review_comments_left", commentsLeft),
+		attribute.Int64("review_comment_reactions_left", reactionsLeft),
+		attribute.Int64("review_comment_attachments_left", attachmentsLeft),
+	)
+	return nil
+}
+
 func (r *Review) GetCodeCommentsCount(ctx context.Context) int {
 	opts := FindCommentsOptions{
 		Type:     CommentTypeCode,
@@ -1051,8 +1407,13 @@ func (r *Review) GetExternalName() string { return r.OriginalAuthor }
 func (r *Review) GetExternalID() int64 { return r.OriginalAuthorID }
 
 // UpdateReviewsMigrationsByType updates reviews' migrations information via given git service type and original id and poster id
-func UpdateReviewsMigrationsByType(ctx context.Context, tp structs.GitServiceType, originalAuthorID string, posterID int64) error {
-	_, err := db.GetEngine(ctx).Table("review").
+func UpdateReviewsMigrationsByType(ctx context.Context, tp structs.GitServiceType, originalAuthorID string, posterID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "issues_bulk_change", trace.WithAttributes(attribute.String("bulk_change_kind", "remap_review_authors"),
+		attribute.String("git_service_type", tp.Name()),
+		attribute.Int64("user_id", posterID)))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	affected, err := db.GetEngine(ctx).Table("review").
 		Where("original_author_id = ?", originalAuthorID).
 		And(migratedIssueCond(tp)).
 		Update(map[string]any{
@@ -1060,5 +1421,8 @@ func UpdateReviewsMigrationsByType(ctx context.Context, tp structs.GitServiceTyp
 			"original_author":    "",
 			"original_author_id": 0,
 		})
-	return err
+	if err != nil {
+		return err
+	}
+	return setBulkResult(ctx, span, affected, "SELECT count(*) FROM review WHERE original_author_id = ? AND issue_id IN (SELECT issue.id FROM issue INNER JOIN repository ON issue.repo_id = repository.id WHERE repository.original_service_type = ?)", originalAuthorID, tp)
 }

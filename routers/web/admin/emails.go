@@ -15,9 +15,12 @@ import (
 	"gitea.dev/modules/optional"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/user"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -115,22 +118,52 @@ func ActivateEmail(ctx *context.Context) {
 	email := ctx.FormString("email")
 	primary, okp := truefalse[ctx.FormString("primary")]
 	activate, oka := truefalse[ctx.FormString("activate")]
+	op := webop.StartWebOp(ctx, "web_admin_email_activation",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", uid),
+		attribute.String("requested_activate", ctx.FormString("activate")),
+	)
+	defer op.End()
 
 	if uid == 0 || len(email) == 0 || !okp || !oka {
+		op.Outcome("refused_bad_request")
 		ctx.HTTPError(http.StatusBadRequest)
 		return
 	}
 
 	log.Info("Changing activation for User ID: %d, email: %s, primary: %v to %v", uid, email, primary, activate)
+	emailMissing := false
+	if found, err := user_model.GetEmailAddressOfUser(ctx, email, uid); err == nil {
+		op.SetWebAttrs(attribute.Bool("email_is_primary", found.IsPrimary), attribute.Int64("email_user_id", found.UID))
+	} else if user_model.IsErrEmailAddressNotExist(err) {
+		emailMissing = true
+	} else {
+		op.Error(err)
+	}
 
 	if err := user_model.ActivateUserEmail(ctx, uid, email, activate); err != nil {
 		log.Error("ActivateUserEmail(%v,%v,%v): %v", uid, email, activate, err)
+		switch {
+		case user_model.IsErrEmailAlreadyUsed(err):
+			op.Outcome("refused_email_active_elsewhere")
+		case user_model.IsErrEmailAddressNotExist(err), user_model.IsErrUserNotExist(err), emailMissing:
+			op.Outcome("refused_not_found")
+		default:
+			op.Fail(err)
+		}
 		if user_model.IsErrEmailAlreadyUsed(err) {
 			ctx.Flash.Error(ctx.Tr("admin.emails.duplicate_active"))
 		} else {
 			ctx.Flash.Error(ctx.Tr("admin.emails.not_updated", err))
 		}
 	} else {
+		if stored, err := user_model.GetEmailAddressOfUser(ctx, email, uid); err != nil {
+			op.Error(err)
+		} else {
+			op.SetWebAttrs(attribute.Int64("email_id", stored.ID), attribute.Bool("email_is_activated_after", stored.IsActivated))
+		}
+		op.Outcome("updated")
 		// the email already changed, so a failed lookup must not fail the request
 		if u, err := user_model.GetUserByID(ctx, uid); err != nil {
 			log.Error("GetUserByID(%d) for audit: %v", uid, err)
@@ -162,19 +195,42 @@ func ActivateEmail(ctx *context.Context) {
 
 // DeleteEmail serves a POST request for delete a user's email
 func DeleteEmail(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_admin_email_delete",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", ctx.FormInt64("uid")),
+		attribute.Int64("email_id", ctx.FormInt64("id")),
+	)
+	defer op.End()
 	u, err := user_model.GetUserByID(ctx, ctx.FormInt64("uid"))
 	if err != nil || u == nil {
+		if user_model.IsErrUserNotExist(err) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.ServerError("GetUserByID", err)
 		return
 	}
 
 	email, err := user_model.GetEmailAddressByID(ctx, u.ID, ctx.FormInt64("id"))
 	if err != nil || email == nil {
+		if err == nil {
+			op.Outcome("refused_not_found") // an unknown id, though ServerError(nil) answers it 500
+		} else {
+			op.Fail(err)
+		}
 		ctx.ServerError("GetEmailAddressByID", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Bool("email_is_primary", email.IsPrimary), attribute.Int64("email_user_id", email.UID))
 
 	if err := user.DeleteEmailAddresses(ctx, u, []string{email.Email}); err != nil {
+		if user_model.IsErrPrimaryEmailCannotDelete(err) {
+			op.Outcome("refused_primary")
+		} else {
+			op.Fail(err)
+		}
 		if user_model.IsErrPrimaryEmailCannotDelete(err) {
 			ctx.Flash.Error(ctx.Tr("admin.emails.delete_primary_email_error"))
 			ctx.JSONRedirect("")
@@ -183,6 +239,12 @@ func DeleteEmail(ctx *context.Context) {
 		ctx.ServerError("DeleteEmailAddresses", err)
 		return
 	}
+	if left, err := user_model.GetEmailAddressByID(ctx, u.ID, email.ID); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Bool("email_exists_after", left != nil))
+	}
+	op.Outcome("deleted")
 	log.Trace("Email address deleted: %s %s", u.Name, email.Email)
 
 	ctx.Flash.Success(ctx.Tr("admin.emails.deletion_success"))

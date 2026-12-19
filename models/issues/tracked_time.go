@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -166,8 +168,24 @@ func GetTrackedSeconds(ctx context.Context, opts FindTrackedTimesOptions) (track
 }
 
 // AddTime will add the given time (in seconds) to the issue
-func AddTime(ctx context.Context, user *user_model.User, issue *Issue, amount int64, created time.Time) (*TrackedTime, error) {
-	return db.WithTx2(ctx, func(ctx context.Context) (*TrackedTime, error) {
+func AddTime(ctx context.Context, user *user_model.User, issue *Issue, amount int64, created time.Time) (_ *TrackedTime, err error) {
+	ctx, span := tracer.Start(ctx, "tracked_time_change", trace.WithAttributes(
+		attribute.String("tracked_time_change_mode", "add"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", actorID(user)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	span.SetAttributes(attribute.Int64("tracked_seconds_requested", amount))
+	return db.WithTx2(ctx, func(ctx context.Context) (_ *TrackedTime, err error) {
+		if err = setTrackedState(ctx, span, user.ID, issue.ID, false); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err == nil {
+				err = setTrackedState(ctx, span, user.ID, issue.ID, true)
+			}
+		}()
 		t, err := addTime(ctx, user, issue, amount, created)
 		if err != nil {
 			return nil, err
@@ -235,8 +253,23 @@ func TotalTimesForEachUser(ctx context.Context, options *FindTrackedTimesOptions
 }
 
 // DeleteIssueUserTimes deletes times for issue
-func DeleteIssueUserTimes(ctx context.Context, issue *Issue, user *user_model.User) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func DeleteIssueUserTimes(ctx context.Context, issue *Issue, user *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "tracked_time_change", trace.WithAttributes(
+		attribute.String("tracked_time_change_mode", "delete_user"),
+		attribute.Int64("issue_id", issue.ID),
+		attribute.Int64("user_id", actorID(user)),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setTrackedState(ctx, span, user.ID, issue.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setTrackedState(ctx, span, user.ID, issue.ID, true)
+			}
+		}()
 		opts := FindTrackedTimesOptions{
 			IssueID: issue.ID,
 			UserID:  user.ID,
@@ -246,7 +279,9 @@ func DeleteIssueUserTimes(ctx context.Context, issue *Issue, user *user_model.Us
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Int64("tracked_seconds_removed", removedTime))
 		if removedTime == 0 {
+			outcome = "refused_nothing_tracked"
 			return db.ErrNotExist{Resource: "tracked_time"}
 		}
 
@@ -267,17 +302,38 @@ func DeleteIssueUserTimes(ctx context.Context, issue *Issue, user *user_model.Us
 }
 
 // DeleteTime delete a specific Time
-func DeleteTime(ctx context.Context, t *TrackedTime) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
+func DeleteTime(ctx context.Context, t *TrackedTime) (err error) {
+	ctx, span := tracer.Start(ctx, "tracked_time_change", trace.WithAttributes(
+		attribute.String("tracked_time_change_mode", "delete_one"),
+		attribute.Int64("issue_id", t.IssueID),
+		attribute.Int64("user_id", t.UserID),
+		attribute.Int64("tracked_time_id", t.ID),
+		attribute.Int64("tracked_seconds_requested", t.Time),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+
+	return db.WithTx(ctx, func(ctx context.Context) (err error) {
+		if err = setTrackedState(ctx, span, t.UserID, t.IssueID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = setTrackedState(ctx, span, t.UserID, t.IssueID, true)
+			}
+		}()
 		if err := t.LoadAttributes(ctx); err != nil {
 			return err
 		}
 
 		if err := deleteTime(ctx, t); err != nil {
+			if db.IsErrNotExist(err) {
+				outcome = "refused_already_deleted"
+			}
 			return err
 		}
 
-		_, err := CreateComment(ctx, &CreateCommentOptions{
+		_, err = CreateComment(ctx, &CreateCommentOptions{
 			Issue: t.Issue,
 			Repo:  t.Issue.Repo,
 			Doer:  t.User,

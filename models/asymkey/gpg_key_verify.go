@@ -12,12 +12,26 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/base"
 	"gitea.dev/modules/log"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // This file provides functions relating verifying gpg keys
 
 // VerifyGPGKey marks a GPG key as verified
-func VerifyGPGKey(ctx context.Context, ownerID int64, keyID, token, signature string) (string, error) {
+func VerifyGPGKey(ctx context.Context, ownerID int64, keyID, token, signature string) (_ string, err error) {
+	ctx, span := tracer.Start(ctx, "gpg_key_verify", trace.WithAttributes(
+		attribute.Int64("user_id", ownerID),
+		attribute.Int("signature_length", len(signature)),
+	))
+	var rowID int64
+	defer func() {
+		if err == nil {
+			setStoredGPGKeyAttrs(ctx, span, rowID)
+		}
+		endOutcome(span, keyOutcome(err, "verified"), err)
+	}()
 	return db.WithTx2(ctx, func(ctx context.Context) (string, error) {
 		key := new(GPGKey)
 
@@ -61,6 +75,7 @@ func VerifyGPGKey(ctx context.Context, ownerID int64, keyID, token, signature st
 			}
 		}
 
+		span.SetAttributes(attribute.Bool("gpg_signer_is_subkey", signer.KeyID != key.KeyID))
 		if signer.PrimaryKeyID != key.KeyID && signer.KeyID != key.KeyID {
 			return "", ErrGPGKeyNotExist{}
 		}
@@ -69,6 +84,7 @@ func VerifyGPGKey(ctx context.Context, ownerID int64, keyID, token, signature st
 		if _, err := db.GetEngine(ctx).ID(key.ID).Cols("verified").Update(key); err != nil {
 			return "", err
 		}
+		rowID = key.ID
 
 		return key.KeyID, nil
 	})

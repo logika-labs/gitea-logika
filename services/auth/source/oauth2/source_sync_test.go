@@ -54,7 +54,7 @@ func TestSource(t *testing.T) {
 
 	t.Run("refresh", func(t *testing.T) {
 		t.Run("valid", func(t *testing.T) {
-			err := source.refresh(t.Context(), provider, e)
+			_, err := source.refresh(t.Context(), provider, e)
 			assert.NoError(t, err)
 
 			e, ok, err := user_model.GetExternalLogin(t.Context(), e.LoginSourceID, e.ExternalID)
@@ -69,7 +69,7 @@ func TestSource(t *testing.T) {
 		})
 
 		t.Run("expired", func(t *testing.T) {
-			err := source.refresh(t.Context(), provider, &user_model.ExternalLoginUser{
+			_, err := source.refresh(t.Context(), provider, &user_model.ExternalLoginUser{
 				ExternalID:    "external",
 				UserID:        user.ID,
 				LoginSourceID: user.LoginSource,

@@ -16,10 +16,12 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	org_service "gitea.dev/services/org"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // listMembers list an organization's members
-func listMembers(ctx *context.APIContext, isMember bool) {
+func listMembers(ctx *context.APIContext, isMember bool, operation string) {
 	listOptions := utils.GetListOptions(ctx)
 	opts := &organization.FindOrgMembersOpts{
 		Doer:         ctx.Doer,
@@ -40,6 +42,7 @@ func listMembers(ctx *context.APIContext, isMember bool) {
 		return
 	}
 
+	logMembersListed(ctx, operation, listOptions, members, count)
 	apiMembers := make([]*api.User, len(members))
 	for i, member := range members {
 		apiMembers[i] = convert.ToUser(ctx, member, ctx.Doer)
@@ -76,6 +79,8 @@ func ListMembers(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListMembers"))
+	defer span.End()
 
 	var (
 		isMember bool
@@ -89,7 +94,7 @@ func ListMembers(ctx *context.APIContext) {
 			return
 		}
 	}
-	listMembers(ctx, isMember)
+	listMembers(ctx, isMember, "org.ListMembers")
 }
 
 // ListPublicMembers list an organization's public members
@@ -118,8 +123,10 @@ func ListPublicMembers(ctx *context.APIContext) {
 	//     "$ref": "#/responses/UserList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.ListPublicMembers"))
+	defer span.End()
 
-	listMembers(ctx, false)
+	listMembers(ctx, false, "org.ListPublicMembers")
 }
 
 // IsMember check if a user is a member of an organization
@@ -145,6 +152,8 @@ func IsMember(ctx *context.APIContext) {
 	//     description: redirection to /orgs/{org}/public_members/{username}
 	//   "404":
 	//     description: user is not a member
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.IsMember"))
+	defer span.End()
 
 	userToCheck := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
@@ -196,6 +205,8 @@ func IsPublicMember(ctx *context.APIContext) {
 	//     description: user is a public member
 	//   "404":
 	//     description: user is not a public member
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "org.IsPublicMember"))
+	defer span.End()
 
 	userToCheck := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
@@ -214,6 +225,7 @@ func IsPublicMember(ctx *context.APIContext) {
 }
 
 func checkCanChangeOrgUserStatus(ctx *context.APIContext, targetUser *user_model.User) {
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("user_id", targetUser.ID), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin))
 	// allow user themselves to change their status, and allow admins to change any user
 	if targetUser.ID == ctx.Doer.ID || ctx.Doer.IsAdmin {
 		return
@@ -222,7 +234,10 @@ func checkCanChangeOrgUserStatus(ctx *context.APIContext, targetUser *user_model
 	isOwner, err := ctx.Org.Organization.IsOwnedBy(ctx, ctx.Doer.ID)
 	if err != nil {
 		ctx.APIErrorInternal(err)
-	} else if !isOwner {
+		return
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("actor_is_org_owner", isOwner))
+	if !isOwner {
 		ctx.APIError(http.StatusForbidden, "Cannot change member visibility")
 	}
 }
@@ -252,6 +267,8 @@ func PublicizeMember(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_publicize_member")
+	defer span.End()
 
 	userToPublicize := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
@@ -266,6 +283,7 @@ func PublicizeMember(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logMembershipAfter(ctx, span, userToPublicize.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -294,6 +312,8 @@ func ConcealMember(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_conceal_member")
+	defer span.End()
 
 	userToConceal := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
@@ -308,6 +328,7 @@ func ConcealMember(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logMembershipAfter(ctx, span, userToConceal.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -334,13 +355,33 @@ func DeleteMember(ctx *context.APIContext) {
 	//     description: member removed
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_org_delete_member")
+	defer span.End()
 
 	member := user.GetContextUserByPathParam(ctx)
 	if ctx.Written() {
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("user_id", member.ID))
 	if err := org_service.RemoveOrgUser(ctx, ctx.Org.Organization, member); err != nil {
 		ctx.APIErrorInternal(err)
+	} else {
+		logMembershipAfter(ctx, span, member.ID)
 	}
 	ctx.Status(http.StatusNoContent)
+}
+
+// logMembershipAfter reads the user's membership back as stored after the change.
+func logMembershipAfter(ctx *context.APIContext, span *utils.APISpan, userID int64) {
+	isMember, err := organization.IsOrganizationMember(ctx, ctx.Org.Organization.ID, userID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	isPublic, err := organization.IsPublicMembership(ctx, ctx.Org.Organization.ID, userID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("org_member_after", isMember), attribute.Bool("org_membership_public_after", isPublic))
 }

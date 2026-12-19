@@ -13,7 +13,13 @@ import (
 
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/recaptcha")
 
 // Response is the structure of JSON returned from API
 type Response struct {
@@ -24,7 +30,14 @@ type Response struct {
 }
 
 // Verify calls Google Recaptcha API to verify token
-func Verify(ctx context.Context, response string) (bool, error) {
+func Verify(ctx context.Context, response string) (success bool, err error) {
+	var answer captchaAnswer
+	ctx, span := tracer.Start(ctx, "captcha_verify", trace.WithAttributes(
+		attribute.String("captcha_provider", "recaptcha"),
+		attribute.Int64("captcha_token_length", int64(len(strings.TrimSpace(response)))),
+	))
+	defer func() { answer.end(span, err) }()
+
 	post := url.Values{
 		"secret":   {setting.Service.RecaptchaSecret},
 		"response": {response},
@@ -43,6 +56,7 @@ func Verify(ctx context.Context, response string) (bool, error) {
 		return false, fmt.Errorf("Failed to send CAPTCHA response: %s", err)
 	}
 	defer resp.Body.Close()
+	answer.httpStatus = resp.StatusCode
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return false, fmt.Errorf("Failed to read CAPTCHA response: %s", err)
@@ -52,6 +66,10 @@ func Verify(ctx context.Context, response string) (bool, error) {
 	err = json.Unmarshal(body, &jsonResponse)
 	if err != nil {
 		return false, fmt.Errorf("Failed to parse CAPTCHA response: %s", err)
+	}
+	answer.parsed, answer.success = true, jsonResponse.Success
+	for _, code := range jsonResponse.ErrorCodes {
+		answer.codes = append(answer.codes, string(code))
 	}
 	var respErr error
 	if len(jsonResponse.ErrorCodes) > 0 {

@@ -14,6 +14,9 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // SyncResult describes a reference update detected during sync.
@@ -43,7 +46,26 @@ func SyncRepoBranches(ctx context.Context, repoID, doerID int64) (int64, error) 
 	return count, err
 }
 
-func SyncRepoBranchesWithRepo(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, doerID int64) (int64, []*SyncResult, error) {
+func SyncRepoBranchesWithRepo(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, doerID int64) (_ int64, _ []*SyncResult, err error) {
+	ctx, span := tracer.Start(ctx, "repo_branches_sync", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", doerID),
+		attribute.Int64("branches_db_before", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND is_deleted = ?", repo.ID, false)),
+	))
+	var gitBranches, added, updated, removed int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("branches_git", int64(gitBranches)),
+			attribute.Int64("branch_rows_added", int64(added)),
+			attribute.Int64("branch_rows_updated", int64(updated)),
+			attribute.Int64("branch_rows_removed", int64(removed)),
+		)
+		if err == nil {
+			span.SetAttributes(attribute.Int64("branches_db_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND is_deleted = ?", repo.ID, false)))
+		}
+		endSpan(span, "done", err)
+	}()
+
 	objFmt, err := gitRepo.GetObjectFormat(ctx)
 	if err != nil {
 		return 0, nil, fmt.Errorf("GetObjectFormat: %w", err)
@@ -135,6 +157,7 @@ func SyncRepoBranchesWithRepo(ctx context.Context, repo *repo_model.Repository, 
 	}
 
 	log.Trace("SyncRepoBranches[%s]: toAdd: %v, toUpdate: %v, toRemove: %v", repo.FullName(), toAdd, toUpdate, toRemove)
+	gitBranches, added, updated, removed = len(allBranches), len(toAdd), len(toUpdate), len(toRemove)
 
 	if len(toAdd) == 0 && len(toRemove) == 0 && len(toUpdate) == 0 {
 		return int64(len(allBranches)), syncResults, nil

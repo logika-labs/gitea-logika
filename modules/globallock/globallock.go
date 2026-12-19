@@ -9,7 +9,15 @@ import (
 	"sync/atomic"
 
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/globallock")
 
 var (
 	defaultLocker atomic.Pointer[Locker]
@@ -43,14 +51,48 @@ func DefaultLocker() Locker {
 
 // Lock tries to acquire a lock for the given key, it uses the default locker.
 // Read the documentation of Locker.Lock for more information about the behavior.
-func Lock(ctx context.Context, key string) (ReleaseFunc, error) {
-	return DefaultLocker().Lock(ctx, key)
+func Lock(ctx context.Context, key string) (release ReleaseFunc, err error) {
+	outcome := "acquired"
+	_, span := tracer.Start(ctx, "globallock_acquire", trace.WithAttributes(
+		attribute.String("globallock_key", key),
+		attribute.String("globallock_mode", "wait"),
+		attribute.String("globallock_backend", util.Iif(setting.GlobalLock.ServiceType == "redis", "redis", "memory")),
+	))
+	defer func() { endAcquireSpan(span, outcome, err) }()
+	release, err = DefaultLocker().Lock(ctx, key)
+	if err != nil {
+		outcome = "failed"
+	}
+	return release, err
 }
 
 // TryLock tries to acquire a lock for the given key, it uses the default locker.
 // Read the documentation of Locker.TryLock for more information about the behavior.
-func TryLock(ctx context.Context, key string) (bool, ReleaseFunc, error) {
-	return DefaultLocker().TryLock(ctx, key)
+func TryLock(ctx context.Context, key string) (ok bool, release ReleaseFunc, err error) {
+	outcome := "acquired"
+	_, span := tracer.Start(ctx, "globallock_acquire", trace.WithAttributes(
+		attribute.String("globallock_key", key),
+		attribute.String("globallock_mode", "try"),
+		attribute.String("globallock_backend", util.Iif(setting.GlobalLock.ServiceType == "redis", "redis", "memory")),
+	))
+	defer func() { endAcquireSpan(span, outcome, err) }()
+	ok, release, err = DefaultLocker().TryLock(ctx, key)
+	switch {
+	case err != nil:
+		outcome = "failed"
+	case !ok:
+		outcome = "taken"
+	}
+	return ok, release, err
+}
+
+func endAcquireSpan(span trace.Span, outcome string, err error) {
+	span.SetAttributes(attribute.String("outcome", outcome))
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
 }
 
 // LockAndDo tries to acquire a lock for the given key and then calls the given function.

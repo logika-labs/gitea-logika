@@ -15,6 +15,8 @@ import (
 	setting_module "gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 	"xorm.io/xorm/convert"
 )
@@ -139,25 +141,53 @@ func GetUserSetting(ctx context.Context, userID int64, key string, def ...string
 }
 
 // DeleteUserSetting deletes a specific setting for a user
-func DeleteUserSetting(ctx context.Context, userID int64, key string) error {
+func DeleteUserSetting(ctx context.Context, userID int64, key string) (err error) {
+	ctx, span := tracer.Start(ctx, "user_setting_delete", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.String("setting_key", key),
+	))
+	defer func() { endSpan(span, err) }()
 	if err := validateUserSettingKey(key); err != nil {
 		return err
 	}
 
 	cache.Remove(genSettingCacheKey(userID, key))
-	_, err := db.GetEngine(ctx).Delete(&Setting{UserID: userID, SettingKey: key})
-
+	rows, err := db.GetEngine(ctx).Delete(&Setting{UserID: userID, SettingKey: key})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where(builder.Eq{"user_id": userID, "setting_key": key}).Count(new(Setting))
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", rows),
+		attribute.Int64("setting_rows_left", left),
+	)
 	return err
 }
 
 // SetUserSetting updates a users' setting for a specific key
-func SetUserSetting(ctx context.Context, userID int64, key, value string) error {
+func SetUserSetting(ctx context.Context, userID int64, key, value string) (err error) {
+	ctx, span := tracer.Start(ctx, "user_setting_set", trace.WithAttributes(
+		attribute.Int64("user_id", userID),
+		attribute.String("setting_key", key),
+		attribute.Int64("setting_value_length", int64(len(value))),
+	))
+	defer func() { endSpan(span, err) }()
 	if err := validateUserSettingKey(key); err != nil {
 		return err
 	}
 
 	if err := upsertUserSettingValue(ctx, userID, key, value); err != nil {
 		return err
+	}
+	stored, _, err := db.Get[Setting](ctx, builder.Eq{"user_id": userID, "setting_key": key})
+	if err != nil {
+		return err
+	}
+	if stored != nil {
+		span.SetAttributes(
+			attribute.Int64("setting_value_length_stored", int64(len(stored.SettingValue))),
+			attribute.Bool("setting_value_stored_matches", stored.SettingValue == value),
+		)
 	}
 
 	cc := cache.GetCache()

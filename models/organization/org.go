@@ -18,6 +18,10 @@ import (
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/codes"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -275,39 +279,89 @@ func (org *Organization) CustomAvatarRelativePath() string {
 	return org.Avatar
 }
 
-func (org *Organization) AnyRepoUnitPermission(ctx context.Context, doer *user_model.User, unitType unit.Type) perm.AccessMode {
+func (org *Organization) AnyRepoUnitPermission(ctx context.Context, doer *user_model.User, unitType unit.Type) (mode perm.AccessMode) {
+	var actorID int64
+	var actorIsAdmin, actorIsRestricted bool
+	if doer != nil {
+		actorID, actorIsAdmin, actorIsRestricted = doer.ID, doer.IsAdmin, doer.IsRestricted
+	}
+	ctx, span := tracer.Start(ctx, "org_unit_permission", trace.WithAttributes(
+		attribute.Int64("org_id", org.ID),
+		attribute.String("org_visibility", org.Visibility.String()),
+		attribute.String("unit_type", unitType.LogString()),
+		attribute.Int64("actor_id", actorID),
+		attribute.Bool("actor_is_admin", actorIsAdmin),
+		attribute.Bool("actor_is_restricted", actorIsRestricted),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("access_mode_granted", int64(mode)),
+		)
+		span.End()
+	}()
 	// FIXME: ORG-TEAM-UNIT-MAX-PERMISSION: this function is not right, team can access repo1's code doesn't mean it can access repo2's code
 	if doer != nil {
 		teams, err := GetUserOrgTeams(ctx, org.ID, doer.ID)
 		if err != nil {
 			log.Error("GetUserOrgTeams: %v", err)
+			span.RecordError(err) // answered as no access
+			span.SetStatus(codes.Error, err.Error())
 			return perm.AccessModeNone
 		}
 
 		if err := teams.LoadUnits(ctx); err != nil {
 			log.Error("LoadUnits: %v", err)
+			span.RecordError(err) // answered as no access
+			span.SetStatus(codes.Error, err.Error())
 			return perm.AccessModeNone
 		}
 
+		inOwnerTeam := false
+		for _, t := range teams {
+			inOwnerTeam = inOwnerTeam || t.IsOwnerTeam()
+		}
+		span.SetAttributes(
+			attribute.Int64("team_count", int64(len(teams))),
+			attribute.Bool("actor_in_owner_team", inOwnerTeam),
+		)
 		if len(teams) > 0 {
+			outcome = "by_teams"
 			return teams.AnyRepoUnitMaxAccess(ctx, unitType)
 		}
 	}
 
 	if ownerVisibilitySatisfiesDoer(org.AsUser(), doer) {
+		outcome = "by_visibility"
 		return perm.AccessModeRead
 	}
 
+	outcome = "refused_hidden"
 	return perm.AccessModeNone
 }
 
 // CreateOrganization creates record of a new organization.
 func CreateOrganization(ctx context.Context, org *Organization, owner *user_model.User) (err error) {
+	ctx, span := tracer.Start(ctx, "org_create", trace.WithAttributes(
+		attribute.Int64("actor_id", owner.ID),
+		attribute.Bool("actor_is_admin", owner.IsAdmin),
+		attribute.Bool("actor_allow_create_org", owner.AllowCreateOrganization),
+		attribute.Bool("org_creation_disabled", setting.Admin.DisableRegularOrgCreation),
+		attribute.String("org_visibility", org.Visibility.String()),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err))
+	}()
 	if !owner.CanCreateOrganization() {
+		outcome = "refused_not_allowed"
 		return ErrUserNotAllowedCreateOrg{}
 	}
 
 	if err = user_model.IsUsableUsername(org.Name); err != nil {
+		outcome = "refused_name_unusable"
 		return err
 	}
 
@@ -315,6 +369,7 @@ func CreateOrganization(ctx context.Context, org *Organization, owner *user_mode
 	if err != nil {
 		return err
 	} else if isExist {
+		outcome = "refused_name_taken"
 		return user_model.ErrUserAlreadyExist{Name: org.Name}
 	}
 
@@ -393,6 +448,25 @@ func CreateOrganization(ctx context.Context, org *Organization, owner *user_mode
 		}); err != nil {
 			return fmt.Errorf("insert team-user relation: %w", err)
 		}
+		ownerTeamMembers, err := db.GetEngine(ctx).Where(builder.Eq{"team_id": t.ID, "uid": owner.ID}).Count(new(TeamUser))
+		if err != nil {
+			return err
+		}
+		members, err := db.GetEngine(ctx).Where(builder.Eq{"org_id": org.ID}).Count(new(OrgUser))
+		if err != nil {
+			return err
+		}
+		stored, err := GetOwnerTeam(ctx, org.ID)
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int64("org_id", org.ID),
+			attribute.Int64("owner_team_actor_rows", ownerTeamMembers),
+			attribute.Int64("org_member_rows", members),
+			attribute.Int64("owner_team_access_mode", int64(stored.AccessMode)),
+		)
+		outcome = "created"
 		return nil
 	})
 }
@@ -495,7 +569,17 @@ func GetOrgUsersByOrgID(ctx context.Context, opts *FindOrgMembersOpts) ([]*OrgUs
 }
 
 // ChangeOrgUserStatus changes public or private membership status.
-func ChangeOrgUserStatus(ctx context.Context, orgID, uid int64, public bool) error {
+func ChangeOrgUserStatus(ctx context.Context, orgID, uid int64, public bool) (err error) {
+	ctx, span := tracer.Start(ctx, "org_member_visibility_change", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("user_id", uid),
+		attribute.Bool("org_membership_public_requested", public),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, err)
+	}()
 	ou := new(OrgUser)
 	has, err := db.GetEngine(ctx).
 		Where("uid=?", uid).
@@ -504,26 +588,63 @@ func ChangeOrgUserStatus(ctx context.Context, orgID, uid int64, public bool) err
 	if err != nil {
 		return err
 	} else if !has {
+		outcome = "skipped_not_member"
 		return nil
 	}
 
 	ou.IsPublic = public
-	_, err = db.GetEngine(ctx).ID(ou.ID).Cols("is_public").Update(ou)
+	if _, err = db.GetEngine(ctx).ID(ou.ID).Cols("is_public").Update(ou); err != nil {
+		return err
+	}
+	stored, err := IsPublicMembership(ctx, orgID, uid)
+	span.SetAttributes(attribute.Bool("org_membership_public_after", stored))
+	outcome = "changed"
 	return err
 }
 
 // AddOrgUser adds new user to given organization.
-func AddOrgUser(ctx context.Context, orgID, uid int64) error {
+func AddOrgUser(ctx context.Context, orgID, uid int64) (err error) {
+	ctx, span := tracer.Start(ctx, "org_member_add", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("user_id", uid),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, err)
+	}()
 	isAlreadyMember, err := IsOrganizationMember(ctx, orgID, uid)
-	if err != nil || isAlreadyMember {
+	if err != nil {
+		return err
+	} else if isAlreadyMember {
+		outcome = "skipped_already_member"
+		return nil
+	}
+
+	membersBefore, err := orgMemberCount(ctx, orgID)
+	if err != nil {
 		return err
 	}
+	defer func() {
+		if err == nil && outcome == "added" {
+			membersAfter, _ := orgMemberCount(ctx, orgID)
+			isMember, _ := IsOrganizationMember(ctx, orgID, uid)
+			span.SetAttributes(
+				attribute.Int64("org_members_before", membersBefore),
+				attribute.Int64("org_members_after", membersAfter),
+				attribute.Bool("org_member_after", isMember),
+			)
+		}
+	}()
 
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		// check in transaction
 		isAlreadyMember, err = IsOrganizationMember(ctx, orgID, uid)
-		if err != nil || isAlreadyMember {
+		if err != nil {
 			return err
+		} else if isAlreadyMember {
+			outcome = "skipped_already_member"
+			return nil
 		}
 
 		ou := &OrgUser{
@@ -537,6 +658,7 @@ func AddOrgUser(ctx context.Context, orgID, uid int64) error {
 		} else if _, err = db.Exec(ctx, "UPDATE `user` SET num_members = num_members + 1 WHERE id = ?", orgID); err != nil {
 			return err
 		}
+		outcome = "added"
 		return nil
 	})
 }
@@ -556,12 +678,24 @@ func GetOrgByID(ctx context.Context, id int64) (*Organization, error) {
 }
 
 // RemoveOrgRepo removes all team-repository relations of organization.
-func RemoveOrgRepo(ctx context.Context, orgID, repoID int64) error {
+func RemoveOrgRepo(ctx context.Context, orgID, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "org_repo_remove", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("repo_id", repoID),
+	))
+	defer func() { endSpan(span, err) }()
 	teamRepos := make([]*TeamRepo, 0, 10)
 	e := db.GetEngine(ctx)
 	if err := e.Find(&teamRepos, &TeamRepo{OrgID: orgID, RepoID: repoID}); err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("team_repo_rows_before", int64(len(teamRepos))))
+	defer func() {
+		if err == nil {
+			left, _ := e.Where(builder.Eq{"org_id": orgID, "repo_id": repoID}).Count(new(TeamRepo))
+			span.SetAttributes(attribute.Int64("team_repo_rows_left", left))
+		}
+	}()
 
 	if len(teamRepos) == 0 {
 		return nil
@@ -579,7 +713,7 @@ func RemoveOrgRepo(ctx context.Context, orgID, repoID int64) error {
 		teamIDs[i] = teamRepo.TeamID
 	}
 
-	_, err := e.Decr("num_repos").In("id", teamIDs).Update(new(Team))
+	_, err = e.Decr("num_repos").In("id", teamIDs).Update(new(Team))
 	return err
 }
 
@@ -616,4 +750,12 @@ func getUserTeamIDsQueryBuilder(orgID, userID int64) *builder.Builder {
 			"team_user.org_id": orgID,
 			"team_user.uid":    userID,
 		})
+}
+
+func orgMemberCount(ctx context.Context, orgID int64) (int64, error) {
+	org, err := user_model.GetUserByID(ctx, orgID)
+	if err != nil {
+		return 0, err
+	}
+	return int64(org.NumMembers), nil
 }

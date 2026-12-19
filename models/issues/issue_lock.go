@@ -8,6 +8,9 @@ import (
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // IssueLockOptions defines options for locking and/or unlocking an issue/PR
@@ -34,8 +37,43 @@ func UnlockIssue(ctx context.Context, opts *IssueLockOptions) error {
 	return updateIssueLock(ctx, opts, false)
 }
 
-func updateIssueLock(ctx context.Context, opts *IssueLockOptions, lock bool) error {
+func updateIssueLock(ctx context.Context, opts *IssueLockOptions, lock bool) (err error) {
+	ctx, span := tracer.Start(ctx, "issue_lock_change", trace.WithAttributes(
+		attribute.Int64("issue_id", opts.Issue.ID),
+		attribute.Int64("actor_id", actorID(opts.Doer)),
+		attribute.Bool("issue_lock_requested", lock),
+	))
+	outcome := "done"
+	defer func() { endSpan(span, err, outcome) }()
+	var lockedBefore bool
+	if _, err = db.GetEngine(ctx).Table("issue").Where("id = ?", opts.Issue.ID).Cols("is_locked").Get(&lockedBefore); err != nil {
+		return err
+	}
+	lockCommentsBefore, err := countRows(ctx, "comment", "issue_id = ? AND type IN (?, ?)", opts.Issue.ID, CommentTypeLock, CommentTypeUnlock)
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(
+		attribute.Bool("issue_locked_before", lockedBefore),
+		attribute.Bool("issue_locked_given", opts.Issue.IsLocked),
+		attribute.Int64("issue_lock_comments_before", lockCommentsBefore),
+	)
+	defer func() {
+		if err != nil {
+			return
+		}
+		var lockedAfter bool
+		if _, err = db.GetEngine(ctx).Table("issue").Where("id = ?", opts.Issue.ID).Cols("is_locked").Get(&lockedAfter); err != nil {
+			return
+		}
+		var lockCommentsAfter int64
+		if lockCommentsAfter, err = countRows(ctx, "comment", "issue_id = ? AND type IN (?, ?)", opts.Issue.ID, CommentTypeLock, CommentTypeUnlock); err == nil {
+			span.SetAttributes(attribute.Bool("issue_locked_after", lockedAfter), attribute.Int64("issue_lock_comments_after", lockCommentsAfter))
+		}
+	}()
+
 	if opts.Issue.IsLocked == lock {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 

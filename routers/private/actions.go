@@ -5,6 +5,7 @@ package private
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -15,6 +16,8 @@ import (
 	"gitea.dev/modules/private"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GenerateActionsRunnerToken generates a new runner token for a given scope
@@ -22,30 +25,55 @@ func GenerateActionsRunnerToken(ctx *context.PrivateContext) {
 	var genRequest private.GenerateTokenRequest
 	rd := ctx.Req.Body
 	defer rd.Close()
+	op := startPrivateOp(ctx, "private_runner_token")
+	defer op.end()
 
 	if err := json.NewDecoder(rd).Decode(&genRequest); err != nil {
-		ctx.PrivateInternalErrorf("JSON Decode failed: %v", err)
+		op.refusePrivateAs500("refused_invalid_request", fmt.Sprintf("JSON Decode failed: %v", err))
 		return
 	}
+	scopeKind := "instance"
+	if genRequest.Scope != "" {
+		scopeKind = util.Iif(strings.Contains(genRequest.Scope, "/"), "repo", "owner")
+	}
+	op.setPrivateAttrs(attribute.String("runner_token_scope_kind", scopeKind))
 
 	owner, repo, err := parseScope(ctx, genRequest.Scope)
 	if err != nil {
-		ctx.PrivateInternalErrorf("parseScope failed: %v", err)
+		if errors.Is(err, util.ErrNotExist) {
+			op.refusePrivateAs500("refused_scope_not_found", fmt.Sprintf("parseScope failed: %v", err))
+			return
+		}
+		op.failPrivatef("parseScope failed: %v", err)
 		return
 	}
+	op.setPrivateAttrs(attribute.Int64("owner_id", owner), attribute.Int64("repo_id", repo))
 
 	token, err := actions_model.GetLatestRunnerToken(ctx, owner, repo)
+	op.setPrivateAttrs(attribute.Bool("runner_token_found", token != nil))
+	if token != nil {
+		op.setPrivateAttrs(attribute.Bool("runner_token_was_active", token.IsActive))
+	}
+	outcome := "reused"
 	if errors.Is(err, util.ErrNotExist) || (token != nil && !token.IsActive) {
 		token, err = actions_model.NewRunnerToken(ctx, owner, repo)
 		if err != nil {
-			ctx.PrivateInternalErrorf("error while creating runner token: %v", err)
+			op.failPrivatef("error while creating runner token: %v", err)
 			return
 		}
+		outcome = "created"
 	} else if err != nil {
-		ctx.PrivateInternalErrorf("could not get unactivated runner token: %v", err)
+		op.failPrivatef("could not get unactivated runner token: %v", err)
 		return
 	}
 
+	op.setPrivateAttrs(
+		attribute.Int64("runner_token_id", token.ID),
+		attribute.Int64("runner_token_owner_id", token.OwnerID),
+		attribute.Int64("runner_token_repo_id", token.RepoID),
+		attribute.Bool("runner_token_is_active", token.IsActive),
+	)
+	op.setPrivateOutcome(outcome)
 	ctx.PlainText(http.StatusOK, token.Token)
 }
 

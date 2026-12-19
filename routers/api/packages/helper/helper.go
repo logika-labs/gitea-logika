@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // PackageErrorStatus returns the status to report for a package lookup error
@@ -35,6 +37,7 @@ func ProcessErrorForUser(ctx *context.Context, status int, errObj any) string {
 		message = fmt.Sprint(errObj)
 	}
 
+	reportPackageError(ctx, status, errObj, message)
 	if status == http.StatusInternalServerError {
 		log.Log(2, log.ERROR, "Package registry API internal error: %d %s", status, message)
 		if setting.IsProd && (ctx.Doer == nil || !ctx.Doer.IsAdmin) {
@@ -50,6 +53,12 @@ func ProcessErrorForUser(ctx *context.Context, status int, errObj any) string {
 // ServePackageFile the content of the package file
 // If the url is set it will redirect the request, otherwise the content is copied to the response.
 func ServePackageFile(ctx *context.Context, s io.ReadSeekCloser, u *url.URL, pf *packages_model.PackageFile, forceOpts ...context.ServeHeaderOptions) {
+	SetPackageAttrs(ctx,
+		attribute.Int64("package_file_id", pf.ID),
+		attribute.Int64("package_file_version_id", pf.VersionID),
+		attribute.String("package_file_served", pf.Name),
+		attribute.Bool("package_file_redirected", u != nil),
+	)
 	if u != nil {
 		ctx.Redirect(u.String())
 		return

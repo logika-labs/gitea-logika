@@ -18,6 +18,8 @@ import (
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -560,9 +562,39 @@ func SearchRepositoryCondition(opts SearchRepoOptions) builder.Cond {
 
 // SearchRepository returns repositories based on search options,
 // it returns results in given range and number of total results.
-func SearchRepository(ctx context.Context, opts SearchRepoOptions) (RepositoryList, int64, error) {
+func SearchRepository(ctx context.Context, opts SearchRepoOptions) (repos RepositoryList, count int64, err error) {
+	var actorID int64
+	var actorIsAdmin bool
+	if opts.Actor != nil {
+		actorID, actorIsAdmin = opts.Actor.ID, opts.Actor.IsAdmin
+	}
+	ctx, span := tracer.Start(ctx, "repo_search", trace.WithAttributes(
+		attribute.Int64("actor_id", actorID),
+		attribute.Bool("actor_is_admin", actorIsAdmin),
+		attribute.Int64("owner_id", opts.OwnerID),
+		attribute.Bool("search_private_included", opts.Private),
+	))
+	outcome := "failed"
+	defer func() { endSpan(span, outcome, err) }()
+
 	cond := SearchRepositoryCondition(opts)
-	return SearchRepositoryByCondition(ctx, opts, cond, true)
+	repos, count, err = SearchRepositoryByCondition(ctx, opts, cond, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	privateReturned := 0
+	for _, repo := range repos {
+		if repo.IsPrivate {
+			privateReturned++
+		}
+	}
+	span.SetAttributes(
+		attribute.Int64("repos_returned", int64(len(repos))),
+		attribute.Int64("repos_private_returned", int64(privateReturned)),
+		attribute.Int64("repos_total", count),
+	)
+	outcome = "done"
+	return repos, count, nil
 }
 
 // CountRepository counts repositories based on search options,

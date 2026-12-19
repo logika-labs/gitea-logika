@@ -11,7 +11,10 @@ import (
 	"gitea.dev/models/perm"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -64,15 +67,36 @@ func GetUserOrganizations(ctx context.Context, uid int64) (ret []*Organization, 
 }
 
 // IsOrganizationOwner returns true if given user is in the owner team.
-func IsOrganizationOwner(ctx context.Context, orgID, uid int64) (bool, error) {
+func IsOrganizationOwner(ctx context.Context, orgID, uid int64) (isOwner bool, err error) {
+	ctx, span := tracer.Start(ctx, "org_owner_check", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("user_id", uid),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.String("outcome", util.Iif(isOwner, "owner", "not_owner")))
+		}
+		endSpan(span, err)
+	}()
 	ownerTeam, err := GetOwnerTeam(ctx, orgID)
 	if err != nil {
 		if IsErrTeamNotExist(err) {
 			log.Error("Organization does not have owner team: %d", orgID)
+			orgExists, _ := db.GetEngine(ctx).Table("user").Where(builder.Eq{"id": orgID, "type": user_model.UserTypeOrganization}).Exist()
+			span.SetAttributes(attribute.Bool("owner_team_found", false), attribute.Bool("org_exists", orgExists))
 			return false, nil
 		}
 		return false, err
 	}
+	owners, err := db.GetEngine(ctx).Where(builder.Eq{"team_id": ownerTeam.ID}).Count(new(TeamUser))
+	if err != nil {
+		return false, err
+	}
+	span.SetAttributes(
+		attribute.Bool("owner_team_found", true),
+		attribute.Int64("owner_team_access_mode", int64(ownerTeam.AccessMode)),
+		attribute.Int64("owner_team_member_count", owners),
+	)
 	return IsTeamMember(ctx, orgID, ownerTeam.ID, uid)
 }
 
@@ -96,7 +120,31 @@ func IsPublicMembership(ctx context.Context, orgID, uid int64) (bool, error) {
 }
 
 // CanCreateOrgRepo returns true if user can create repo in organization
-func CanCreateOrgRepo(ctx context.Context, orgID, uid int64) (bool, error) {
+func CanCreateOrgRepo(ctx context.Context, orgID, uid int64) (allowed bool, err error) {
+	ctx, span := tracer.Start(ctx, "org_repo_create_permission", trace.WithAttributes(
+		attribute.Int64("org_id", orgID),
+		attribute.Int64("user_id", uid),
+	))
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.String("outcome", util.Iif(allowed, "allowed", "refused")))
+		}
+		endSpan(span, err)
+	}()
+	teams, err := GetUserOrgTeams(ctx, orgID, uid)
+	if err != nil {
+		return false, err
+	}
+	teamMaxMode, teamCanCreate := perm.AccessModeNone, false
+	for _, t := range teams {
+		teamMaxMode = max(teamMaxMode, t.AccessMode)
+		teamCanCreate = teamCanCreate || t.CanCreateOrgRepo
+	}
+	span.SetAttributes(
+		attribute.Int64("team_count", int64(len(teams))),
+		attribute.Int64("team_max_access_mode", int64(teamMaxMode)),
+		attribute.Bool("actor_team_can_create_repo", teamCanCreate),
+	)
 	return db.GetEngine(ctx).
 		Where(builder.Eq{"team.can_create_org_repo": true}.Or(builder.Eq{"team.authorize": perm.AccessModeOwner})).
 		Join("INNER", "team_user", "team_user.team_id = team.id").

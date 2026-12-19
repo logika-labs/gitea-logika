@@ -30,6 +30,8 @@ import (
 	"gitea.dev/modules/translation"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -492,7 +494,22 @@ type NewCommitStatusOptions struct {
 }
 
 // NewCommitStatus save commit statuses into database
-func NewCommitStatus(ctx context.Context, opts NewCommitStatusOptions) error {
+func NewCommitStatus(ctx context.Context, opts NewCommitStatusOptions) (err error) {
+	var repoID, creatorID int64
+	if opts.Repo != nil {
+		repoID = opts.Repo.ID
+	}
+	if opts.Creator != nil {
+		creatorID = opts.Creator.ID
+	}
+	ctx, span := tracer.Start(ctx, "commit_status_record_create", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("actor_id", creatorID),
+		attribute.String("commit_status_state", string(opts.CommitStatus.State)),
+	))
+	outcome := "failed"
+	defer func() { endSpan(span, outcome, err) }()
+
 	if opts.Repo == nil {
 		return fmt.Errorf("NewCommitStatus[nil, %s]: no repository specified", opts.SHA)
 	}
@@ -502,6 +519,10 @@ func NewCommitStatus(ctx context.Context, opts NewCommitStatusOptions) error {
 	}
 
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		span.SetAttributes(
+			attribute.Int64("commit_statuses_before", countSQL(ctx, "SELECT COUNT(*) FROM `commit_status` WHERE repo_id = ? AND sha = ?", opts.Repo.ID, opts.SHA.String())),
+			attribute.Int64("commit_status_max_index_before", countSQL(ctx, "SELECT COALESCE(MAX(`index`), 0) FROM `commit_status` WHERE repo_id = ? AND sha = ?", opts.Repo.ID, opts.SHA.String())),
+		)
 		// Get the next Status Index
 		idx, err := GetNextCommitStatusIndex(ctx, opts.Repo.ID, opts.SHA.String())
 		if err != nil {
@@ -525,11 +546,14 @@ func NewCommitStatus(ctx context.Context, opts NewCommitStatusOptions) error {
 			opts.CommitStatus.ContextHash = HashCommitStatusContext(opts.CommitStatus.Context)
 		}
 
+		span.SetAttributes(attribute.Int64("commit_status_index", idx))
+
 		// Insert new CommitStatus
 		if err = db.Insert(ctx, opts.CommitStatus); err != nil {
 			return fmt.Errorf("insert CommitStatus[%s, %s]: %w", opts.Repo.FullName(), opts.SHA, err)
 		}
 
+		outcome = "done"
 		return nil
 	})
 }

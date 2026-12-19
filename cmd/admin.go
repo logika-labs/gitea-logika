@@ -15,6 +15,9 @@ import (
 	repo_module "gitea.dev/modules/repository"
 
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newAdminCommand() *cli.Command {
@@ -104,7 +107,18 @@ func idFlag() *cli.Int64Flag {
 	}
 }
 
-func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
+func runRepoSyncReleases(ctx context.Context, _ *cli.Command) (err error) {
+	ctx, span := tracer.Start(ctx, "admin_repo_sync_releases")
+	var outcome string
+	var seen, synced, failed int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("repos_seen", seen),
+			attribute.Int64("repos_synced", synced),
+			attribute.Int64("repos_failed", failed),
+		)
+		endSpan(span, outcome, err)
+	}()
 	if err := initDB(ctx); err != nil {
 		return err
 	}
@@ -113,8 +127,15 @@ func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
 		return err
 	}
 
+	reposInDB, err := db.GetEngine(ctx).Count(&repo_model.Repository{})
+	if err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.Int64("repos_in_db", reposInDB))
+
 	log.Trace("Synchronizing repository releases (this may take a while)")
 	for page := 1; ; page++ {
+		span.SetAttributes(attribute.Int64("repos_search_pages", int64(page)))
 		repos, count, err := repo_model.SearchRepositoryByName(ctx, repo_model.SearchRepoOptions{
 			ListOptions: db.ListOptions{
 				PageSize: repo_model.RepositoryListDefaultPageSize,
@@ -130,10 +151,13 @@ func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
 		}
 		log.Trace("Processing next %d repos of %d", len(repos), count)
 		for _, repo := range repos {
+			seen++
 			log.Trace("Synchronizing repo %s", repo.FullName())
 			gitRepo, err := git.OpenRepository(ctx, repo)
 			if err != nil {
 				log.Warn("OpenRepository: %v", err)
+				failed++
+				span.RecordError(err, trace.WithAttributes(attribute.Int64("repo_id", repo.ID)))
 				continue
 			}
 
@@ -145,6 +169,8 @@ func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
 
 			if _, err = repo_module.SyncReleasesWithTags(ctx, repo, gitRepo); err != nil {
 				log.Warn(" SyncReleasesWithTags: %v", err)
+				failed++
+				span.RecordError(err, trace.WithAttributes(attribute.Int64("repo_id", repo.ID)))
 				gitRepo.Close()
 				continue
 			}
@@ -152,9 +178,12 @@ func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
 			count, err = getReleaseCount(ctx, repo.ID)
 			if err != nil {
 				log.Warn(" GetReleaseCountByRepoID: %v", err)
+				failed++
+				span.RecordError(err, trace.WithAttributes(attribute.Int64("repo_id", repo.ID)))
 				gitRepo.Close()
 				continue
 			}
+			synced++
 
 			log.Trace("repo %s releases synchronized to tags: from %d to %d",
 				repo.FullName(), oldnum, count)
@@ -162,6 +191,10 @@ func runRepoSyncReleases(ctx context.Context, _ *cli.Command) error {
 		}
 	}
 
+	if failed > 0 {
+		outcome = "partial"
+		span.SetStatus(codes.Error, fmt.Sprintf("%d of %d repositories failed to synchronize their releases", failed, seen))
+	}
 	return nil
 }
 

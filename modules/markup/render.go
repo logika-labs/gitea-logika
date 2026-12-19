@@ -11,11 +11,13 @@ import (
 	"html/template"
 	"io"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"gitea.dev/modules/htmlutil"
+	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/markup/common"
 	"gitea.dev/modules/markup/internal"
 	"gitea.dev/modules/public"
@@ -23,8 +25,14 @@ import (
 	"gitea.dev/modules/typesniffer"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/markup")
 
 type RenderMetaMode string
 
@@ -192,12 +200,40 @@ func RendererNeedPostProcess(renderer Renderer) bool {
 }
 
 // Render renders markup file to HTML with all specific handling stuff.
-func Render(rctx *RenderContext, origInput io.Reader, output io.Writer) error {
+func Render(rctx *RenderContext, origInput io.Reader, output io.Writer) (err error) {
+	end := rctx.startRenderSpan()
+	defer func() { end(err) }()
 	renderer, input, err := rctx.DetectMarkupRendererByReader(origInput)
 	if err != nil {
 		return err
 	}
-	return RenderWithRenderer(rctx, renderer, input, output)
+	return renderWithRenderer(rctx, renderer, input, output)
+}
+
+// startRenderSpan makes the span current in ctx until the returned func ends it
+func (ctx *RenderContext) startRenderSpan() func(err error) {
+	parent := ctx.ctx
+	spanCtx, span := tracer.Start(parent, "markup_render", trace.WithAttributes(
+		attribute.String("markup_type_requested", ctx.RenderOptions.MarkupType),
+		attribute.String("markup_file_ext", strings.ToLower(path.Ext(ctx.RenderOptions.RelativePath))),
+		attribute.Bool("markup_standalone_page", ctx.RenderOptions.StandalonePageOptions != nil),
+	))
+	ctx.ctx = spanCtx
+	return func(err error) {
+		ctx.ctx = parent
+		switch {
+		case err == nil:
+		case errors.Is(err, util.ErrInvalidArgument):
+			span.SetAttributes(attribute.String("outcome", "refused_no_renderer"))
+		case httplib.IsClientOrNetworkError(spanCtx, err):
+			span.SetAttributes(attribute.String("outcome", "client_gone"))
+		default:
+			span.SetAttributes(attribute.String("outcome", "failed"))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}
 }
 
 func RenderIFrame(ctx *RenderContext, opts *ExternalRendererOptions, output io.Writer) error {
@@ -236,12 +272,29 @@ func GetExternalRendererOptions(renderer Renderer) (ret ExternalRendererOptions,
 	return ret, false
 }
 
-func RenderWithRenderer(ctx *RenderContext, renderer Renderer, input io.Reader, output io.Writer) error {
+func RenderWithRenderer(ctx *RenderContext, renderer Renderer, input io.Reader, output io.Writer) (err error) {
+	end := ctx.startRenderSpan()
+	defer func() { end(err) }()
+	return renderWithRenderer(ctx, renderer, input, output)
+}
+
+func renderWithRenderer(ctx *RenderContext, renderer Renderer, input io.Reader, output io.Writer) error {
+	span := trace.SpanFromContext(ctx)
+	extOpts, isExternal := GetExternalRendererOptions(renderer)
+	span.SetAttributes(
+		attribute.String("markup_type", ctx.RenderOptions.MarkupType),
+		attribute.String("markup_renderer", renderer.Name()),
+		attribute.Bool("markup_renderer_external", isExternal),
+		attribute.Bool("markup_sanitizer_disabled", isExternal && extOpts.SanitizerDisabled),
+		attribute.Bool("markup_display_in_iframe", isExternal && extOpts.DisplayInIframe),
+	)
+
 	var extraHeadHTML template.HTML
-	if extOpts, ok := GetExternalRendererOptions(renderer); ok && extOpts.DisplayInIframe {
+	if isExternal && extOpts.DisplayInIframe {
 		if ctx.RenderOptions.StandalonePageOptions == nil {
 			// for an external "DisplayInIFrame" render, it could only output its content in a standalone page
 			// otherwise, a <iframe> should be outputted to embed the external rendered page
+			span.SetAttributes(attribute.String("outcome", "iframe"), attribute.Bool("markup_sanitized", false))
 			return RenderIFrame(ctx, &extOpts, output)
 		}
 		// else: this is a standalone page, fallthrough to the real rendering, and add extra JS/CSS
@@ -273,7 +326,9 @@ func RenderWithRenderer(ctx *RenderContext, renderer Renderer, input io.Reader, 
 	eg, _ := errgroup.WithContext(ctx)
 	var pw2 io.WriteCloser = util.NopCloser{Writer: finalProcessor}
 
-	if r, ok := renderer.(ExternalRenderer); !ok || !r.GetExternalRendererOptions().SanitizerDisabled {
+	sanitized := !isExternal || !extOpts.SanitizerDisabled
+	span.SetAttributes(attribute.String("outcome", "rendered"), attribute.Bool("markup_sanitized", sanitized))
+	if sanitized {
 		var pr2 io.ReadCloser
 		var close2 func()
 		pr2, pw2, close2 = pipes()

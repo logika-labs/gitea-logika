@@ -5,6 +5,7 @@
 package setting
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -15,9 +16,12 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/routers/web/webop"
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -65,8 +69,16 @@ func NewAccessTokensPanel(ctx *context.Context, owner *user_model.User, link str
 
 // CreateAccessToken handles the panel's create form, which posts to the panel link
 func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
+	op := webop.StartWebOp(ctx, "web_access_token_create",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", owner.ID),
+		attribute.Bool("user_is_admin", owner.IsAdmin),
+	)
+	defer op.End()
 	form := context.GetFetchActionForm[*forms.NewAccessTokenForm](ctx)
 	if form == nil {
+		op.Outcome("refused_form_invalid")
 		return
 	}
 
@@ -79,12 +91,15 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 		}
 	}
 
+	op.SetWebAttrs(attribute.String("requested_token_scope", strings.Join(scopeNames, ",")))
 	scope, err := auth_model.AccessTokenScope(strings.Join(scopeNames, ",")).Normalize()
 	if err != nil {
+		op.Outcome("refused_invalid_scope") // an unknown scope name from the client, though ServerError answers it 500
 		ctx.ServerError("GetScope", err)
 		return
 	}
 	if !scope.HasPermissionScope() {
+		op.Outcome("refused_no_permission_scope")
 		ctx.JSONError(ctx.Tr("settings.at_least_one_permission"))
 		return
 	}
@@ -97,10 +112,12 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 
 	exist, err := auth_model.AccessTokenByNameExists(ctx, t)
 	if err != nil {
+		op.Fail(err)
 		ctx.ServerError("AccessTokenByNameExists", err)
 		return
 	}
 	if exist {
+		op.Outcome("refused_name_taken")
 		ctx.JSONErrorWithField(ctx.Tr("settings.generate_token_name_duplicate", t.Name), "name")
 		return
 	}
@@ -109,26 +126,34 @@ func CreateAccessToken(ctx *context.Context, owner *user_model.User) {
 	// drop the public-only restriction. Web routes accept basic-auth PATs/OAuth tokens too, so this
 	// must mirror the REST API guard in routers/api/v1/user/app.go.
 	apiTokenScope, hasApiTokenScope := ctx.Data["ApiTokenScope"].(auth_model.AccessTokenScope)
+	op.SetWebAttrs(attribute.Bool("via_access_token", hasApiTokenScope))
 	if hasApiTokenScope {
+		op.SetWebAttrs(attribute.String("token_scope", string(apiTokenScope)))
 		hasScope, err := apiTokenScope.CanCreateChildScope(t.Scope)
 		if err != nil {
+			op.Fail(err)
 			ctx.ServerError("CanCreateChildScope", err)
 			return
 		}
 		if !hasScope {
+			op.Outcome("refused_broader_than_token")
 			ctx.HTTPError(http.StatusForbidden, "cannot create an access token with a broader scope than the authenticating token")
 			return
 		}
 		if t.Scope, err = t.Scope.EnforcePublicOnlyFrom(apiTokenScope); err != nil {
+			op.Fail(err)
 			ctx.ServerError("EnforcePublicOnlyFrom", err)
 			return
 		}
 	}
 
 	if err := auth_model.NewAccessToken(ctx, t); err != nil {
+		op.Fail(err)
 		ctx.ServerError("NewAccessToken", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("token_id", t.ID), attribute.Int64("token_owner_id", t.UID), attribute.String("token_scope_stored", string(t.Scope)))
+	op.Outcome("created")
 
 	audit.Record(ctx, audit_model.UserAccessTokenAdd, owner, "token", t.Name, "token_scope", t.Scope)
 
@@ -153,12 +178,49 @@ func DeleteApplication(ctx *context.Context) {
 }
 
 func DeleteAccessToken(ctx *context.Context, owner *user_model.User) {
+	op := webop.StartWebOp(ctx, "web_access_token_delete",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin),
+		attribute.Int64("user_id", owner.ID),
+		attribute.Int64("token_id", ctx.FormInt64("id")),
+	)
+	defer op.End()
+	if n, err := db.Count[auth_model.AccessToken](ctx, auth_model.ListAccessTokensOptions{UserID: owner.ID}); err != nil {
+		op.Error(err)
+	} else {
+		op.SetWebAttrs(attribute.Int64("user_tokens_before", n))
+	}
 	t, err := auth_model.GetAccessTokenByID(ctx, ctx.FormInt64("id"), owner.ID)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.Flash.Error("GetAccessTokenByID: " + err.Error())
 	} else if err := auth_model.DeleteAccessTokenByID(ctx, t.ID, owner.ID); err != nil {
+		op.SetWebAttrs(attribute.Int64("token_owner_id", t.UID))
+		if errors.Is(err, util.ErrNotExist) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.Flash.Error("DeleteAccessTokenByID: " + err.Error())
 	} else {
+		op.SetWebAttrs(attribute.Int64("token_owner_id", t.UID))
+		if _, err := auth_model.GetAccessTokenByID(ctx, t.ID, owner.ID); err == nil {
+			op.SetWebAttrs(attribute.Bool("token_exists_after", true))
+		} else if errors.Is(err, util.ErrNotExist) {
+			op.SetWebAttrs(attribute.Bool("token_exists_after", false))
+		} else {
+			op.Error(err)
+		}
+		if n, err := db.Count[auth_model.AccessToken](ctx, auth_model.ListAccessTokensOptions{UserID: owner.ID}); err != nil {
+			op.Error(err)
+		} else {
+			op.SetWebAttrs(attribute.Int64("user_tokens_after", n))
+		}
+		op.Outcome("deleted")
 		audit.Record(ctx, audit_model.UserAccessTokenRemove, owner, "token", t.Name)
 
 		ctx.Flash.Success(ctx.Tr("settings.delete_token_success"))
@@ -169,11 +231,26 @@ func DeleteAccessToken(ctx *context.Context, owner *user_model.User) {
 
 // RegenerateAccessToken response for regenerating a user's access token
 func RegenerateAccessToken(ctx *context.Context) {
+	op := webop.StartWebOp(ctx, "web_access_token_regenerate",
+		attribute.Int64("actor_id", ctx.Doer.ID),
+		attribute.Int64("token_id", ctx.FormInt64("id")),
+	)
+	defer op.End()
+	if before, err := auth_model.GetAccessTokenByID(ctx, ctx.FormInt64("id"), ctx.Doer.ID); err == nil {
+		op.SetWebAttrs(attribute.String("token_scope_before", string(before.Scope)), attribute.String("token_hash_fp_before", shortFingerprint(before.TokenHash)))
+	}
 	t, err := auth_model.RegenerateAccessToken(ctx, ctx.FormInt64("id"), ctx.Doer.ID)
 	if err != nil {
+		if errors.Is(err, util.ErrNotExist) {
+			op.Outcome("refused_not_found")
+		} else {
+			op.Fail(err)
+		}
 		ctx.ServerError("RegenerateAccessToken", err)
 		return
 	}
+	op.SetWebAttrs(attribute.Int64("token_owner_id", t.UID), attribute.String("token_scope_after", string(t.Scope)), attribute.String("token_hash_fp_after", shortFingerprint(t.TokenHash)))
+	op.Outcome("regenerated")
 	ctx.Flash.Success(ctx.Tr("settings.generate_token_success"))
 	ctx.Flash.Info(t.Token)
 	ctx.JSONRedirect(setting.AppSubURL + "/user/settings/applications")

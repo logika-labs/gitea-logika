@@ -19,6 +19,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -197,12 +199,30 @@ func BranchesToNamesSet(branches []*Branch) container.Set[string] {
 	return names
 }
 
-func AddBranches(ctx context.Context, branches []*Branch) error {
+func AddBranches(ctx context.Context, branches []*Branch) (err error) {
+	var repoID int64
+	if len(branches) > 0 {
+		repoID = branches[0].RepoID
+	}
+	ctx, span := tracer.Start(ctx, "branch_add", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("branches_requested", int64(len(branches))),
+	))
+	outcome := "failed"
+	var inserted int64
+	defer func() {
+		span.SetAttributes(attribute.Int64("branches_inserted", inserted))
+		endSpan(span, outcome, err)
+	}()
+
 	for _, branch := range branches {
-		if _, err := db.GetEngine(ctx).Insert(branch); err != nil {
+		n, err := db.GetEngine(ctx).Insert(branch)
+		if err != nil {
 			return err
 		}
+		inserted += n
 	}
+	outcome = "done"
 	return nil
 }
 
@@ -217,29 +237,81 @@ func GetDeletedBranchByID(ctx context.Context, repoID, branchID int64) (*Branch,
 	return &branch, nil
 }
 
-func DeleteRepoBranches(ctx context.Context, repoID int64) error {
-	_, err := db.GetEngine(ctx).Where("repo_id=?", repoID).Delete(new(Branch))
-	return err
+func DeleteRepoBranches(ctx context.Context, repoID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_repo_purge", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("branch_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ?", repoID)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("branch_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ?", repoID)))
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).Where("repo_id=?", repoID).Delete(new(Branch)); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
-func DeleteBranches(ctx context.Context, repoID, doerID int64, branchIDs []int64) error {
+func DeleteBranches(ctx context.Context, repoID, doerID int64, branchIDs []int64) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_delete_batch", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("actor_id", doerID),
+		attribute.Int64("branches_requested", int64(len(branchIDs))),
+	))
+	outcome := "failed"
+	defer func() { endSpan(span, outcome, err) }()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		branches := make([]*Branch, 0, len(branchIDs))
 		if err := db.GetEngine(ctx).In("id", branchIDs).Find(&branches); err != nil {
 			return err
 		}
+		otherRepo := 0
+		for _, branch := range branches {
+			if branch.RepoID != repoID {
+				otherRepo++
+			}
+		}
+		span.SetAttributes(
+			attribute.Int64("branches_found", int64(len(branches))),
+			attribute.Int64("branches_found_other_repo", int64(otherRepo)),
+		)
 		for _, branch := range branches {
 			if err := MarkBranchAsDeleted(ctx, repoID, branch.Name, doerID); err != nil {
 				return err
 			}
 		}
+		outcome = "done"
 		return nil
 	})
 }
 
 // UpdateBranch updates the branch information in the database.
-func UpdateBranch(ctx context.Context, repoID, pusherID int64, branchName string, commit *git.Commit) (int64, error) {
-	return db.GetEngine(ctx).Where("repo_id=? AND name=?", repoID, branchName).
+func UpdateBranch(ctx context.Context, repoID, pusherID int64, branchName string, commit *git.Commit) (n int64, err error) {
+	ctx, span := tracer.Start(ctx, "branch_record_update", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("actor_id", pusherID),
+		attribute.String("branch_name", branchName),
+		attribute.String("commit_id_requested", commit.ID.String()),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.Int64("branch_rows_updated", n))
+		if err == nil && n > 0 {
+			if b, getErr := GetBranchExisting(ctx, repoID, branchName); getErr != nil {
+				log.Error("GetBranchExisting: %v", getErr)
+			} else {
+				span.SetAttributes(attribute.String("commit_id_after", b.CommitID))
+			}
+		}
+		endSpan(span, outcome, err)
+	}()
+
+	n, err = db.GetEngine(ctx).Where("repo_id=? AND name=?", repoID, branchName).
 		Cols("commit_id, commit_message, pusher_id, commit_time, is_deleted, updated_unix").
 		Update(&Branch{
 			CommitID:      commit.ID.String(),
@@ -248,10 +320,28 @@ func UpdateBranch(ctx context.Context, repoID, pusherID int64, branchName string
 			CommitTime:    timeutil.TimeStamp(commit.Committer.When.Unix()),
 			IsDeleted:     false,
 		})
+	if err != nil {
+		return n, err
+	}
+	outcome = util.Iif(n > 0, "done", "skipped_no_record")
+	return n, nil
 }
 
 // MarkBranchAsDeleted marks branch as deleted
-func MarkBranchAsDeleted(ctx context.Context, repoID int64, branchName string, deletedByID int64) error {
+func MarkBranchAsDeleted(ctx context.Context, repoID int64, branchName string, deletedByID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_mark_deleted", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("actor_id", deletedByID),
+		attribute.String("branch_name", branchName),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int64("branch_live_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND name = ? AND is_deleted = ?", repoID, branchName, false)))
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	cnt, err := db.GetEngine(ctx).Where("repo_id=? AND name=? AND is_deleted=?", repoID, branchName, false).
 		Cols("is_deleted, deleted_by_id, deleted_unix").
 		Update(&Branch{
@@ -262,18 +352,40 @@ func MarkBranchAsDeleted(ctx context.Context, repoID int64, branchName string, d
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int64("branch_rows_updated", cnt))
 	if cnt == 0 {
 		if _, err := getBranchWithDeleted(ctx, repoID, branchName, true); err == nil {
+			outcome = "skipped_already_deleted"
 			return nil
 		}
+		outcome = "refused_not_found"
 		return ErrBranchNotExist{RepoID: repoID, BranchName: branchName}
 	}
+	outcome = "done"
 	return nil
 }
 
-func RemoveDeletedBranchByID(ctx context.Context, repoID, branchID int64) error {
-	_, err := db.GetEngine(ctx).Where("repo_id=? AND id=? AND is_deleted = ?", repoID, branchID, true).Delete(new(Branch))
-	return err
+func RemoveDeletedBranchByID(ctx context.Context, repoID, branchID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_deleted_purge", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.Int64("branch_id", branchID),
+		attribute.Int64("branch_live_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND id = ? AND is_deleted = ?", repoID, branchID, false)),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("branch_live_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND id = ? AND is_deleted = ?", repoID, branchID, false)),
+				attribute.Int64("branch_deleted_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND id = ? AND is_deleted = ?", repoID, branchID, true)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).Where("repo_id=? AND id=? AND is_deleted = ?", repoID, branchID, true).Delete(new(Branch)); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
 // RemoveOldDeletedBranches removes old deleted branches
@@ -282,10 +394,23 @@ func RemoveOldDeletedBranches(ctx context.Context, olderThan time.Duration) {
 	log.Trace("Doing: DeletedBranchesCleanup")
 
 	deleteBefore := time.Now().Add(-olderThan)
-	_, err := db.GetEngine(ctx).Where("is_deleted=? AND deleted_unix < ?", true, deleteBefore.Unix()).Delete(new(Branch))
+	ctx, span := tracer.Start(ctx, "branch_deleted_cleanup", trace.WithAttributes(
+		attribute.Int64("deleted_before_unix", deleteBefore.Unix()),
+	))
+	outcome := "failed"
+	var err error
+	defer func() { endSpan(span, outcome, err) }()
+
+	removed, err := db.GetEngine(ctx).Where("is_deleted=? AND deleted_unix < ?", true, deleteBefore.Unix()).Delete(new(Branch))
 	if err != nil {
 		log.Error("DeletedBranchesCleanup: %v", err)
+		return
 	}
+	span.SetAttributes(
+		attribute.Int64("branch_rows_deleted", removed),
+		attribute.Int64("expired_branch_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE is_deleted = ? AND deleted_unix < ?", true, deleteBefore.Unix())),
+	)
+	outcome = "done"
 }
 
 // RenamedBranch provide renamed branch log
@@ -305,6 +430,29 @@ func FindRenamedBranch(ctx context.Context, repoID int64, from string) (branch *
 
 // RenameBranch rename a branch
 func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to string, gitAction func(ctx context.Context, isDefault bool) error) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_record_rename", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("branch_from", from),
+		attribute.String("branch_to", to),
+		attribute.String("default_branch_before", repo.DefaultBranch),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("branch_from_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND name = ?", repo.ID, from)),
+				attribute.Int64("branch_to_live_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `branch` WHERE repo_id = ? AND name = ? AND is_deleted = ?", repo.ID, to, false)),
+			)
+			var defaultBranch string
+			if _, getErr := db.GetEngine(ctx).SQL("SELECT default_branch FROM `repository` WHERE id = ?", repo.ID).Get(&defaultBranch); getErr != nil {
+				log.Error("read default_branch: %v", getErr)
+			} else {
+				span.SetAttributes(attribute.String("default_branch_after", defaultBranch))
+			}
+		}
+		endSpan(span, outcome, err)
+	}()
+
 	return db.WithTx(ctx, func(ctx context.Context) error {
 		sess := db.GetEngine(ctx)
 
@@ -314,6 +462,7 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 		if err != nil {
 			return err
 		} else if !exist || branch.IsDeleted {
+			outcome = "refused_not_found"
 			return ErrBranchNotExist{
 				RepoID:     repo.ID,
 				BranchName: from,
@@ -326,8 +475,10 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 		if err != nil {
 			return err
 		}
+		span.SetAttributes(attribute.Bool("branch_to_found", exist), attribute.Bool("branch_to_was_deleted", exist && dstBranch.IsDeleted))
 		if exist {
 			if !dstBranch.IsDeleted {
+				outcome = "refused_already_exists"
 				return ErrBranchAlreadyExists{
 					BranchName: to,
 				}
@@ -384,7 +535,9 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 			if err != nil {
 				return err
 			}
+			span.SetAttributes(attribute.Bool("branch_from_glob_protected", protected))
 			if protected {
+				outcome = "refused_protected"
 				return ErrBranchIsProtected
 			}
 		}
@@ -414,7 +567,11 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, from, to str
 		}
 
 		// 6. do git action
-		return gitAction(ctx, isDefault)
+		if err := gitAction(ctx, isDefault); err != nil {
+			return err
+		}
+		outcome = "done"
+		return nil
 	})
 }
 
@@ -438,10 +595,27 @@ type RecentlyPushedNewBranch struct {
 // if opts.PushedAfterUnix is 0, we will find the branches that were pushed in the last 2 hours
 // if opts.ListOptions is not set, we will only display top 2 latest branches.
 // Protected branches will be skipped since they are unlikely to be used to create new PRs.
-func FindRecentlyPushedNewBranches(ctx context.Context, doer *user_model.User, opts FindRecentlyPushedNewBranchesOptions) ([]*RecentlyPushedNewBranch, error) {
+func FindRecentlyPushedNewBranches(ctx context.Context, doer *user_model.User, opts FindRecentlyPushedNewBranchesOptions) (newBranches []*RecentlyPushedNewBranch, err error) {
 	if doer == nil {
 		return []*RecentlyPushedNewBranch{}, nil
 	}
+	ctx, span := tracer.Start(ctx, "recent_branches_find", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", opts.Repo.ID),
+		attribute.Int64("base_repo_id", opts.BaseRepo.ID),
+	))
+	var found, skippedProtected, skippedWithPull int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("recent_branches_window_s", time.Now().Unix()-opts.PushedAfterUnix),
+			attribute.Int("recent_branches_max", opts.MaxCount),
+			attribute.Int("recent_branches_found", found),
+			attribute.Int("recent_branches_skipped_protected", skippedProtected),
+			attribute.Int("recent_branches_skipped_with_pull", skippedWithPull),
+			attribute.Int("recent_branches_listed", len(newBranches)),
+		)
+		endSpan(span, "listed", err)
+	}()
 
 	// find all related repo ids
 	repoOpts := repo_model.SearchRepoOptions{
@@ -468,8 +642,8 @@ func FindRecentlyPushedNewBranches(ctx context.Context, doer *user_model.User, o
 	}
 
 	var ignoredCommitIDs []string
-	baseDefaultBranch, err := GetBranchExisting(ctx, opts.BaseRepo.ID, opts.BaseRepo.DefaultBranch)
-	if err == nil {
+	baseDefaultBranch, errBase := GetBranchExisting(ctx, opts.BaseRepo.ID, opts.BaseRepo.DefaultBranch)
+	if errBase == nil {
 		ignoredCommitIDs = append(ignoredCommitIDs, baseDefaultBranch.CommitID)
 	}
 
@@ -498,8 +672,9 @@ func FindRecentlyPushedNewBranches(ctx context.Context, doer *user_model.User, o
 		Find(&branches); err != nil {
 		return nil, err
 	}
+	found = len(branches)
 
-	newBranches := make([]*RecentlyPushedNewBranch, 0, len(branches))
+	newBranches = make([]*RecentlyPushedNewBranch, 0, len(branches))
 	opts.MaxCount = util.IfZero(opts.MaxCount, 2) // by default, we display 2 recently pushed new branch
 	baseTargetBranchName := opts.BaseRepo.GetPullRequestTargetBranch(ctx)
 	for _, branch := range branches {
@@ -512,6 +687,7 @@ func FindRecentlyPushedNewBranches(ctx context.Context, doer *user_model.User, o
 			// Skip protected branches,
 			// since updates to protected branches often come from PR merges,
 			// and they are unlikely to be used to create new PRs.
+			skippedProtected++
 			continue
 		}
 
@@ -542,6 +718,8 @@ func FindRecentlyPushedNewBranches(ctx context.Context, doer *user_model.User, o
 				BranchCompareURL:  branch.Repo.ComposeBranchCompareURL(opts.BaseRepo, baseTargetBranchName, branch.Name),
 				PushedTime:        branch.UpdatedUnix,
 			})
+		} else {
+			skippedWithPull++
 		}
 		if len(newBranches) == opts.MaxCount {
 			break

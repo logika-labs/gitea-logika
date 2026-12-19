@@ -5,7 +5,10 @@ package user
 
 import (
 	"gitea.dev/routers/api/v1/shared"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // https://docs.github.com/en/rest/actions/self-hosted-runners?apiVersion=2022-11-28#create-a-registration-token-for-an-organization
@@ -21,6 +24,8 @@ func CreateRegistrationToken(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/RegistrationToken"
+	span := utils.StartAPISpan(ctx, "api_user_create_registration_token")
+	defer span.End()
 
 	shared.GetRegistrationToken(ctx, ctx.Doer.ID, 0)
 }
@@ -45,6 +50,9 @@ func ListRunners(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.ListRunners"))
+	defer span.End()
+
 	shared.ListRunners(ctx, ctx.Doer.ID, 0)
 }
 
@@ -68,6 +76,9 @@ func GetRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.GetRunner"))
+	defer span.End()
+
 	shared.GetRunner(ctx, ctx.Doer.ID, 0, ctx.PathParamInt64("runner_id"))
 }
 
@@ -91,6 +102,9 @@ func DeleteRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_delete_runner")
+	defer span.End()
+
 	shared.DeleteRunner(ctx, ctx.Doer.ID, 0, ctx.PathParamInt64("runner_id"))
 }
 
@@ -122,5 +136,8 @@ func UpdateRunner(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_user_update_runner")
+	defer span.End()
+
 	shared.UpdateRunner(ctx, ctx.Doer.ID, 0, ctx.PathParamInt64("runner_id"))
 }

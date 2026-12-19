@@ -9,6 +9,7 @@ import (
 
 	actions_model "gitea.dev/models/actions"
 	"gitea.dev/models/db"
+	secret_model "gitea.dev/models/secret"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
@@ -18,6 +19,8 @@ import (
 	"gitea.dev/services/audit"
 	"gitea.dev/services/context"
 	secret_service "gitea.dev/services/secrets"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // create or update one secret of the user scope
@@ -48,6 +51,8 @@ func CreateOrUpdateSecret(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_create_or_update_secret")
+	defer span.End()
 
 	opt := web.GetForm[*api.CreateOrUpdateSecretOption](ctx)
 
@@ -56,6 +61,7 @@ func CreateOrUpdateSecret(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("secret_owner_id_after", s.OwnerID), attribute.Int64("secret_repo_id_after", s.RepoID), attribute.Bool("secret_created", created))
 
 	actions := audit.SecretUpdate
 	if created {
@@ -92,11 +98,19 @@ func DeleteSecret(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_delete_secret")
+	defer span.End()
 
 	s, err := secret_service.DeleteSecretByName(ctx, ctx.Doer.ID, 0, ctx.PathParam("secretname"))
 	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	span.LogAPIAttrs(attribute.Int64("secret_owner_id_after", s.OwnerID), attribute.Int64("secret_repo_id_after", s.RepoID))
+	if exists, err := db.ExistByID[secret_model.Secret](ctx, s.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("secret_exists_after", exists))
 	}
 
 	audit.RecordScoped(ctx, ctx.Doer, nil, audit.SecretRemove, "secret", s.Name)
@@ -130,6 +144,8 @@ func CreateVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "409":
 	//     description: variable name already exists.
+	span := utils.StartAPISpan(ctx, "api_user_create_variable")
+	defer span.End()
 
 	opt := web.GetForm[*api.CreateVariableOption](ctx)
 
@@ -144,15 +160,18 @@ func CreateVariable(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("variable_exists_before", v != nil && v.ID > 0))
 	if v != nil && v.ID > 0 {
 		ctx.APIError(http.StatusConflict, "variable name already exists")
 		return
 	}
 
-	if _, err := actions_service.CreateVariable(ctx, ownerID, 0, variableName, opt.Value, opt.Description); err != nil {
+	createdVar, err := actions_service.CreateVariable(ctx, ownerID, 0, variableName, opt.Value, opt.Description)
+	if err != nil {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logStoredVariable(ctx, span, createdVar.ID)
 
 	ctx.Status(http.StatusCreated)
 }
@@ -185,6 +204,8 @@ func UpdateVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_update_variable")
+	defer span.End()
 
 	opt := web.GetForm[*api.UpdateVariableOption](ctx)
 
@@ -196,6 +217,7 @@ func UpdateVariable(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("variable_id", v.ID), attribute.Int64("variable_owner_id", v.OwnerID), attribute.Int64("variable_repo_id", v.RepoID))
 
 	if opt.Name == "" {
 		opt.Name = ctx.PathParam("variablename")
@@ -209,6 +231,7 @@ func UpdateVariable(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	logStoredVariable(ctx, span, v.ID)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -235,10 +258,24 @@ func DeleteVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_delete_variable")
+	defer span.End()
+
+	found, err := actions_service.GetVariable(ctx, actions_model.FindVariablesOpts{OwnerID: ctx.Doer.ID, Name: ctx.PathParam("variablename")})
+	if err == nil {
+		span.LogAPIAttrs(attribute.Int64("variable_id", found.ID), attribute.Int64("variable_owner_id", found.OwnerID), attribute.Int64("variable_repo_id", found.RepoID))
+	}
 
 	if err := actions_service.DeleteVariableByName(ctx, ctx.Doer.ID, 0, ctx.PathParam("variablename")); err != nil {
 		ctx.APIErrorAuto(err)
 		return
+	}
+	if found != nil {
+		if exists, err := db.ExistByID[actions_model.ActionVariable](ctx, found.ID); err != nil {
+			span.Fail(err)
+		} else {
+			span.LogAPIAttrs(attribute.Bool("variable_exists_after", exists))
+		}
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -264,6 +301,8 @@ func GetVariable(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.GetVariable"))
+	defer span.End()
 
 	v, err := actions_service.GetVariable(ctx, actions_model.FindVariablesOpts{
 		OwnerID: ctx.Doer.ID,
@@ -273,6 +312,7 @@ func GetVariable(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("variable_id", v.ID), attribute.Int64("variable_owner_id", v.OwnerID), attribute.Int64("variable_repo_id", v.RepoID))
 
 	variable := &api.ActionVariable{
 		OwnerID:     v.OwnerID,
@@ -308,6 +348,9 @@ func ListVariables(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.ListVariables"))
+	defer span.End()
+
 	listOptions := utils.GetListOptions(ctx)
 	vars, count, err := db.FindAndCount[actions_model.ActionVariable](ctx, &actions_model.FindVariablesOpts{
 		OwnerID:     ctx.Doer.ID,
@@ -319,7 +362,11 @@ func ListVariables(ctx *context.APIContext) {
 	}
 
 	variables := make([]*api.ActionVariable, len(vars))
+	otherScope := 0
 	for i, v := range vars {
+		if v.OwnerID != ctx.Doer.ID || v.RepoID != 0 {
+			otherScope++
+		}
 		variables[i] = &api.ActionVariable{
 			OwnerID:     v.OwnerID,
 			RepoID:      v.RepoID,
@@ -329,6 +376,7 @@ func ListVariables(ctx *context.APIContext) {
 		}
 	}
 
+	span.LogAPIAttrs(listAttrs(ctx, ctx.Doer.ID, listOptions.PageSize, len(variables), count, otherScope, 0)...)
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, variables)
@@ -382,6 +430,9 @@ func ListWorkflowRuns(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.ListWorkflowRuns"))
+	defer span.End()
+
 	shared.ListRuns(ctx, ctx.Doer.ID, 0, "")
 }
 
@@ -423,6 +474,20 @@ func ListWorkflowJobs(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "user.ListWorkflowJobs"))
+	defer span.End()
 
 	shared.ListJobs(ctx, ctx.Doer.ID, 0, 0, nil)
+}
+
+// logStoredVariable reads the variable back, so the rule sees the scope stored rather than the one meant.
+func logStoredVariable(ctx *context.APIContext, span *utils.APISpan, id int64) {
+	stored, has, err := db.GetByID[actions_model.ActionVariable](ctx, id)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	if has {
+		span.LogAPIAttrs(attribute.Int64("variable_owner_id_after", stored.OwnerID), attribute.Int64("variable_repo_id_after", stored.RepoID))
+	}
 }

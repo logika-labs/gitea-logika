@@ -12,8 +12,12 @@ import (
 	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
 	"gitea.dev/modules/glob"
+	"gitea.dev/modules/log"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -58,21 +62,55 @@ func (pt *ProtectedTag) matchString(name string) bool {
 }
 
 // InsertProtectedTag inserts a protected tag to database
-func InsertProtectedTag(ctx context.Context, pt *ProtectedTag) error {
-	_, err := db.GetEngine(ctx).Insert(pt)
+func InsertProtectedTag(ctx context.Context, pt *ProtectedTag) (err error) {
+	ctx, span := startProtectedTagWrite(ctx, pt, "insert")
+	defer func() { endProtectedTagWrite(ctx, span, pt, err) }()
+	_, err = db.GetEngine(ctx).Insert(pt)
 	return err
 }
 
 // UpdateProtectedTag updates the protected tag
-func UpdateProtectedTag(ctx context.Context, pt *ProtectedTag) error {
-	_, err := db.GetEngine(ctx).ID(pt.ID).AllCols().Update(pt)
+func UpdateProtectedTag(ctx context.Context, pt *ProtectedTag) (err error) {
+	ctx, span := startProtectedTagWrite(ctx, pt, "update")
+	defer func() { endProtectedTagWrite(ctx, span, pt, err) }()
+	_, err = db.GetEngine(ctx).ID(pt.ID).AllCols().Update(pt)
 	return err
 }
 
 // DeleteProtectedTag deletes a protected tag by ID
-func DeleteProtectedTag(ctx context.Context, pt *ProtectedTag) error {
-	_, err := db.GetEngine(ctx).ID(pt.ID).Delete(&ProtectedTag{})
+func DeleteProtectedTag(ctx context.Context, pt *ProtectedTag) (err error) {
+	ctx, span := startProtectedTagWrite(ctx, pt, "delete")
+	defer func() { endProtectedTagWrite(ctx, span, pt, err) }()
+	_, err = db.GetEngine(ctx).ID(pt.ID).Delete(&ProtectedTag{})
 	return err
+}
+
+func startProtectedTagWrite(ctx context.Context, pt *ProtectedTag, op string) (context.Context, trace.Span) {
+	return tracer.Start(ctx, "protected_tag_write", trace.WithAttributes(
+		attribute.Int64("repo_id", pt.RepoID),
+		attribute.String("protected_tag_op", op),
+		attribute.String("protected_tag_pattern_requested", pt.NamePattern),
+		attribute.Int64Slice("allowlist_user_ids_requested", pt.AllowlistUserIDs),
+	))
+}
+
+func endProtectedTagWrite(ctx context.Context, span trace.Span, pt *ProtectedTag, err error) {
+	if err == nil {
+		stored, has, getErr := db.GetByID[ProtectedTag](ctx, pt.ID)
+		switch {
+		case getErr != nil:
+			log.Error("GetByID[ProtectedTag]: %v", getErr)
+		case has:
+			span.SetAttributes(
+				attribute.Bool("protected_tag_exists_after", true),
+				attribute.String("protected_tag_pattern_after", stored.NamePattern),
+				attribute.Int64Slice("allowlist_user_ids_after", stored.AllowlistUserIDs),
+			)
+		default:
+			span.SetAttributes(attribute.Bool("protected_tag_exists_after", false))
+		}
+	}
+	endSpan(span, "done", err)
 }
 
 // IsUserAllowedModifyTag returns true if the user is allowed to modify the tag
@@ -125,8 +163,38 @@ func GetProtectedTagByNamePattern(ctx context.Context, repoID int64, pattern str
 
 // IsUserAllowedToControlTag checks if a user can control the specific tag.
 // It returns true if the tag name is not protected or the user is allowed to control it.
-func IsUserAllowedToControlTag(ctx context.Context, tags []*ProtectedTag, tagName string, userID int64) (bool, error) {
-	isAllowed := true
+func IsUserAllowedToControlTag(ctx context.Context, tags []*ProtectedTag, tagName string, userID int64) (isAllowed bool, err error) {
+	var repoID int64
+	patterns := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		repoID = tag.RepoID
+		patterns = append(patterns, tag.NamePattern)
+	}
+	ctx, span := tracer.Start(ctx, "protected_tag_check", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("tag_name", tagName),
+		attribute.Int64("actor_id", userID),
+		attribute.StringSlice("protected_tag_patterns", patterns),
+	))
+	var matchedPatterns []string
+	var allowlistUserIDs, allowlistTeamIDs []int64
+	defer func() {
+		if err == nil && len(allowlistTeamIDs) > 0 {
+			inTeam, teamErr := organization.IsUserInTeams(ctx, userID, allowlistTeamIDs)
+			if teamErr != nil {
+				log.Error("IsUserInTeams: %v", teamErr)
+			} else {
+				span.SetAttributes(attribute.Bool("actor_in_allowlist_team", inTeam))
+			}
+		}
+		span.SetAttributes(
+			attribute.StringSlice("protected_tag_patterns_matched", matchedPatterns),
+			attribute.Int64Slice("allowlist_user_ids", allowlistUserIDs),
+		)
+		endSpan(span, util.Iif(isAllowed, "allowed", "refused"), err)
+	}()
+
+	isAllowed = true
 	for _, tag := range tags {
 		err := tag.EnsureCompiledPattern()
 		if err != nil {
@@ -136,6 +204,9 @@ func IsUserAllowedToControlTag(ctx context.Context, tags []*ProtectedTag, tagNam
 		if !tag.matchString(tagName) {
 			continue
 		}
+		matchedPatterns = append(matchedPatterns, tag.NamePattern)
+		allowlistUserIDs = append(allowlistUserIDs, tag.AllowlistUserIDs...)
+		allowlistTeamIDs = append(allowlistTeamIDs, tag.AllowlistTeamIDs...)
 
 		isAllowed, err = IsUserAllowedModifyTag(ctx, tag, userID)
 		if err != nil {

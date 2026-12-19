@@ -23,11 +23,14 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/forms"
 	"gitea.dev/services/migrations"
 	repo_service "gitea.dev/services/repository"
 	"gitea.dev/services/task"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -36,6 +39,9 @@ const (
 
 // Migrate render migration of repository page
 func Migrate(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "migrate")
+	defer span.End()
+
 	if setting.Repository.DisableMigrations {
 		ctx.HTTPError(http.StatusForbidden, "Migrate: the site administrator has disabled migrations")
 		return
@@ -80,9 +86,14 @@ func handleMigrateError(ctx *context.Context, owner *user_model.User, err error,
 
 	var errNameReserved db.ErrNameReserved
 	var errNamePatternNotAllowed db.ErrNamePatternNotAllowed
+	h := repotrace.CurrentRepoHandler(ctx)
+	if reason := repoCreateRefusal(err); reason != "" {
+		h.Refuse(reason)
+	}
 	switch {
 	case repo_model.IsErrReachLimitOfRepo(err):
 		maxCreationLimit := owner.MaxCreationLimit()
+		h.Span.SetAttributes(attribute.Int64("repo_limit", int64(maxCreationLimit)))
 		msg := ctx.TrN(maxCreationLimit, "repo.form.reach_limit_of_creation_1", "repo.form.reach_limit_of_creation_n", maxCreationLimit)
 		ctx.RenderWithErrDeprecated(msg, tpl, form)
 	case repo_model.IsErrRepoAlreadyExist(err):
@@ -109,6 +120,7 @@ func handleMigrateError(ctx *context.Context, owner *user_model.User, err error,
 	default:
 		err = util.SanitizeErrorCredentialURLs(err)
 		if _, fromGit := gitcmd.ErrorAsStderr(err); fromGit {
+			h.Refuse("remote_clone_failed")
 			ctx.Data["Err_CloneAddr"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("repo.migrate.failed", err.Error()), tpl, form)
 		} else {
@@ -118,6 +130,7 @@ func handleMigrateError(ctx *context.Context, owner *user_model.User, err error,
 }
 
 func handleMigrateRemoteAddrError(ctx *context.Context, err error, tpl templates.TplName, form *forms.MigrateRepoForm) {
+	repotrace.CurrentRepoHandler(ctx).Refuse("invalid_address")
 	if addrErr, ok := err.(*git.ErrInvalidCloneAddr); ok {
 		switch {
 		case addrErr.IsProtocolInvalid:
@@ -144,13 +157,20 @@ func handleMigrateRemoteAddrError(ctx *context.Context, err error, tpl templates
 
 // MigratePost response for migrating from external git repository
 func MigratePost(ctx *context.Context) {
+	span := repotrace.StartUserAction(ctx, "migrate")
+	defer span.End()
+
 	form := web.GetForm[*forms.MigrateRepoForm](ctx)
+	span.Span.SetAttributes(attribute.String("migrate_service", form.Service.Name()), attribute.Bool("migrate_mirror", form.Mirror),
+		attribute.Bool("repo_private_requested", form.Private), attribute.Bool("force_private", setting.Repository.ForcePrivate))
 	if setting.Repository.DisableMigrations {
+		span.Refuse("migrations_disabled")
 		ctx.HTTPError(http.StatusForbidden, "MigratePost: the site administrator has disabled migrations")
 		return
 	}
 
 	if form.Mirror && setting.Mirror.DisableNewPull {
+		span.Refuse("mirrors_disabled")
 		ctx.HTTPError(http.StatusBadRequest, "MigratePost: the site administrator has disabled creation of new mirrors")
 		return
 	}
@@ -185,6 +205,7 @@ func MigratePost(ctx *context.Context) {
 	if form.LFS && len(form.LFSEndpoint) > 0 {
 		ep := lfs.DetermineEndpoint("", form.LFSEndpoint)
 		if ep == nil {
+			span.Refuse("invalid_lfs_endpoint")
 			ctx.Data["Err_LFSEndpoint"] = true
 			ctx.RenderWithErrDeprecated(ctx.Tr("repo.migrate.invalid_lfs_endpoint"), tpl, &form)
 			return
@@ -239,6 +260,9 @@ func MigratePost(ctx *context.Context) {
 
 	err = task.MigrateRepository(ctx, ctx.Doer, ctxUser, opts)
 	if err == nil {
+		if repo, err := repo_model.GetRepositoryByName(ctx, ctxUser.ID, opts.RepoName); err == nil {
+			logRepoAfter(ctx, repo.ID)
+		}
 		ctx.Redirect(ctxUser.HomeLink() + "/" + url.PathEscape(opts.RepoName))
 		return
 	}
@@ -259,6 +283,9 @@ func setMigrationContextData(ctx *context.Context, serviceType structs.GitServic
 }
 
 func MigrateRetryPost(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "migrate_retry")
+	defer span.End()
+
 	if err := task.RetryMigrateTask(ctx, ctx.Repo.Repository.ID); err != nil {
 		log.Error("Retry task failed: %v", err)
 		ctx.ServerError("task.RetryMigrateTask", err)
@@ -268,12 +295,21 @@ func MigrateRetryPost(ctx *context.Context) {
 }
 
 func MigrateCancelPost(ctx *context.Context) {
+	span := repotrace.StartSettingWrite(ctx, "migrate_cancel")
+	defer span.End()
+
 	migratingTask, err := admin_model.GetMigratingTask(ctx, ctx.Repo.Repository.ID)
 	if err != nil {
+		if admin_model.IsErrTaskDoesNotExist(err) {
+			span.Outcome("skipped_no_task")
+		} else {
+			span.Fail(err)
+		}
 		log.Error("GetMigratingTask: %v", err)
 		ctx.Redirect(ctx.Repo.Repository.Link())
 		return
 	}
+	span.Span.SetAttributes(attribute.Int64("migrate_task_id", migratingTask.ID), attribute.Int("migrate_task_status_before", int(migratingTask.Status)))
 	if migratingTask.Status == structs.TaskStatusRunning {
 		taskUpdate := &admin_model.Task{ID: migratingTask.ID, Status: structs.TaskStatusFailed, Message: "canceled"}
 		if err = taskUpdate.UpdateCols(ctx, "status", "message"); err != nil {
@@ -281,11 +317,19 @@ func MigrateCancelPost(ctx *context.Context) {
 			return
 		}
 	}
+	if stored, err := admin_model.GetMigratingTask(ctx, ctx.Repo.Repository.ID); err != nil {
+		span.Fail(err)
+	} else {
+		span.Span.SetAttributes(attribute.Int("migrate_task_status_after", int(stored.Status)))
+	}
 	ctx.Redirect(ctx.Repo.Repository.Link())
 }
 
 // MigrateStatus returns migrate task's status
 func MigrateStatus(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "migrate_status")
+	defer span.End()
+
 	task, err := admin_model.GetMigratingTask(ctx, ctx.Repo.Repository.ID)
 	if err != nil {
 		if admin_model.IsErrTaskDoesNotExist(err) {

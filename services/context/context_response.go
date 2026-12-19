@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"gitea.dev/models/organization"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/httplib"
 	"gitea.dev/modules/log"
@@ -22,26 +23,49 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web/middleware"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // RedirectToUser redirect to a differently-named user
 func RedirectToUser(ctx *Base, doer *user_model.User, userName string, redirectUserID int64) {
+	spanCtx, span := tracer.Start(ctx, "user_redirect", trace.WithAttributes(append(actorAttrs(doer),
+		attribute.Int64("redirect_user_id", redirectUserID))...))
+	outcome := "failed"
+	var err error
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, err)
+	}()
+
 	user, err := user_model.GetUserByID(ctx, redirectUserID)
 	if err != nil {
 		if user_model.IsErrUserNotExist(err) {
+			outcome, err = "not_found", nil
 			ctx.HTTPError(http.StatusNotFound, "user does not exist")
 		} else {
 			ctx.HTTPError(http.StatusInternalServerError, "unable to get user")
 		}
 		return
 	}
+	span.SetAttributes(attribute.String("redirect_user_visibility", user.Visibility.String()))
+	if doer != nil && user.Visibility != structs.VisibleTypePublic && user.IsOrganization() {
+		isMember, memberErr := organization.IsOrganizationMember(spanCtx, user.ID, doer.ID)
+		if memberErr != nil {
+			span.RecordError(memberErr)
+		}
+		span.SetAttributes(attribute.Bool("actor_is_redirect_org_member", isMember))
+	}
 
 	// Handle Visibility
 	if user.Visibility != structs.VisibleTypePublic && doer == nil {
 		// We must be signed in to see limited or private organizations
+		outcome = "refused_not_signed_in"
 		ctx.HTTPError(http.StatusNotFound, "user does not exist")
 		return
 	}
+	outcome = "redirected"
 
 	redirectPath := strings.Replace(
 		ctx.Req.URL.EscapedPath(),

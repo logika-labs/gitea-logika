@@ -11,7 +11,14 @@ import (
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/setting/config")
 
 type CfgSecKey struct {
 	Sec, Key string
@@ -40,14 +47,14 @@ func (opt *Option[T]) GetDefaultValue() any {
 	return opt.DefaultValue()
 }
 
-func (opt *Option[T]) parse(key, valStr string) (v T) {
+func (opt *Option[T]) parse(key, valStr string) (v T, err error) {
 	v = opt.DefaultValue()
 	if valStr != "" {
-		if err := json.Unmarshal(util.UnsafeStringToBytes(valStr), &v); err != nil {
+		if err = json.Unmarshal(util.UnsafeStringToBytes(valStr), &v); err != nil {
 			log.Error("Unable to unmarshal json config for key %q, err: %v", key, err)
 		}
 	}
-	return v
+	return v, err
 }
 
 func (opt *Option[T]) HasValue(ctx context.Context) bool {
@@ -104,23 +111,41 @@ func (opt *Option[T]) ValueRevision(ctx context.Context) (v T, rev int, has bool
 	opt.mu.RUnlock()
 
 	// try to parse the config and cache it
+	dynVal, hasDBValue := dg.GetValue(ctx, opt.dynKey)
+	_, span := tracer.Start(ctx, "config_dynamic_read", trace.WithAttributes(
+		attribute.String("config_key", opt.dynKey),
+		attribute.Int64("config_revision", int64(rev)),
+		attribute.Bool("config_db_value_present", hasDBValue),
+	))
+	source := "default"
 	var valStr *string
-	if dynVal, hasDbValue := dg.GetValue(ctx, opt.dynKey); hasDbValue {
-		valStr = &dynVal
-	} else if cfgVal, hasCfgValue := GetCfgSecKeyGetter().GetValue(opt.cfgSecKey.Sec, opt.cfgSecKey.Key); hasCfgValue {
-		valStr = &cfgVal
+	if hasDBValue {
+		valStr, source = &dynVal, "db"
+	} else {
+		cfgVal, hasCfgValue := GetCfgSecKeyGetter().GetValue(opt.cfgSecKey.Sec, opt.cfgSecKey.Key)
+		span.SetAttributes(attribute.Bool("config_file_value_present", hasCfgValue))
+		if hasCfgValue {
+			valStr, source = &cfgVal, "file"
+		}
 	}
 	if valStr == nil {
 		v = opt.DefaultValue()
 		has = false
 	} else {
-		v = opt.parse(opt.dynKey, *valStr)
+		var err error
+		if v, err = opt.parse(opt.dynKey, *valStr); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
 		if opt.emptyAsDef && isZeroOrEmpty(v) {
 			v = opt.DefaultValue()
+			source = "default_for_empty"
 		} else {
 			has = true
 		}
 	}
+	span.SetAttributes(attribute.String("config_value_source", source))
+	span.End()
 
 	opt.mu.Lock()
 	opt.value = v

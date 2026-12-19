@@ -22,6 +22,9 @@ import (
 	"gitea.dev/modules/util"
 	notify_service "gitea.dev/services/notify"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const SshInfoJson = `{"type":"agit","version":1}`
@@ -34,7 +37,27 @@ func parseAgitPushOptionValue(s string) string {
 	return s
 }
 
-func GetAgitBranchInfo(ctx context.Context, repoID int64, baseBranchName string) (string, string, error) {
+func GetAgitBranchInfo(ctx context.Context, repoID int64, baseBranchName string) (base, topic string, err error) {
+	ctx, span := tracer.Start(ctx, "agit_branch_resolve", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("agit_for_branch", baseBranchName),
+	))
+	defer func() {
+		outcome := "found"
+		if errors.Is(err, util.ErrNotExist) {
+			outcome = "refused_no_base"
+		} else if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.String("agit_base_branch", base),
+			attribute.String("agit_topic_branch", topic),
+			attribute.Int64("agit_base_branch_candidates", countBaseBranchCandidates(ctx, repoID, baseBranchName)),
+		)
+		span.End()
+	}()
 	baseBranchExist, err := git_model.IsBranchExist(ctx, repoID, baseBranchName)
 	if err != nil {
 		return "", "", err
@@ -73,10 +96,52 @@ type ProcReceiveOptions struct {
 }
 
 // ProcReceive handle proc receive work
-func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, opts *ProcReceiveOptions) ([]private.HookProcReceiveRefResult, error) {
-	results := make([]private.HookProcReceiveRefResult, 0, len(opts.OldCommitIDs))
+func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, opts *ProcReceiveOptions) (results []private.HookProcReceiveRefResult, err error) {
+	results = make([]private.HookProcReceiveRefResult, 0, len(opts.OldCommitIDs))
 	forcePush := opts.GitPushOptions.Bool(private.GitPushOptionForcePush)
 	topicBranch := opts.GitPushOptions["topic"]
+	ctx, span := tracer.Start(ctx, "agit_proc_receive", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("actor_id", opts.Doer.ID),
+		attribute.Int("refs_received", len(opts.OldCommitIDs)),
+		attribute.Bool("agit_force_push_requested", forcePush.Value()),
+		attribute.Bool("agit_topic_requested", topicBranch != ""),
+	))
+	refOutcomes := map[string]int64{}
+	var refSpan trace.Span
+	refOutcome := ""
+	endRef := func() {
+		if refSpan == nil {
+			return
+		}
+		if refOutcome == "" {
+			refOutcome = "failed"
+			if err != nil {
+				failSpan(refSpan, err)
+			}
+		}
+		refOutcomes[refOutcome]++
+		refSpan.SetAttributes(attribute.String("outcome", refOutcome))
+		refSpan.End()
+		refSpan, refOutcome = nil, ""
+	}
+	defer func() {
+		endRef()
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int64("refs_pull_created", refOutcomes["created"]),
+			attribute.Int64("refs_pull_updated", refOutcomes["updated"]),
+			attribute.Int64("refs_fall_through", refOutcomes["not_matched"]),
+			attribute.Int64("refs_rejected", refOutcomes["rejected_delete"]+refOutcomes["rejected_no_base"]+refOutcomes["rejected_no_topic"]+refOutcomes["rejected_same_commit"]+refOutcomes["rejected_needs_force"]),
+			attribute.Int64("refs_answered", int64(len(results))),
+		)
+		span.End()
+	}()
 
 	// some options are base64-encoded with "{base64}" prefix if they contain new lines
 	// other agit push options like "issue", "reviewer" and "cc" are not supported
@@ -89,7 +154,15 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 	userName := strings.ToLower(pusher.Name)
 
 	for i := range opts.OldCommitIDs {
+		endRef()
+		_, refSpan = tracer.Start(ctx, "agit_proc_receive.ref", trace.WithAttributes(
+			attribute.Int64("repo_id", repo.ID),
+			attribute.String("agit_ref_name", opts.RefFullNames[i].String()),
+			attribute.String("new_commit_sha", opts.NewCommitIDs[i]),
+			attribute.Bool("agit_force_push_requested", forcePush.Value()),
+		))
 		if opts.NewCommitIDs[i] == objectFormat.EmptyObjectID().String() {
+			refOutcome = "rejected_delete"
 			results = append(results, private.HookProcReceiveRefResult{
 				OriginalRef: opts.RefFullNames[i],
 				OldOID:      opts.OldCommitIDs[i],
@@ -100,6 +173,7 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 		}
 
 		if !opts.RefFullNames[i].IsFor() {
+			refOutcome = "not_matched"
 			results = append(results, private.HookProcReceiveRefResult{
 				IsNotMatched: true,
 				OriginalRef:  opts.RefFullNames[i],
@@ -113,6 +187,7 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 				return nil, fmt.Errorf("failed to get branch information. Error: %w", err)
 			}
 			// If branch does not exist, we can continue
+			refOutcome = "rejected_no_base"
 			results = append(results, private.HookProcReceiveRefResult{
 				OriginalRef: opts.RefFullNames[i],
 				OldOID:      opts.OldCommitIDs[i],
@@ -122,7 +197,9 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 			continue
 		}
 
+		refSpan.SetAttributes(attribute.String("agit_base_branch", baseBranchName), attribute.String("agit_topic_branch", util.IfZero(currentTopicBranch, topicBranch)))
 		if len(topicBranch) == 0 && len(currentTopicBranch) == 0 {
+			refOutcome = "rejected_no_topic"
 			results = append(results, private.HookProcReceiveRefResult{
 				OriginalRef: opts.RefFullNames[i],
 				OldOID:      opts.OldCommitIDs[i],
@@ -146,6 +223,7 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 			headBranch = currentTopicBranch
 		}
 
+		refSpan.SetAttributes(attribute.String("agit_head_branch", headBranch))
 		pr, err := issues_model.GetUnmergedPullRequest(ctx, repo.ID, repo.ID, headBranch, baseBranchName, issues_model.PullRequestFlowAGit)
 		if err != nil {
 			if !issues_model.IsErrPullRequestNotExist(err) {
@@ -198,6 +276,8 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 			}
 
 			log.Trace("Pull request created: %d/%d", repo.ID, prIssue.ID)
+			refOutcome = "created"
+			refSpan.SetAttributes(attribute.Int64("pull_id", pr.ID), attribute.Int64("pull_base_repo_id", pr.BaseRepoID), attribute.String("pull_head_branch_stored", pr.HeadBranch))
 
 			results = append(results, private.HookProcReceiveRefResult{
 				Ref:               pr.GetGitHeadRefName(),
@@ -213,6 +293,7 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 		}
 
 		// update exist pull request
+		refSpan.SetAttributes(attribute.Int64("pull_id", pr.ID), attribute.Int64("pull_base_repo_id", pr.BaseRepoID), attribute.String("pull_head_branch_stored", pr.HeadBranch))
 		if err := pr.LoadBaseRepo(ctx); err != nil {
 			return nil, fmt.Errorf("unable to load base repository for PR[%d] Error: %w", pr.ID, err)
 		}
@@ -222,7 +303,9 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 			return nil, fmt.Errorf("unable to get ref commit id in base repository for PR[%d] Error: %w", pr.ID, err)
 		}
 
+		refSpan.SetAttributes(attribute.String("old_commit_sha", oldCommitID))
 		if oldCommitID == opts.NewCommitIDs[i] {
+			refOutcome = "rejected_same_commit"
 			results = append(results, private.HookProcReceiveRefResult{
 				OriginalRef: opts.RefFullNames[i],
 				OldOID:      opts.OldCommitIDs[i],
@@ -237,7 +320,10 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 				AddDynamicArguments(oldCommitID, "^"+opts.NewCommitIDs[i]).WithRepo(repo).RunStdString(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("failed to detect force push: %w", err)
-			} else if len(output) > 0 {
+			}
+			refSpan.SetAttributes(attribute.Bool("agit_old_commits_dropped", len(output) > 0))
+			if len(output) > 0 {
+				refOutcome = "rejected_needs_force"
 				results = append(results, private.HookProcReceiveRefResult{
 					OriginalRef: opts.RefFullNames[i],
 					OldOID:      opts.OldCommitIDs[i],
@@ -255,27 +341,36 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 		if err = pull_service.UpdateRefForAgit(ctx, pr); err != nil {
 			return nil, fmt.Errorf("failed to update pull ref. Error: %w", err)
 		}
+		if headRef, refErr := gitRepo.GetRefCommitID(ctx, pr.GetGitHeadRefName()); refErr != nil {
+			failSpan(refSpan, refErr)
+		} else {
+			refSpan.SetAttributes(attribute.String("pull_head_ref_sha", headRef))
+		}
 
 		// Mark existing reviews as stale when PR content changes (same as regular GitHub flow)
 		if oldHeadCommitID != opts.NewCommitIDs[i] {
 			if err := issues_model.MarkReviewsAsStale(ctx, pr.IssueID); err != nil {
 				log.Error("MarkReviewsAsStale: %v", err)
+				failSpan(refSpan, err)
 			}
 
 			// Dismiss all approval reviews if protected branch rule item enabled
 			pb, err := git_model.GetFirstMatchProtectedBranchRule(ctx, pr.BaseRepoID, pr.BaseBranch)
 			if err != nil {
 				log.Error("GetFirstMatchProtectedBranchRule: %v", err)
+				failSpan(refSpan, err)
 			}
 			if pb != nil && pb.DismissStaleApprovals {
 				if err := pull_service.DismissApprovalReviews(ctx, pusher, pr); err != nil {
 					log.Error("DismissApprovalReviews: %v", err)
+					failSpan(refSpan, err)
 				}
 			}
 
 			// Mark reviews for the new commit as not stale
 			if err := issues_model.MarkReviewsAsNotStale(ctx, pr.IssueID, opts.NewCommitIDs[i]); err != nil {
 				log.Error("MarkReviewsAsNotStale: %v", err)
+				failSpan(refSpan, err)
 			}
 		}
 
@@ -289,10 +384,12 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 		comment, commentCreated, err := pull_service.CreatePushPullComment(ctx, pusher, pr, oldCommitID, opts.NewCommitIDs[i], isForcePush)
 		if err != nil {
 			log.Error("CreatePushPullComment: %v", err)
+			failSpan(refSpan, err)
 		} else if commentCreated {
 			notify_service.PullRequestPushCommits(ctx, pusher, pr, comment)
 		}
 		notify_service.PullRequestSynchronized(ctx, pusher, pr, oldCommitID, opts.NewCommitIDs[i])
+		refOutcome = "updated"
 
 		results = append(results, private.HookProcReceiveRefResult{
 			OldOID:            oldCommitID,
@@ -310,13 +407,30 @@ func ProcReceive(ctx context.Context, repo *repo_model.Repository, gitRepo *git.
 }
 
 // UserNameChanged handle user name change for agit flow pull
-func UserNameChanged(ctx context.Context, user *user_model.User, newName string) error {
+func UserNameChanged(ctx context.Context, user *user_model.User, newName string) (err error) {
+	newName = strings.ToLower(newName)
+	ctx, span := tracer.Start(ctx, "agit_head_branch_rename", trace.WithAttributes(
+		attribute.Int64("user_id", user.ID),
+	))
+	renamed := 0
+	defer func() {
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+			failSpan(span, err)
+		}
+		span.SetAttributes(
+			attribute.String("outcome", outcome),
+			attribute.Int("agit_pulls_renamed", renamed),
+			attribute.Int64("agit_pulls_new_prefix_after", countAgitPullsWithPrefix(ctx, user.ID, newName+"/")),
+		)
+		span.End()
+	}()
 	pulls, err := issues_model.GetAllUnmergedAgitPullRequestByPoster(ctx, user.ID)
 	if err != nil {
 		return err
 	}
-
-	newName = strings.ToLower(newName)
+	span.SetAttributes(attribute.Int("agit_pulls_found", len(pulls)))
 
 	for _, pull := range pulls {
 		pull.HeadBranch = strings.TrimPrefix(pull.HeadBranch, user.LowerName+"/")
@@ -324,6 +438,7 @@ func UserNameChanged(ctx context.Context, user *user_model.User, newName string)
 		if err = pull.UpdateCols(ctx, "head_branch"); err != nil {
 			return err
 		}
+		renamed++
 	}
 
 	return nil

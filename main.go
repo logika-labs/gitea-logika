@@ -47,6 +47,10 @@ var logikaLedger []byte
 func main() {
 	gitproxy.MaybeTunnel()
 	shutdownLogika := startLogika()
+	log.OsExiter = func(code int) {
+		shutdownLogika()
+		os.Exit(code)
+	}
 	cli.OsExiter = func(code int) {
 		log.GetManager().Close()
 		shutdownLogika()

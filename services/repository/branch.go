@@ -34,6 +34,9 @@ import (
 	notify_service "gitea.dev/services/notify"
 	release_service "gitea.dev/services/release"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"xorm.io/builder"
 )
 
@@ -290,7 +293,30 @@ func checkBranchName(ctx context.Context, gitRepo *git.Repository, name string) 
 // If so, it will sync all branches of the repository.
 // Otherwise, it will sync the branches that need to be updated.
 // It also initializes an empty repository and repairs a default branch missing in git.
-func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID int64, gitRepo *git.Repository, branchNames []string) error {
+func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID int64, gitRepo *git.Repository, branchNames []string) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_pushed_branches_sync", trace.WithAttributes(
+		attribute.Int64("actor_id", pusherID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int("branches_requested", len(branchNames)),
+	))
+	var inserted, updated, markedDeleted, unchanged, failed, missing int
+	fullSync := false
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("branches_inserted", inserted),
+			attribute.Int("branches_updated", updated),
+			attribute.Int("branches_marked_deleted", markedDeleted),
+			attribute.Int("branches_unchanged", unchanged),
+			attribute.Int("branches_failed", failed),
+			attribute.Int("branches_missing", missing),
+			attribute.Bool("full_sync", fullSync),
+			attribute.String("default_branch_after", repo.DefaultBranch),
+		)
+		if err != nil {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	// Some designs that make the code look strange but are made for performance optimization purposes:
 	// 1. Sync branches in a batch to reduce the number of DB queries.
 	// 2. Lazy load commit information since it may be not necessary.
@@ -311,6 +337,7 @@ func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID
 	defer releaser()
 
 	wasEmpty, oldDefaultBranch := repo.IsEmpty, repo.DefaultBranch
+	defer func() { span.SetAttributes(attribute.Bool("repo_was_empty", wasEmpty)) }()
 	err = db.WithTx(ctx, func(ctx context.Context) error {
 		if err := syncDefaultBranch(ctx, repo, gitRepo); err != nil {
 			return err
@@ -331,6 +358,7 @@ func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID
 				return err
 			}
 			if !hasAnyActiveBranch {
+				fullSync = true
 				if _, _, err = repo_module.SyncRepoBranchesWithRepo(ctx, repo, gitRepo, pusherID); err != nil {
 					return fmt.Errorf("repo_module.SyncRepoBranchesWithRepo %d failed: %v", repo.ID, err)
 				}
@@ -352,14 +380,23 @@ func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID
 				if existInDb && !branch.IsDeleted {
 					if err := git_model.MarkBranchAsDeleted(ctx, repo.ID, branchName, pusherID); err != nil {
 						log.Error("SyncBranchesToDB: mark branch %d:%s deleted: %v", repo.ID, branchName, err)
+						failed++
+						failSpan(span, err)
+					} else {
+						markedDeleted++
 					}
+				} else {
+					missing++
 				}
 				continue
 			} else if err != nil {
 				log.Error("SyncBranchesToDB: get commit id of %s: %v", branchName, err)
+				failed++
+				failSpan(span, err)
 				continue
 			}
 			if existInDb && branch.CommitID == commit.ID.String() && !branch.IsDeleted {
+				unchanged++
 				continue
 			}
 
@@ -367,6 +404,7 @@ func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID
 				if _, err := git_model.UpdateBranch(ctx, repo.ID, pusherID, branchName, commit); err != nil {
 					return fmt.Errorf("git_model.UpdateBranch %d:%s failed: %v", repo.ID, branchName, err)
 				}
+				updated++
 				continue
 			}
 
@@ -382,7 +420,10 @@ func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID
 		}
 
 		if len(newBranches) > 0 {
-			return db.Insert(ctx, newBranches)
+			if err := db.Insert(ctx, newBranches); err != nil {
+				return err
+			}
+			inserted = len(newBranches)
 		}
 		return nil
 	})
@@ -393,6 +434,7 @@ func SyncBranchesToDB(ctx context.Context, repo *repo_model.Repository, pusherID
 	if !wasEmpty && repo.DefaultBranch == oldDefaultBranch && slices.Contains(branchNames, repo.DefaultBranch) {
 		if err := git.SetDefaultBranch(ctx, repo, repo.DefaultBranch); err != nil {
 			log.Error("SyncBranchesToDB: set HEAD of %s: %v", repo.FullName(), err)
+			failSpan(span, err)
 		}
 	}
 	return nil
@@ -430,14 +472,41 @@ func findDefaultBranch(ctx context.Context, repo *repo_model.Repository, gitRepo
 
 // CreateNewBranchFromCommit creates a new repository branch
 func CreateNewBranchFromCommit(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, gitRepo *git.Repository, commitID, branchName string) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_create", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("branch_name", branchName),
+		attribute.String("source_commit_requested", commitID),
+		attribute.Bool("repo_is_archived", repo.IsArchived),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	err = repo.MustNotBeArchived()
 	if err != nil {
+		outcome = "refused_archived"
 		return err
 	}
 
 	// Check if branch name can be used
 	if err := checkBranchName(ctx, gitRepo, branchName); err != nil {
+		switch {
+		case git_model.IsErrBranchAlreadyExists(err):
+			outcome = "refused_name_exists"
+		case git_model.IsErrBranchNameConflict(err):
+			outcome = "refused_name_conflict"
+		case release_service.IsErrTagAlreadyExists(err):
+			outcome = "refused_tag_exists"
+		}
 		return err
+	}
+	if id, err := gitRepo.ConvertToGitID(ctx, commitID); err == nil {
+		span.SetAttributes(attribute.String("source_commit_sha", id.String()))
 	}
 
 	if err := git.PushManaged(ctx, repo, repo, git.PushOptions{
@@ -445,31 +514,63 @@ func CreateNewBranchFromCommit(ctx context.Context, doer *user_model.User, repo 
 		Env:    repo_module.PushingEnvironment(doer, repo),
 	}); err != nil {
 		if git.IsErrPushOutOfDate(err) || git.IsErrPushRejected(err) {
+			outcome = "refused_push_rejected"
 			return err
 		}
 		return fmt.Errorf("push: %w", err)
 	}
+	if after, err := gitRepo.GetBranchCommitID(ctx, branchName); err == nil {
+		span.SetAttributes(attribute.String("branch_commit_sha_after", after))
+	} else {
+		failSpan(span, err)
+	}
+	outcome = "done"
 	return nil
 }
 
 // RenameBranch rename a branch
-func RenameBranch(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, from, to string) (string, error) {
-	err := repo.MustNotBeArchived()
+func RenameBranch(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, from, to string) (msg string, err error) {
+	ctx, span := tracer.Start(ctx, "branch_rename", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("branch_from", from),
+		attribute.String("branch_to", to),
+		attribute.String("default_branch_before", repo.DefaultBranch),
+		attribute.Bool("repo_is_archived", repo.IsArchived),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
+	err = repo.MustNotBeArchived()
 	if err != nil {
+		outcome = "refused_archived"
 		return "", err
 	}
 
 	if from == to {
+		outcome = "refused_target_exists"
 		return "target_exist", nil
 	}
 
-	if exist, _ := git_model.IsBranchExist(ctx, repo.ID, to); exist {
+	exist, errExist := git_model.IsBranchExist(ctx, repo.ID, to)
+	if errExist != nil {
+		failSpan(span, errExist)
+	}
+	span.SetAttributes(attribute.Bool("branch_to_existed", exist))
+	if exist {
+		outcome = "refused_target_exists"
 		return "target_exist", nil
 	}
 
 	fromBranch, err := git_model.GetBranchExisting(ctx, repo.ID, from)
 	if err != nil {
 		if git_model.IsErrBranchNotExist(err) {
+			outcome = "refused_from_not_exist"
 			return "from_not_exist", nil
 		}
 		return "", err
@@ -479,9 +580,11 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, doer *user_m
 	if err != nil {
 		return "", err
 	}
+	span.SetAttributes(attribute.Bool("actor_is_repo_admin", perm.IsAdmin()))
 
 	isDefault := from == repo.DefaultBranch
 	if isDefault && !perm.IsAdmin() {
+		outcome = "refused_default_not_admin"
 		return "", repo_model.ErrUserDoesNotHaveAccessToRepo{
 			UserID:   doer.ID,
 			RepoName: repo.LowerName,
@@ -489,9 +592,13 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, doer *user_m
 	}
 
 	// If from == rule name, admins are allowed to modify them.
-	if protectedBranch, err := git_model.GetProtectedBranchRuleByName(ctx, repo.ID, from); err != nil {
+	protectedBranch, err := git_model.GetProtectedBranchRuleByName(ctx, repo.ID, from)
+	if err != nil {
 		return "", err
-	} else if protectedBranch != nil && !perm.IsAdmin() {
+	}
+	span.SetAttributes(attribute.Bool("branch_from_is_rule_name", protectedBranch != nil))
+	if protectedBranch != nil && !perm.IsAdmin() {
+		outcome = "refused_protected_not_admin"
 		return "", repo_model.ErrUserDoesNotHaveAccessToRepo{
 			UserID:   doer.ID,
 			RepoName: repo.LowerName,
@@ -503,8 +610,15 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, doer *user_m
 	if err != nil {
 		return "", err
 	}
-	if rule != nil && !rule.CanUserPush(ctx, doer, perm) {
-		return "", git_model.ErrBranchIsProtected
+	span.SetAttributes(attribute.Int64("branch_to_rule_id", 0))
+	if rule != nil {
+		span.SetAttributes(attribute.Int64("branch_to_rule_id", rule.ID))
+		canPush := rule.CanUserPush(ctx, doer, perm)
+		span.SetAttributes(attribute.Bool("actor_can_push_to_rule", canPush))
+		if !canPush {
+			outcome = "refused_target_protected"
+			return "", git_model.ErrBranchIsProtected
+		}
 	}
 
 	if err := git_model.RenameBranch(ctx, repo, from, to, func(ctx context.Context, isDefault bool) error {
@@ -522,6 +636,9 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, doer *user_m
 
 		return nil
 	}); err != nil {
+		if errors.Is(err, git_model.ErrBranchIsProtected) {
+			outcome = "refused_from_protected"
+		}
 		return "", err
 	}
 
@@ -532,22 +649,56 @@ func RenameBranch(ctx context.Context, repo *repo_model.Repository, doer *user_m
 	notify_service.DeleteRef(ctx, doer, repo, git.RefNameFromBranch(from))
 	notify_service.CreateRef(ctx, doer, repo, git.RefNameFromBranch(to), fromBranch.CommitID)
 
+	span.SetAttributes(
+		attribute.Int64("branch_from_active_after", countRows(ctx, "branch", "repo_id=? AND name=? AND is_deleted=?", repo.ID, from, false)),
+		attribute.Int64("branch_to_active_after", countRows(ctx, "branch", "repo_id=? AND name=? AND is_deleted=?", repo.ID, to, false)),
+		attribute.String("default_branch_after", readStrCol(ctx, "repository", "default_branch", repo.ID)),
+	)
+	outcome = "done"
 	return "", nil
 }
 
+func readStrCol(ctx context.Context, table, col string, id int64) string {
+	var v string
+	if _, err := db.GetEngine(ctx).Table(table).Where("id=?", id).Cols(col).Get(&v); err != nil {
+		failSpan(trace.SpanFromContext(ctx), err)
+	}
+	return v
+}
+
 // UpdateBranch moves a branch reference to the provided commit. permission check should be done before calling this function.
-func UpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, doer *user_model.User, branchName, newCommitID, expectedOldCommitID string, force bool) error {
+func UpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, doer *user_model.User, branchName, newCommitID, expectedOldCommitID string, force bool) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_update", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("branch_name", branchName),
+		attribute.Bool("force_requested", force),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	branch, err := git_model.GetBranchExisting(ctx, repo.ID, branchName)
 	if err != nil {
+		if git_model.IsErrBranchNotExist(err) {
+			outcome = "refused_not_exist"
+		}
 		return err
 	}
+	span.SetAttributes(attribute.String("old_commit_sha", branch.CommitID))
 
 	if expectedOldCommitID != "" {
 		expectedID, err := gitRepo.ConvertToGitID(ctx, expectedOldCommitID)
 		if err != nil {
 			return fmt.Errorf("ConvertToGitID(old): %w", err)
 		}
+		span.SetAttributes(attribute.String("expected_old_commit_sha", expectedID.String()))
 		if expectedID.String() != branch.CommitID {
+			outcome = "refused_stale"
 			return util.NewInvalidArgumentErrorf("branch commit does not match [expected: %s, given: %s]", expectedID.String(), branch.CommitID)
 		}
 	}
@@ -561,7 +712,9 @@ func UpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *git
 		return err
 	}
 
+	span.SetAttributes(attribute.String("new_commit_sha", newCommit.ID.String()))
 	if newCommit.ID.String() == branch.CommitID {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
@@ -569,7 +722,9 @@ func UpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *git
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("is_force_push", isForcePush))
 	if isForcePush && !force {
+		outcome = "refused_force_needed"
 		return util.NewInvalidArgumentErrorf("Force push %s need a confirm force parameter", branchName)
 	}
 
@@ -584,13 +739,27 @@ func UpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *git
 	}
 
 	// branch protection will be checked in the pre received hook, so that we don't need any check here
-	return git.PushManaged(ctx, repo, repo, pushOpts)
+	if err = git.PushManaged(ctx, repo, repo, pushOpts); err != nil {
+		if git.IsErrPushOutOfDate(err) || git.IsErrPushRejected(err) {
+			outcome = "refused_push_rejected"
+		}
+		return err
+	}
+	if after, err := gitRepo.GetBranchCommitID(ctx, branchName); err == nil {
+		span.SetAttributes(attribute.String("branch_commit_sha_after", after))
+	} else {
+		failSpan(span, err)
+	}
+	outcome = "done"
+	return nil
 }
 
 var ErrBranchIsDefault = util.ErrorWrap(util.ErrPermissionDenied, "branch is default or pull request target")
 
 func CanDeleteBranch(ctx context.Context, repo *repo_model.Repository, branchName string, doer *user_model.User) error {
+	span := trace.SpanFromContext(ctx)
 	unitPRConfig := repo.MustGetUnit(ctx, unit.TypePullRequests).PullRequestsConfig()
+	span.SetAttributes(attribute.String("default_branch", repo.DefaultBranch), attribute.String("default_target_branch", unitPRConfig.DefaultTargetBranch))
 	if branchName == repo.DefaultBranch || branchName == unitPRConfig.DefaultTargetBranch {
 		return ErrBranchIsDefault
 	}
@@ -599,6 +768,7 @@ func CanDeleteBranch(ctx context.Context, repo *repo_model.Repository, branchNam
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("actor_can_write_code", perm.CanWrite(unit.TypeCode)))
 	if !perm.CanWrite(unit.TypeCode) {
 		return util.NewPermissionDeniedErrorf("permission denied to access repo %d unit %s", repo.ID, unit.TypeCode.LogString())
 	}
@@ -607,6 +777,7 @@ func CanDeleteBranch(ctx context.Context, repo *repo_model.Repository, branchNam
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("branch_is_protected", isProtected))
 	if isProtected {
 		return git_model.ErrBranchIsProtected
 	}
@@ -644,13 +815,36 @@ func deleteBranchInternal(ctx context.Context, doer *user_model.User, repo *repo
 }
 
 // DeleteBranch delete branch
-func DeleteBranch(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, gitRepo *git.Repository, branchName string) error {
-	err := repo.MustNotBeArchived()
+func DeleteBranch(ctx context.Context, doer *user_model.User, repo *repo_model.Repository, gitRepo *git.Repository, branchName string) (err error) {
+	ctx, span := tracer.Start(ctx, "branch_delete", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("branch_name", branchName),
+		attribute.Bool("repo_is_archived", repo.IsArchived),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
+	err = repo.MustNotBeArchived()
 	if err != nil {
+		outcome = "refused_archived"
 		return err
 	}
 
 	if err := CanDeleteBranch(ctx, repo, branchName, doer); err != nil {
+		switch {
+		case errors.Is(err, ErrBranchIsDefault):
+			outcome = "refused_default"
+		case errors.Is(err, git_model.ErrBranchIsProtected):
+			outcome = "refused_protected"
+		case errors.Is(err, util.ErrPermissionDenied):
+			outcome = "refused_permission"
+		}
 		return err
 	}
 
@@ -668,17 +862,26 @@ func DeleteBranch(ctx context.Context, doer *user_model.User, repo *repo_model.R
 	}
 
 	if !branchExisted {
+		outcome = "refused_not_exist"
 		return git.ErrBranchNotExist{Name: branchName}
 	}
 
 	// Don't return error below this since the deletion has succeeded
 	if branchCommit != nil {
-		deleteBranchSuccessPostProcess(doer, repo, branchName, branchCommit)
+		span.SetAttributes(attribute.String("old_commit_sha", branchCommit.ID.String()))
+		if err := deleteBranchSuccessPostProcess(doer, repo, branchName, branchCommit); err != nil {
+			failSpan(span, err)
+		}
 	}
+	span.SetAttributes(
+		attribute.Bool("git_branch_exists_after", git.IsBranchExist(ctx, repo, branchName)),
+		attribute.Int64("branch_active_after", countRows(ctx, "branch", "repo_id=? AND name=? AND is_deleted=?", repo.ID, branchName, false)),
+	)
+	outcome = "done"
 	return nil
 }
 
-func deleteBranchSuccessPostProcess(doer *user_model.User, repo *repo_model.Repository, branchName string, branchCommit *git.Commit) {
+func deleteBranchSuccessPostProcess(doer *user_model.User, repo *repo_model.Repository, branchName string, branchCommit *git.Commit) error {
 	objectFormat := git.ObjectFormatFromName(repo.ObjectFormatName)
 	if err := PushUpdates(
 		&repo_module.PushUpdateOptions{
@@ -691,7 +894,9 @@ func deleteBranchSuccessPostProcess(doer *user_model.User, repo *repo_model.Repo
 			RepoName:     repo.Name,
 		}); err != nil {
 		log.Error("PushUpdateOptions: %v", err)
+		return err
 	}
+	return nil
 }
 
 type BranchSyncOptions struct {
@@ -703,10 +908,15 @@ var branchSyncQueue *queue.WorkerPoolQueue[*BranchSyncOptions]
 
 func handlerBranchSync(items ...*BranchSyncOptions) []*BranchSyncOptions {
 	for _, opts := range items {
-		_, err := repo_module.SyncRepoBranches(graceful.GetManager().ShutdownContext(), opts.RepoID, 0)
+		ctx, span := tracer.Start(graceful.GetManager().ShutdownContext(), "repo_branch_sync_job", trace.WithNewRoot(), trace.WithAttributes(attribute.Int64("repo_id", opts.RepoID)))
+		inGit, err := repo_module.SyncRepoBranches(ctx, opts.RepoID, 0)
 		if err != nil {
 			log.Error("syncRepoBranches [%d] failed: %v", opts.RepoID, err)
+			failSpan(span, err)
+		} else {
+			span.SetAttributes(attribute.Int64("branches_in_git", inGit), attribute.Int64("active_branches_after", countRows(ctx, "branch", "repo_id = ? AND is_deleted = ?", opts.RepoID, false)))
 		}
+		span.End()
 	}
 	return nil
 }
@@ -736,12 +946,32 @@ func AddAllRepoBranchesToSyncQueue(ctx context.Context) error {
 	return nil
 }
 
-func SetRepoDefaultBranch(ctx context.Context, repo *repo_model.Repository, newBranchName string) error {
+func SetRepoDefaultBranch(ctx context.Context, repo *repo_model.Repository, newBranchName string) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_default_branch_set", trace.WithAttributes(
+		attribute.Int64("repo_id", repo.ID),
+		attribute.String("default_branch_before", repo.DefaultBranch),
+		attribute.String("branch_name", newBranchName),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	if repo.DefaultBranch == newBranchName {
+		outcome = "skipped_unchanged"
 		return nil
 	}
 
-	if exist, _ := git_model.IsBranchExist(ctx, repo.ID, newBranchName); !exist {
+	exist, errExist := git_model.IsBranchExist(ctx, repo.ID, newBranchName)
+	if errExist != nil {
+		failSpan(span, errExist)
+	}
+	span.SetAttributes(attribute.Bool("branch_existed", exist))
+	if !exist {
+		outcome = "refused_not_exist"
 		return git_model.ErrBranchNotExist{
 			BranchName: newBranchName,
 		}
@@ -759,6 +989,9 @@ func SetRepoDefaultBranch(ctx context.Context, repo *repo_model.Repository, newB
 		return err
 	}
 
+	span.SetAttributes(attribute.String("default_branch_after", readStrCol(ctx, "repository", "default_branch", repo.ID)))
+	outcome = "done"
+
 	actions_service.SwitchSchedulesToDefaultBranch(ctx, repo, oldDefaultBranchName)
 
 	if !repo.IsEmpty {
@@ -766,12 +999,14 @@ func SetRepoDefaultBranch(ctx context.Context, repo *repo_model.Repository, newB
 			RepoID: repo.ID,
 		}); err != nil {
 			log.Error("AddRepoToLicenseUpdaterQueue: %v", err)
+			failSpan(span, err)
 		}
 	}
 
 	// clear divergence cache
 	if err := DelRepoDivergenceFromCache(ctx, repo.ID); err != nil {
 		log.Error("DelRepoDivergenceFromCache: %v", err)
+		failSpan(span, err)
 	}
 
 	notify_service.ChangeDefaultBranch(ctx, repo)
@@ -838,7 +1073,19 @@ func GetBranchDivergingInfo(ctx reqctx.RequestContext, baseRepo *repo_model.Repo
 	return info, nil
 }
 
-func DeleteBranchAfterMerge(ctx context.Context, doer *user_model.User, prID int64, outFullBranchName *string) error {
+func DeleteBranchAfterMerge(ctx context.Context, doer *user_model.User, prID int64, outFullBranchName *string) (err error) {
+	ctx, span := tracer.Start(ctx, "pull_head_branch_delete", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("pull_id", prID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		if err != nil && outcome == "failed" {
+			failSpan(span, err)
+		}
+		span.End()
+	}()
 	pr, err := issues_model.GetPullRequestByID(ctx, prID)
 	if err != nil {
 		return err
@@ -852,7 +1099,14 @@ func DeleteBranchAfterMerge(ctx context.Context, doer *user_model.User, prID int
 	if err := pr.LoadHeadRepo(ctx); err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.Int64("repo_id", pr.HeadRepoID),
+		attribute.Bool("pr_has_merged", pr.HasMerged),
+		attribute.Bool("issue_is_closed", pr.Issue.IsClosed),
+		attribute.Int("pr_flow", int(pr.Flow)),
+	)
 	if pr.HeadRepo == nil {
+		outcome = "refused_head_repo_gone"
 		// Forked repository has already been deleted
 		return util.ErrorWrapTranslatable(util.ErrNotExist, "repo.branch.deletion_failed", "(deleted-repo):"+pr.HeadBranch)
 	}
@@ -871,6 +1125,7 @@ func DeleteBranchAfterMerge(ctx context.Context, doer *user_model.User, prID int
 
 	// Don't clean up unmerged and unclosed PRs and agit PRs
 	if !pr.HasMerged && !pr.Issue.IsClosed && pr.Flow != issues_model.PullRequestFlowGithub {
+		outcome = "refused_open"
 		return errFailedToDelete(util.ErrUnprocessableContent)
 	}
 
@@ -879,12 +1134,15 @@ func DeleteBranchAfterMerge(ctx context.Context, doer *user_model.User, prID int
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Bool("unmerged_pulls_on_head", exist))
 	if exist {
+		outcome = "refused_other_pulls"
 		return errFailedToDelete(util.ErrUnprocessableContent)
 	}
 
 	if err := CanDeleteBranch(ctx, pr.HeadRepo, pr.HeadBranch, doer); err != nil {
 		if errors.Is(err, util.ErrPermissionDenied) {
+			outcome = "refused_permission"
 			return errFailedToDelete(err)
 		}
 		return err
@@ -913,21 +1171,26 @@ func DeleteBranchAfterMerge(ctx context.Context, doer *user_model.User, prID int
 		log.Error("GetBranchCommitID: %v", err)
 		return errFailedToDelete(err)
 	}
+	span.SetAttributes(attribute.String("pr_head_commit_sha", headCommitID), attribute.String("branch_commit_sha", branchCommitID))
 	if headCommitID != branchCommitID {
+		outcome = "refused_new_commits"
 		return util.ErrorWrapTranslatable(util.ErrUnprocessableContent, "repo.branch.delete_branch_has_new_commits", fullBranchName)
 	}
 
 	err = DeleteBranch(ctx, doer, pr.HeadRepo, gitHeadRepo, pr.HeadBranch)
 	if errors.Is(err, util.ErrPermissionDenied) || errors.Is(err, util.ErrNotExist) {
+		outcome = "refused_delete"
 		return errFailedToDelete(err)
 	}
 	if err != nil {
 		return err
 	}
+	outcome = "done"
 
 	// intentionally ignore the following error, since the branch has already been deleted successfully
 	if err := issues_model.AddDeletePRBranchComment(ctx, doer, pr.BaseRepo, pr.Issue.ID, pr.HeadBranch); err != nil {
 		log.Error("AddDeletePRBranchComment: %v", err)
+		failSpan(span, err)
 	}
 	return nil
 }

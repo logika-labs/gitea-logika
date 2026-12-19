@@ -14,10 +14,12 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // getWatchedRepos returns the repos that the user with the specified userID is watching
-func getWatchedRepos(ctx *context.APIContext, user *user_model.User, private bool) ([]*api.Repository, int64, error) {
+func getWatchedRepos(ctx *context.APIContext, user *user_model.User, private bool) (_ []*api.Repository, _ int64, err error) {
 	opts := &repo_model.WatchedReposOptions{
 		ListOptions:    utils.GetListOptions(ctx),
 		WatcherID:      user.ID,
@@ -35,6 +37,12 @@ func getWatchedRepos(ctx *context.APIContext, user *user_model.User, private boo
 	}
 
 	repos := make([]*api.Repository, len(watchedRepos))
+	defer func() {
+		if err == nil {
+			utils.LogCurrentAPIAttrs(ctx, append(listAttrs(ctx, user.ID, opts.PageSize, len(repos), total, 0, countPrivateRepos(repos)),
+				attribute.Bool("list_private_requested", private))...)
+		}
+	}()
 	for i, watched := range watchedRepos {
 		permission, err := access_model.GetIndividualUserRepoPermission(ctx, watched, user)
 		if err != nil {
@@ -71,6 +79,8 @@ func GetWatchedRepos(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepositoryList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.GetWatchedRepos"))
+	defer span.End()
 
 	private := ctx.ContextUser.ID == ctx.Doer.ID
 	repos, total, err := getWatchedRepos(ctx, ctx.ContextUser, private)
@@ -103,6 +113,8 @@ func GetMyWatchedRepos(ctx *context.APIContext) {
 	// responses:
 	//   "200":
 	//     "$ref": "#/responses/RepositoryList"
+	span := utils.StartAPISpan(ctx, "api_user_list", attribute.String("api_operation", "user.GetMyWatchedRepos"))
+	defer span.End()
 
 	repos, total, err := getWatchedRepos(ctx, ctx.Doer, true)
 	if err != nil {
@@ -136,6 +148,8 @@ func IsWatching(ctx *context.APIContext) {
 	//     "$ref": "#/responses/WatchInfo"
 	//   "404":
 	//     description: User is not watching this repo or repo do not exist
+	span := utils.StartAPISpan(ctx, "api_user_read", attribute.String("api_operation", "user.IsWatching"))
+	defer span.End()
 
 	if repo_model.IsWatchingRepo(ctx, ctx.Doer.ID, ctx.Repo.Repository.ID) {
 		ctx.JSON(http.StatusOK, api.WatchInfo{
@@ -174,6 +188,10 @@ func Watch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_watch")
+	defer span.End()
+	span.LogAPIAttrs(attribute.Bool("actor_blocked_by_owner", user_model.IsUserBlockedBy(ctx, ctx.Doer, ctx.Repo.Repository.OwnerID)))
+	defer logWatchState(ctx, span, true)
 
 	err := repo_model.WatchRepoAuto(ctx, ctx.Doer, ctx.Repo.Repository, true)
 	if err != nil {
@@ -215,6 +233,10 @@ func Unwatch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_user_unwatch")
+	defer span.End()
+	logWatchState(ctx, span, false)
+	defer logWatchState(ctx, span, true)
 
 	err := repo_model.WatchRepoAuto(ctx, ctx.Doer, ctx.Repo.Repository, false)
 	if err != nil {
@@ -227,4 +249,18 @@ func Unwatch(ctx *context.APIContext) {
 // subscriptionURL returns the URL of the subscription API endpoint of a repo
 func subscriptionURL(repo *repo_model.Repository) string {
 	return repo.APIURL() + "/subscription"
+}
+
+// logWatchState reads the actor's watch mode on the repository, before or after the change.
+func logWatchState(ctx *context.APIContext, span *utils.APISpan, after bool) {
+	watch, err := repo_model.GetWatch(ctx, ctx.Doer.ID, ctx.Repo.Repository.ID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	if after {
+		span.LogAPIAttrs(attribute.Int64("watch_mode_after", int64(watch.Mode)))
+	} else {
+		span.LogAPIAttrs(attribute.Int64("watch_mode_before", int64(watch.Mode)))
+	}
 }

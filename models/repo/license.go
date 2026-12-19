@@ -7,7 +7,11 @@ import (
 	"context"
 
 	"gitea.dev/models/db"
+	"gitea.dev/modules/container"
 	"gitea.dev/modules/timeutil"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func init() {
@@ -63,7 +67,33 @@ func GetUniqueRepoLicenses(ctx context.Context, repo *Repository) (RepoLicenseLi
 }
 
 // UpdateRepoLicenses updates the license statistics for repository
-func UpdateRepoLicenses(ctx context.Context, repo *Repository, commitID string, licenses []DetectedLicense) error {
+func startLicenseRowsWrite(ctx context.Context, op string, repoID int64) (context.Context, trace.Span) {
+	return tracer.Start(ctx, "repo_license_rows_write", trace.WithAttributes(
+		attribute.Int64("repo_id", repoID),
+		attribute.String("license_op", op),
+		attribute.Int64("license_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `repo_license` WHERE repo_id = ?", repoID)),
+	))
+}
+
+func endLicenseRowsWrite(ctx context.Context, span trace.Span, repoID int64, commitID, outcome string, err error) {
+	if err == nil {
+		span.SetAttributes(attribute.Int64("license_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_license` WHERE repo_id = ?", repoID)))
+		if commitID != "" {
+			span.SetAttributes(attribute.Int64("license_rows_stale_after", countSQL(ctx, "SELECT COUNT(*) FROM `repo_license` WHERE repo_id = ? AND commit_id <> ?", repoID, commitID)))
+		}
+	}
+	endSpan(span, outcome, err)
+}
+
+func UpdateRepoLicenses(ctx context.Context, repo *Repository, commitID string, licenses []DetectedLicense) (err error) {
+	ctx, span := startLicenseRowsWrite(ctx, "update", repo.ID)
+	distinct := make(container.Set[string], len(licenses))
+	for _, l := range licenses {
+		distinct.Add(l.SPDXID)
+	}
+	span.SetAttributes(attribute.String("commit_sha", commitID), attribute.Int("licenses_requested", len(licenses)), attribute.Int("licenses_requested_distinct", len(distinct)))
+	outcome := "failed"
+	defer func() { endLicenseRowsWrite(ctx, span, repo.ID, commitID, outcome, err) }()
 	oldLicenses, err := GetRepoLicenses(ctx, repo)
 	if err != nil {
 		return err
@@ -106,16 +136,21 @@ func UpdateRepoLicenses(ctx context.Context, repo *Repository, commitID string, 
 			return err
 		}
 	}
-
+	outcome = "done"
 	return nil
 }
 
 // CopyLicense Copy originalRepo license information to destRepo (use for forked repo)
-func CopyLicense(ctx context.Context, originalRepo, destRepo *Repository) error {
+func CopyLicense(ctx context.Context, originalRepo, destRepo *Repository) (err error) {
+	ctx, span := startLicenseRowsWrite(ctx, "copy", destRepo.ID)
+	span.SetAttributes(attribute.Int64("source_repo_id", originalRepo.ID))
+	outcome := "failed"
+	defer func() { endLicenseRowsWrite(ctx, span, destRepo.ID, "", outcome, err) }()
 	repoLicenses, err := GetRepoLicenses(ctx, originalRepo)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(attribute.Int("licenses_requested", len(repoLicenses)))
 	if len(repoLicenses) > 0 {
 		newRepoLicenses := make(RepoLicenseList, 0, len(repoLicenses))
 
@@ -128,16 +163,24 @@ func CopyLicense(ctx context.Context, originalRepo, destRepo *Repository) error 
 			}
 			newRepoLicenses = append(newRepoLicenses, newRepoLicense)
 		}
-		if err := db.Insert(ctx, &newRepoLicenses); err != nil {
+		if err = db.Insert(ctx, &newRepoLicenses); err != nil {
 			return err
 		}
 	}
+	outcome = "done"
 	return nil
 }
 
 // CleanRepoLicenses will remove all license record of the repo
-func CleanRepoLicenses(ctx context.Context, repo *Repository) error {
-	return db.DeleteBeans(ctx, &RepoLicense{
+func CleanRepoLicenses(ctx context.Context, repo *Repository) (err error) {
+	ctx, span := startLicenseRowsWrite(ctx, "clean", repo.ID)
+	outcome := "failed"
+	defer func() { endLicenseRowsWrite(ctx, span, repo.ID, "", outcome, err) }()
+	if err = db.DeleteBeans(ctx, &RepoLicense{
 		RepoID: repo.ID,
-	})
+	}); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }

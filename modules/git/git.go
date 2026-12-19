@@ -19,6 +19,7 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/tempdir"
+	"gitea.dev/modules/test"
 	"gitea.dev/modules/testlogger"
 
 	"github.com/hashicorp/go-version"
@@ -196,6 +197,11 @@ func RunGitTests(m interface{ Run() int }) {
 }
 
 func runGitTests(m interface{ Run() int }) int {
+	shutdownLogika, err := test.StartLogika()
+	if err != nil {
+		return testlogger.MainErrorf("unable to start logika: %v", err)
+	}
+	defer shutdownLogika()
 	_ = cache.Init()
 	gitHomePath, cleanup, err := tempdir.OsTempDir("gitea-test").MkdirTempRandom("git-home")
 	if err != nil {

@@ -6,6 +6,7 @@ package repository
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	issue_model "gitea.dev/models/issues"
 	access_model "gitea.dev/models/perm/access"
@@ -17,18 +18,50 @@ import (
 	"gitea.dev/modules/reqctx"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // MergeUpstream merges the base repository's default branch into the fork repository's current branch.
 func MergeUpstream(ctx reqctx.RequestContext, doer *user_model.User, repo *repo_model.Repository, branch string, ffOnly bool) (mergeStyle string, err error) {
+	spanCtx, span := tracer.Start(ctx, "repo_merge_upstream", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Int64("repo_id", repo.ID),
+		attribute.Int64("fork_parent_id", repo.ForkID),
+		attribute.String("branch_name", branch),
+		attribute.Bool("ff_only", ffOnly),
+	))
+	outcome := "failed"
+	defer func() {
+		switch {
+		case err == nil:
+			outcome = "done_" + strings.ReplaceAll(mergeStyle, "-", "_")
+		case outcome == "failed":
+			failSpan(span, err)
+		}
+		if after, errAfter := git.GetBranchCommitID(spanCtx, repo, branch); errAfter == nil {
+			span.SetAttributes(attribute.String("branch_sha_after", after))
+		}
+		span.SetAttributes(attribute.String("outcome", outcome))
+		span.End()
+	}()
+	if before, errBefore := git.GetBranchCommitID(spanCtx, repo, branch); errBefore == nil {
+		span.SetAttributes(attribute.String("branch_sha_before", before))
+	}
 	if err = repo.MustNotBeArchived(); err != nil {
+		outcome = "refused_archived"
 		return "", err
 	}
 
 	divergingInfo, err := GetUpstreamDivergingInfo(ctx, doer, repo, branch)
 	if err != nil {
+		if errors.Is(err, util.ErrPermissionDenied) {
+			outcome = "refused_no_base_access"
+		}
 		return "", err
 	}
+	span.SetAttributes(attribute.Bool("upstream_has_new_commits", divergingInfo.BaseBranchHasNewCommits), attribute.Int("head_commits_behind", divergingInfo.HeadBranchCommitsBehind))
 	if !divergingInfo.BaseBranchHasNewCommits {
 		return "up-to-date", nil
 	}
@@ -46,6 +79,7 @@ func MergeUpstream(ctx reqctx.RequestContext, doer *user_model.User, repo *repo_
 
 	// If ff_only is requested and fast-forward failed, return error
 	if ffOnly {
+		outcome = "refused_diverged"
 		return "", util.NewInvalidArgumentErrorf("fast-forward merge not possible: branch has diverged")
 	}
 

@@ -20,6 +20,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListForks list a repository's forks
@@ -53,8 +55,11 @@ func ListForks(ctx *context.APIContext) {
 	//     "$ref": "#/responses/RepositoryList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list", attribute.String("api_operation", "repo.ListForks"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
+	logListPage(ctx, span, listOptions)
 	forks, total, err := repo_service.FindForks(ctx, ctx.Repo.Repository, ctx.Doer, listOptions)
 	if err != nil {
 		ctx.APIErrorInternal(err)
@@ -69,6 +74,7 @@ func ListForks(ctx *context.APIContext) {
 		return
 	}
 
+	otherScope := 0
 	apiForks := make([]*api.Repository, len(forks))
 	for i, fork := range forks {
 		permission, err := access_model.GetDoerRepoPermission(ctx, fork, ctx.Doer)
@@ -76,8 +82,12 @@ func ListForks(ctx *context.APIContext) {
 			ctx.APIErrorInternal(err)
 			return
 		}
+		if fork.ForkID != ctx.Repo.Repository.ID || !fork.IsFork || !permission.HasAnyUnitAccessOrPublicAccess() {
+			otherScope++
+		}
 		apiForks[i] = convert.ToRepo(ctx, fork, permission)
 	}
+	logListResult(span, len(apiForks), total, otherScope)
 
 	ctx.SetLinkHeader(total, listOptions.PageSize)
 	ctx.SetTotalCountHeader(total)
@@ -87,14 +97,19 @@ func ListForks(ctx *context.APIContext) {
 func prepareDoerCreateRepoInOrg(ctx *context.APIContext, orgName string) *organization.Organization {
 	org, err := organization.GetOrgByName(ctx, orgName)
 	if errors.Is(err, util.ErrNotExist) {
+		utils.LogAPIDecision(ctx, "api_org_repo_create_check", "refused_org_not_found")
 		ctx.APIErrorNotFound()
 		return nil
 	} else if err != nil {
+		utils.LogAPIDecisionError(ctx, "api_org_repo_create_check", err)
 		ctx.APIErrorInternal(err)
 		return nil
 	}
 
+	attrs := []attribute.KeyValue{attribute.Int64("org_id", org.ID), attribute.String("org_visibility", org.Visibility.String()),
+		attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin)}
 	if !organization.HasOrgOrUserVisible(ctx, org.AsUser(), ctx.Doer) {
+		utils.LogAPIDecision(ctx, "api_org_repo_create_check", "refused_not_found", attrs...)
 		ctx.APIErrorNotFound()
 		return nil
 	}
@@ -102,14 +117,18 @@ func prepareDoerCreateRepoInOrg(ctx *context.APIContext, orgName string) *organi
 	if !ctx.Doer.IsAdmin {
 		canCreate, err := org.CanCreateOrgRepo(ctx, ctx.Doer.ID)
 		if err != nil {
+			utils.LogAPIDecisionError(ctx, "api_org_repo_create_check", err, attrs...)
 			ctx.APIErrorInternal(err)
 			return nil
 		}
+		attrs = append(attrs, attribute.Bool("can_create_org_repo", canCreate))
 		if !canCreate {
+			utils.LogAPIDecision(ctx, "api_org_repo_create_check", "refused_forbidden", attrs...)
 			ctx.APIError(http.StatusForbidden, "User is not allowed to create repositories in this organization.")
 			return nil
 		}
 	}
+	utils.LogAPIDecision(ctx, "api_org_repo_create_check", "allowed", attrs...)
 	return org
 }
 
@@ -146,6 +165,8 @@ func CreateFork(ctx *context.APIContext) {
 	//     description: The repository with the same name already exists.
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_fork")
+	defer span.End()
 
 	form := web.GetForm[*api.CreateForkOption](ctx)
 	forkOwner := ctx.Doer // user/org that will own the fork
@@ -159,6 +180,7 @@ func CreateFork(ctx *context.APIContext) {
 
 	repo := ctx.Repo.Repository
 	name := optional.FromPtr(form.Name).ValueOrDefault(repo.Name)
+	span.LogAPIAttrs(attribute.Int64("fork_owner_id_requested", forkOwner.ID))
 	fork, err := repo_service.ForkRepository(ctx, ctx.Doer, forkOwner, repo_service.ForkRepoOptions{
 		BaseRepo:    repo,
 		Name:        name,
@@ -168,6 +190,8 @@ func CreateFork(ctx *context.APIContext) {
 		ctx.APIErrorAuto(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("fork_repo_id", fork.ID), attribute.Int64("fork_owner_id_after", fork.OwnerID), attribute.Int64("fork_base_repo_id", fork.ForkID),
+		attribute.Bool("repo_private_before", repo.IsPrivate), attribute.Bool("repo_private_after", fork.IsPrivate))
 
 	// TODO change back to 201
 	ctx.JSON(http.StatusAccepted, convert.ToRepo(ctx, fork, access_model.Permission{AccessMode: perm.AccessModeOwner}))

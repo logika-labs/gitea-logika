@@ -12,6 +12,9 @@ import (
 	"gitea.dev/modules/gtprof"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type state uint8
@@ -69,7 +72,9 @@ func initManager(ctx context.Context) {
 func (g *Manager) RunWithCancel(rc RunCanceler) {
 	g.RunAtShutdown(context.Background(), rc.Cancel)
 	g.runningServerWaitGroup.Add(1)
+	g.runningServers.Add(1)
 	defer g.runningServerWaitGroup.Done()
+	defer g.runningServers.Add(-1)
 	rc.Run()
 }
 
@@ -78,7 +83,9 @@ func (g *Manager) RunWithCancel(rc RunCanceler) {
 // (Optionally the HammerContext may be obtained and waited for however, this should be avoided if possible.)
 func (g *Manager) RunWithShutdownContext(run func(context.Context)) {
 	g.runningServerWaitGroup.Add(1)
+	g.runningServers.Add(1)
 	defer g.runningServerWaitGroup.Done()
+	defer g.runningServers.Add(-1)
 	ctx := g.ShutdownContext()
 	pprof.SetGoroutineLabels(ctx) // We don't have a label to restore back to but I think this is fine
 	run(ctx)
@@ -121,12 +128,34 @@ func (g *Manager) RunAtShutdown(ctx context.Context, shutdown func()) {
 		})
 }
 
-func (g *Manager) doShutdown() {
+func (g *Manager) doShutdown(trigger string) {
 	if !g.setStateTransition(stateRunning, stateShuttingDown) {
 		g.DoImmediateHammer()
 		return
 	}
+	spanCtx, span := tracer.Start(context.Background(), "server_shutdown", trace.WithAttributes(
+		attribute.String("shutdown_trigger", trigger),
+		attribute.Int64("shutdown_hammer_ms", hammerMillis(setting.GracefulHammerTime)),
+		attribute.Int64("servers_running_at_shutdown", g.runningServers.Load()),
+	))
+	var endSpanOnce sync.Once
+	endSpan := func(outcome string) {
+		endSpanOnce.Do(func() {
+			if outcome == "cut_short" {
+				_, cut := tracer.Start(spanCtx, "server_shutdown.cut_short")
+				cut.End()
+			}
+			span.SetAttributes(attribute.Int64("servers_running_at_end", g.runningServers.Load()), attribute.String("outcome", outcome))
+			span.End()
+		})
+	}
+	go func() {
+		// the process exits once the manager context is done, which its parent context may do before the shutdown completes
+		<-g.managerCtx.Done()
+		endSpan("cut_short")
+	}()
 	g.lock.Lock()
+	g.shutdownSpanCtx = spanCtx
 	g.shutdownCtxCancel()
 	atShutdownCtx := pprof.WithLabels(g.hammerCtx, pprof.Labels(gtprof.LabelGracefulLifecycle, "post-shutdown"))
 	pprof.SetGoroutineLabels(atShutdownCtx)
@@ -136,28 +165,36 @@ func (g *Manager) doShutdown() {
 	g.lock.Unlock()
 
 	if setting.GracefulHammerTime >= 0 {
-		go g.doHammerTime(setting.GracefulHammerTime)
+		go g.doHammerTime(setting.GracefulHammerTime, "hammer_time_elapsed")
 	}
 	go func() {
 		g.runningServerWaitGroup.Wait()
 		// Mop up any remaining unclosed events.
-		g.doHammerTime(0)
+		g.doHammerTime(0, "servers_done")
 		<-time.After(1 * time.Second)
 		g.doTerminate()
 		g.terminateWaitGroup.Wait()
+		endSpan("completed")
 		g.lock.Lock()
 		g.managerCtxCancel()
 		g.lock.Unlock()
 	}()
 }
 
-func (g *Manager) doHammerTime(d time.Duration) {
+func (g *Manager) doHammerTime(d time.Duration, reason string) {
 	time.Sleep(d)
 	g.lock.Lock()
 	select {
 	case <-g.hammerCtx.Done():
 	default:
 		log.Warn("Setting Hammer condition")
+		if g.shutdownSpanCtx != nil {
+			_, span := tracer.Start(g.shutdownSpanCtx, "server_shutdown.hammered", trace.WithAttributes(
+				attribute.String("hammer_reason", reason),
+				attribute.Int64("servers_running_at_hammer", g.runningServers.Load()),
+			))
+			span.End()
+		}
 		g.hammerCtxCancel()
 		atHammerCtx := pprof.WithLabels(g.terminateCtx, pprof.Labels(gtprof.LabelGracefulLifecycle, "post-hammer"))
 		pprof.SetGoroutineLabels(atHammerCtx)
@@ -174,6 +211,10 @@ func (g *Manager) doTerminate() {
 	case <-g.terminateCtx.Done():
 	default:
 		log.Warn("Terminating")
+		_, span := tracer.Start(g.shutdownSpanCtx, "server_shutdown.terminated", trace.WithAttributes(
+			attribute.Int64("terminate_tasks", int64(len(g.toRunAtTerminate))),
+		))
+		span.End()
 		g.terminateCtxCancel()
 		atTerminateCtx := pprof.WithLabels(g.managerCtx, pprof.Labels(gtprof.LabelGracefulLifecycle, "post-terminate"))
 		pprof.SetGoroutineLabels(atTerminateCtx)
@@ -207,6 +248,7 @@ func (g *Manager) IsHammer() <-chan struct{} {
 // running server wait group. Users probably do not want to call this
 // and should use one of the RunWithShutdown* functions
 func (g *Manager) ServerDone() {
+	g.runningServers.Add(-1) // before Done, so the hammer after Wait never counts it
 	g.runningServerWaitGroup.Done()
 }
 

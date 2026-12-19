@@ -7,6 +7,7 @@ import (
 	"context"
 	"runtime/pprof"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gitea.dev/modules/gtprof"
@@ -48,6 +49,8 @@ type Manager struct {
 	createServerCond       sync.Cond
 	createdServer          int
 	shutdownRequested      chan struct{}
+	runningServers         atomic.Int64
+	shutdownSpanCtx        context.Context
 
 	toRunAtShutdown  []func()
 	toRunAtTerminate []func()
@@ -80,7 +83,7 @@ func (g *Manager) prepare(ctx context.Context) {
 // DoImmediateHammer causes an immediate hammer
 func (g *Manager) DoImmediateHammer() {
 	g.notify(statusMsg("Sending immediate hammer"))
-	g.doHammerTime(0 * time.Second)
+	g.doHammerTime(0*time.Second, "immediate")
 }
 
 // DoGracefulShutdown causes a graceful shutdown
@@ -99,7 +102,7 @@ func (g *Manager) DoGracefulShutdown() {
 	} else {
 		g.notify(statusMsg("Shutting down after fork"))
 	}
-	g.doShutdown()
+	g.doShutdown("requested")
 }
 
 // RegisterServer registers the running of a listening server, in the case of unix this means that the parent process can now die.
@@ -107,4 +110,5 @@ func (g *Manager) DoGracefulShutdown() {
 func (g *Manager) RegisterServer() {
 	KillParent()
 	g.runningServerWaitGroup.Add(1)
+	g.runningServers.Add(1)
 }

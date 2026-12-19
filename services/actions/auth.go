@@ -15,6 +15,8 @@ import (
 	"gitea.dev/modules/setting"
 
 	"github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type actionsClaims struct {
@@ -72,19 +74,36 @@ func CreateAuthorizationToken(taskID, runID, jobID int64) (string, error) {
 	return tokenString, nil
 }
 
-func ParseAuthorizationToken(req *http.Request) (int64, error) {
+func ParseAuthorizationToken(req *http.Request) (taskID int64, err error) {
 	h := req.Header.Get("Authorization")
+	_, span := tracer.Start(req.Context(), "actions_runtime_token_parse", trace.WithAttributes(
+		attribute.Int64("auth_header_length", int64(len(h))),
+	))
+	outcome := "refused_invalid_token"
+	defer func() {
+		if taskID > 0 {
+			span.SetAttributes(attribute.Int64("task_id", taskID))
+		}
+		finishSpan(span, nil, outcome) // an unusable token is the client's to fix
+	}()
 	if h == "" {
+		outcome = "none"
 		return 0, nil
 	}
 
 	parts := strings.SplitN(h, " ", 2)
 	if len(parts) != 2 {
-		log.Error("split token failed: %s", h)
+		log.Error("split token failed: Authorization header of %d bytes has no scheme", len(h))
+		outcome = "refused_malformed"
 		return 0, errors.New("split token failed")
 	}
+	span.SetAttributes(attribute.String("auth_scheme", parts[0]), attribute.Int64("token_length", int64(len(parts[1]))))
 
-	return TokenToTaskID(parts[1])
+	taskID, err = TokenToTaskID(parts[1])
+	if err == nil {
+		outcome = "accepted"
+	}
+	return taskID, err
 }
 
 // TokenToTaskID returns the TaskID associated with the provided JWT token

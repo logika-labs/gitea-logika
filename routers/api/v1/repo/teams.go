@@ -9,9 +9,12 @@ import (
 
 	"gitea.dev/models/organization"
 	access_model "gitea.dev/models/perm/access"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	repo_service "gitea.dev/services/repository"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListTeams list a repository's teams
@@ -37,6 +40,8 @@ func ListTeams(ctx *context.APIContext) {
 	//     "$ref": "#/responses/TeamList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.ListTeams"))
+	defer span.End()
 
 	if !ctx.Repo.Owner.IsOrganization() {
 		ctx.APIError(http.StatusMethodNotAllowed, "repo is not owned by an organization")
@@ -88,6 +93,8 @@ func IsTeam(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "405":
 	//     "$ref": "#/responses/error"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.IsTeam"))
+	defer span.End()
 
 	if !ctx.Repo.Owner.IsOrganization() {
 		ctx.APIError(http.StatusMethodNotAllowed, "repo is not owned by an organization")
@@ -146,6 +153,8 @@ func AddTeam(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_add_team")
+	defer span.End()
 
 	changeRepoTeam(ctx, true)
 }
@@ -184,12 +193,16 @@ func DeleteTeam(ctx *context.APIContext) {
 	//     "$ref": "#/responses/error"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_team")
+	defer span.End()
 
 	changeRepoTeam(ctx, false)
 }
 
 func changeRepoTeam(ctx *context.APIContext, add bool) {
+	span := utils.CurrentAPISpan(ctx)
 	if !canChangeOrgRepoTeam(ctx) {
+		span.Outcome("refused_cannot_manage_team")
 		return
 	}
 
@@ -199,15 +212,19 @@ func changeRepoTeam(ctx *context.APIContext, add bool) {
 	}
 
 	repoHasTeam := repo_service.HasRepository(ctx, team, ctx.Repo.Repository.ID)
+	span.LogAPIAttrs(attribute.Int64("team_id", team.ID), attribute.Int64("team_org_id", team.OrgID),
+		attribute.Bool("team_has_repo_before", repoHasTeam))
 	var err error
 	if add {
 		if repoHasTeam {
+			span.Outcome("refused_already_added")
 			ctx.APIError(http.StatusUnprocessableEntity, fmt.Sprintf("team '%s' is already added to repo", team.Name))
 			return
 		}
 		err = repo_service.TeamAddRepository(ctx, team, ctx.Repo.Repository)
 	} else {
 		if !repoHasTeam {
+			span.Outcome("refused_not_added")
 			ctx.APIError(http.StatusUnprocessableEntity, fmt.Sprintf("team '%s' was not added to repo", team.Name))
 			return
 		}
@@ -217,12 +234,19 @@ func changeRepoTeam(ctx *context.APIContext, add bool) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Bool("team_has_repo_after", organization.HasTeamRepo(ctx, team.OrgID, team.ID, ctx.Repo.Repository.ID)))
 
 	ctx.Status(http.StatusNoContent)
 }
 
 func canChangeOrgRepoTeam(ctx *context.APIContext) bool {
 	canChange := access_model.CanDoerManageOrgRepoCollaboratorTeam(ctx, ctx.Repo.Repository, &ctx.Repo.Permission)
+	ownerIsOrg := ctx.Repo.Owner.IsOrganization()
+	utils.CurrentAPISpan(ctx).LogAPIAttrs(attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)),
+		attribute.Bool("owner_is_org", ownerIsOrg))
+	if ownerIsOrg {
+		utils.CurrentAPISpan(ctx).LogAPIAttrs(attribute.Bool("org_repo_admin_change_team_access", ctx.Repo.Owner.RepoAdminChangeTeamAccess))
+	}
 	if !canChange {
 		ctx.APIError(http.StatusForbidden, "No permission to change organization repository's team")
 		return false

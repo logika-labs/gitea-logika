@@ -18,11 +18,14 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
 	repo_module "gitea.dev/modules/repository"
+	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
 	"gitea.dev/services/audit"
 	notify_service "gitea.dev/services/notify"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -56,10 +59,34 @@ type ForkRepoOptions struct {
 }
 
 // ForkRepository forks a repository
-func ForkRepository(ctx context.Context, doer, owner *user_model.User, opts ForkRepoOptions) (*repo_model.Repository, error) {
+func ForkRepository(ctx context.Context, doer, owner *user_model.User, opts ForkRepoOptions) (_ *repo_model.Repository, err error) {
+	ctx, span := tracer.Start(ctx, "repo_fork", trace.WithAttributes(
+		attribute.Int64("actor_id", doer.ID),
+		attribute.Bool("actor_is_admin", doer.IsAdmin),
+		attribute.Int64("owner_id", owner.ID),
+		attribute.Bool("owner_is_org", owner.IsOrganization()),
+		attribute.Int("owner_repo_limit", owner.MaxCreationLimit()),
+		attribute.Int64("owner_num_repos_before", readIntCol(ctx, "user", "num_repos", owner.ID)),
+		attribute.Bool("fork_limit_waived", setting.Repository.AllowForkWithoutMaximumLimit),
+		attribute.String("repo_name_requested", opts.Name),
+		attribute.Int64("fork_parent_id", opts.BaseRepo.ID),
+		attribute.Bool("fork_parent_is_private", opts.BaseRepo.IsPrivate),
+		attribute.Int64("fork_parent_num_forks_before", readIntCol(ctx, "repository", "num_forks", opts.BaseRepo.ID)),
+	))
+	var created *repo_model.Repository
+	defer func() {
+		if created != nil {
+			span.SetAttributes(
+				attribute.Int64("fork_parent_num_forks_after", readIntCol(ctx, "repository", "num_forks", opts.BaseRepo.ID)),
+				attribute.Int64("fork_id_after", readIntCol(ctx, "repository", "fork_id", created.ID)),
+			)
+		}
+		endRepoCreateSpan(ctx, span, doer, created, err)
+	}()
 	if err := opts.BaseRepo.LoadOwner(ctx); err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Bool("fork_parent_owner_is_private", opts.BaseRepo.Owner.Visibility == structs.VisibleTypePrivate))
 
 	if user_model.IsUserBlockedBy(ctx, doer, opts.BaseRepo.Owner.ID) {
 		return nil, user_model.ErrBlockedUser
@@ -119,6 +146,7 @@ func ForkRepository(ctx context.Context, doer, owner *user_model.User, opts Fork
 	if err != nil {
 		return nil, err
 	}
+	created = repo
 
 	// last - clean up if something goes wrong
 	// WARNING: Don't override all later err with local variables
@@ -189,10 +217,12 @@ func ForkRepository(ctx context.Context, doer, owner *user_model.User, opts Fork
 	// even if below operations failed, it could be ignored. And they will be retried
 	if err = repo_module.UpdateRepoSize(ctx, repo); err != nil {
 		log.Error("Failed to update size for repository: %v", err)
+		failSpan(span, err)
 		err = nil
 	}
 	if err = repo_model.CopyLanguageStat(ctx, opts.BaseRepo, repo); err != nil {
 		log.Error("Copy language stat from oldRepo failed: %v", err)
+		failSpan(span, err)
 		err = nil
 	}
 	if err = repo_model.CopyLicense(ctx, opts.BaseRepo, repo); err != nil {
@@ -211,16 +241,32 @@ func ForkRepository(ctx context.Context, doer, owner *user_model.User, opts Fork
 }
 
 // ConvertForkToNormalRepository convert the provided repo from a forked repo to normal repo
-func ConvertForkToNormalRepository(ctx context.Context, repo *repo_model.Repository) error {
+func ConvertForkToNormalRepository(ctx context.Context, repo *repo_model.Repository) (err error) {
+	ctx, span := tracer.Start(ctx, "repo_fork_convert", trace.WithAttributes(attribute.Int64("repo_id", repo.ID)))
+	parentID := int64(0)
+	defer func() {
+		if err != nil {
+			failSpan(span, err)
+		} else {
+			span.SetAttributes(attribute.Bool("repo_is_fork_after", readBoolCol(ctx, "repository", "is_fork", repo.ID)))
+			if parentID > 0 {
+				span.SetAttributes(attribute.Int64("fork_parent_num_forks_after", readIntCol(ctx, "repository", "num_forks", parentID)))
+			}
+		}
+		span.End()
+	}()
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
 		repo, err := repo_model.GetRepositoryByID(ctx, repo.ID)
 		if err != nil {
 			return err
 		}
 
+		span.SetAttributes(attribute.Bool("repo_is_fork_before", repo.IsFork), attribute.Int64("fork_parent_id", repo.ForkID))
 		if !repo.IsFork {
 			return nil
 		}
+		parentID = repo.ForkID
+		span.SetAttributes(attribute.Int64("fork_parent_num_forks_before", readIntCol(ctx, "repository", "num_forks", parentID)))
 
 		if err := repo_model.DecrementRepoForkNum(ctx, repo.ForkID); err != nil {
 			log.Error("Unable to decrement repo fork num for old root repo %d of repository %-v whilst converting from fork. Error: %v", repo.ForkID, repo, err)

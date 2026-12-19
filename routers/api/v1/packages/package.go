@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"gitea.dev/models/db"
 	"gitea.dev/models/packages"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/optional"
@@ -16,6 +17,8 @@ import (
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	packages_service "gitea.dev/services/packages"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListPackages gets all packages of an owner
@@ -53,10 +56,12 @@ func ListPackages(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PackageList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "packages.ListPackages"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
-	apiPackages, count, err := searchPackages(ctx, &packages.PackageSearchOptions{
+	apiPackages, repoShown, count, err := searchPackages(ctx, &packages.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages.Type(ctx.FormTrim("type")),
 		Name:       packages.SearchValue{Value: ctx.FormTrim("q")},
@@ -67,6 +72,7 @@ func ListPackages(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logPackagesListed(ctx, "packages.ListPackages", listOptions, apiPackages, count, ctx.FormTrim("type"), "", repoShown...)
 
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
@@ -106,6 +112,8 @@ func GetPackage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Package"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "packages.GetPackage"))
+	defer span.End()
 
 	apiPackage, err := convert.ToPackage(ctx, ctx.Package.Descriptor, ctx.Doer)
 	if err != nil {
@@ -142,12 +150,17 @@ func DeletePackage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_packages_delete_package")
+	defer span.End()
 
-	err := packages_service.RemovePackage(ctx, ctx.Doer, ctx.Package.Descriptor.Package)
+	pkg := ctx.Package.Descriptor.Package
+	span.LogAPIAttrs(attribute.Int64("owner_id", ctx.Package.Owner.ID), attribute.Int64("package_id", pkg.ID), attribute.Int64("package_owner_id", pkg.OwnerID))
+	err := packages_service.RemovePackage(ctx, ctx.Doer, pkg)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logPackageGone(ctx, span, pkg.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -182,11 +195,21 @@ func DeletePackageVersion(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_packages_delete_package_version")
+	defer span.End()
 
-	err := packages_service.RemovePackageVersion(ctx, ctx.Doer, ctx.Package.Descriptor.Version)
+	pv := ctx.Package.Descriptor.Version
+	span.LogAPIAttrs(attribute.Int64("owner_id", ctx.Package.Owner.ID), attribute.Int64("package_version_id", pv.ID),
+		attribute.Int64("package_owner_id", ctx.Package.Descriptor.Package.OwnerID))
+	err := packages_service.RemovePackageVersion(ctx, ctx.Doer, pv)
 	if err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if _, err := packages.GetVersionByID(ctx, pv.ID); err != nil && !errors.Is(err, util.ErrNotExist) {
+		span.Fail(err)
+	} else {
+		span.LogAPIAttrs(attribute.Bool("package_version_exists_after", err == nil))
 	}
 	ctx.Status(http.StatusNoContent)
 }
@@ -224,6 +247,8 @@ func ListPackageFiles(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PackageFileList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "packages.ListPackageFiles"))
+	defer span.End()
 
 	apiPackageFiles := make([]*api.PackageFile, 0, len(ctx.Package.Descriptor.Files))
 	for _, pfd := range ctx.Package.Descriptor.Files {
@@ -269,10 +294,12 @@ func ListPackageVersions(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PackageList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "packages.ListPackageVersions"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
-	apiPackages, count, err := searchPackages(ctx, &packages.PackageSearchOptions{
+	apiPackages, repoShown, count, err := searchPackages(ctx, &packages.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
 		Type:       packages.Type(ctx.PathParam("type")),
 		Name:       packages.SearchValue{Value: ctx.PathParam("name"), ExactMatch: true},
@@ -283,6 +310,7 @@ func ListPackageVersions(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logPackagesListed(ctx, "packages.ListPackageVersions", listOptions, apiPackages, count, ctx.PathParam("type"), ctx.PathParam("name"), repoShown...)
 
 	ctx.SetLinkHeader(count, listOptions.PageSize)
 	ctx.SetTotalCountHeader(count)
@@ -317,6 +345,8 @@ func GetLatestPackageVersion(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Package"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "packages.GetLatestPackageVersion"))
+	defer span.End()
 
 	pvs, _, err := packages.SearchLatestVersions(ctx, &packages.PackageSearchOptions{
 		OwnerID:    ctx.Package.Owner.ID,
@@ -379,6 +409,8 @@ func LinkPackage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_packages_link_package")
+	defer span.End()
 
 	pkg, err := packages.GetPackageByName(ctx, ctx.ContextUser.ID, packages.Type(ctx.PathParam("type")), ctx.PathParam("name"))
 	if err != nil {
@@ -390,6 +422,7 @@ func LinkPackage(ctx *context.APIContext) {
 		return
 	}
 
+	span.LogAPIAttrs(attribute.Int64("package_id", pkg.ID), attribute.Int64("package_owner_id", pkg.OwnerID), attribute.Int64("package_repo_id_before", pkg.RepoID))
 	repo, err := repo_model.GetRepositoryByName(ctx, ctx.ContextUser.ID, ctx.PathParam("repo_name"))
 	if err != nil {
 		if errors.Is(err, util.ErrNotExist) {
@@ -399,6 +432,7 @@ func LinkPackage(ctx *context.APIContext) {
 		}
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("repo_id", repo.ID), attribute.Int64("repo_owner_id", repo.OwnerID))
 
 	err = packages_service.LinkToRepository(ctx, pkg, repo, ctx.Doer)
 	if err != nil {
@@ -412,6 +446,7 @@ func LinkPackage(ctx *context.APIContext) {
 		}
 		return
 	}
+	logPackageRepoAfter(ctx, span, pkg.ID)
 	ctx.Status(http.StatusCreated)
 }
 
@@ -441,6 +476,8 @@ func UnlinkPackage(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_packages_unlink_package")
+	defer span.End()
 
 	pkg, err := packages.GetPackageByName(ctx, ctx.ContextUser.ID, packages.Type(ctx.PathParam("type")), ctx.PathParam("name"))
 	if err != nil {
@@ -452,6 +489,7 @@ func UnlinkPackage(ctx *context.APIContext) {
 		return
 	}
 
+	span.LogAPIAttrs(attribute.Int64("package_id", pkg.ID), attribute.Int64("package_owner_id", pkg.OwnerID), attribute.Int64("package_repo_id_before", pkg.RepoID))
 	err = packages_service.UnlinkFromRepository(ctx, pkg, ctx.Doer)
 	if err != nil {
 		switch {
@@ -464,28 +502,87 @@ func UnlinkPackage(ctx *context.APIContext) {
 		}
 		return
 	}
+	logPackageRepoAfter(ctx, span, pkg.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
-func searchPackages(ctx *context.APIContext, opts *packages.PackageSearchOptions) ([]*api.Package, int64, error) {
+func searchPackages(ctx *context.APIContext, opts *packages.PackageSearchOptions) ([]*api.Package, []attribute.KeyValue, int64, error) {
 	pvs, count, err := packages.SearchVersions(ctx, opts)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 
 	pds, err := packages.GetPackageDescriptors(ctx, pvs)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 
 	apiPackages := make([]*api.Package, 0, len(pds))
+	var linked, shown, hiddenPublic, shownPrivateAnon int64
 	for _, pd := range pds {
 		apiPackage, err := convert.ToPackage(ctx, pd, ctx.Doer)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		apiPackages = append(apiPackages, apiPackage)
+		if pd.Repository == nil {
+			continue
+		}
+		linked++
+		if apiPackage.Repository != nil {
+			shown++
+			if ctx.Doer == nil && pd.Repository.IsPrivate {
+				shownPrivateAnon++
+			}
+		} else if ctx.Doer != nil && !ctx.Doer.IsRestricted && !pd.Repository.IsPrivate && pd.Owner.Visibility.IsPublic() {
+			hiddenPublic++
+		}
 	}
 
-	return apiPackages, count, nil
+	return apiPackages, []attribute.KeyValue{
+		attribute.Int64("listed_repo_linked", linked), attribute.Int64("listed_repo_shown", shown),
+		attribute.Int64("listed_repo_hidden_public", hiddenPublic), attribute.Int64("listed_repo_shown_private_anonymous", shownPrivateAnon),
+	}, count, nil
+}
+
+// logPackagesListed logs a package list beside the listed packages of another owner, or of another type or name than asked.
+func logPackagesListed(ctx *context.APIContext, operation string, listOptions db.ListOptions, list []*api.Package, total int64, typ, name string, attrs ...attribute.KeyValue) {
+	foreign, outside := 0, 0
+	for _, p := range list {
+		if p.Owner == nil || p.Owner.ID != ctx.Package.Owner.ID {
+			foreign++
+		}
+		if (typ != "" && p.Type != typ) || (name != "" && p.Name != name) {
+			outside++
+		}
+	}
+	attrs = append(attrs, attribute.Int64("owner_id", ctx.Package.Owner.ID),
+		attribute.String("package_type_filter", typ), attribute.Int64("list_keyword_length", int64(len(ctx.FormTrim("q")))),
+		attribute.Int64("listed_foreign", int64(foreign)), attribute.Int64("listed_outside_filter", int64(outside)))
+	utils.LogListed(ctx, operation, listOptions, len(list), total, attrs...)
+}
+
+// logPackageGone counts, apart from the removal, the package and the versions still pointing at it.
+func logPackageGone(ctx *context.APIContext, span *utils.APISpan, packageID int64) {
+	exists, err := db.GetEngine(ctx).ID(packageID).Exist(new(packages.Package))
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	versions, err := db.GetEngine(ctx).Where("package_id = ?", packageID).Count(new(packages.PackageVersion))
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Bool("package_exists_after", exists), attribute.Int64("package_versions_remaining", versions))
+}
+
+// logPackageRepoAfter logs the repository the package is linked to as stored after the change.
+func logPackageRepoAfter(ctx *context.APIContext, span *utils.APISpan, packageID int64) {
+	stored, err := packages.GetPackageByID(ctx, packageID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("package_repo_id_after", stored.RepoID))
 }

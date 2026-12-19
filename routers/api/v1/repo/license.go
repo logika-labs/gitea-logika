@@ -8,7 +8,10 @@ import (
 
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/modules/log"
+	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetLicenses returns licenses
@@ -34,6 +37,8 @@ func GetLicenses(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "200":
 	//     "$ref": "#/responses/LicensesList"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetLicenses"))
+	defer span.End()
 
 	licenses, err := repo_model.GetRepoLicenses(ctx, ctx.Repo.Repository)
 	if err != nil {

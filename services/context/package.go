@@ -15,6 +15,9 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/templates"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Package contains owner, access mode and optional the package descriptor
@@ -56,11 +59,30 @@ func PackageAssignmentAPI() func(ctx *APIContext) {
 
 func packageAssignment(ctx *packageAssignmentCtx, errCb func(int, string)) *Package {
 	pkgOwner := ctx.ContextUser
+	attrs := actorAttrs(ctx.Doer)
+	if ctx.Doer != nil {
+		attrs = append(attrs, attribute.Bool("actor_is_active", ctx.Doer.IsActive), attribute.Bool("actor_prohibit_login", ctx.Doer.ProhibitLogin))
+	}
+	_, span := tracer.Start(ctx.Base, "package_assignment", trace.WithAttributes(append(attrs,
+		attribute.Int64("owner_id", pkgOwner.ID),
+		attribute.Bool("owner_is_org", pkgOwner.IsOrganization()),
+		attribute.String("owner_visibility", pkgOwner.Visibility.String()),
+		attribute.Bool("require_signin_view_strict", setting.Service.RequireSignInViewStrict),
+	)...))
+	outcome := "assigned"
+	defer func() {
+		if ctx.Written() && outcome == "assigned" {
+			outcome = "responded"
+		}
+		endSpanByStatus(span, ctx.Base, outcome)
+	}()
 	accessMode, err := determineAccessMode(ctx.Base, pkgOwner, ctx.Doer)
 	if err != nil {
 		errCb(http.StatusInternalServerError, fmt.Sprintf("determineAccessMode: %v", err))
+		span.RecordError(err)
 		return nil
 	}
+	span.SetAttributes(attribute.Int64("actor_package_access_mode", int64(accessMode)))
 
 	pkg := &Package{
 		Owner:      pkgOwner,
@@ -77,6 +99,7 @@ func packageAssignment(ctx *packageAssignmentCtx, errCb func(int, string)) *Pack
 		pv, err := packages_model.GetVersionByNameAndVersion(ctx, pkg.Owner.ID, packages_model.Type(packageType), name, version)
 		if err != nil {
 			if errors.Is(err, packages_model.ErrPackageNotExist) {
+				outcome = "not_found_version"
 				errCb(http.StatusNotFound, fmt.Sprintf("GetVersionByNameAndVersion: %v", err))
 			} else {
 				errCb(http.StatusInternalServerError, fmt.Sprintf("GetVersionByNameAndVersion: %v", err))
@@ -93,6 +116,7 @@ func packageAssignment(ctx *packageAssignmentCtx, errCb func(int, string)) *Pack
 		p, err := packages_model.GetPackageByName(ctx, pkg.Owner.ID, packages_model.Type(packageType), name)
 		if err != nil {
 			if errors.Is(err, packages_model.ErrPackageNotExist) {
+				outcome = "not_found_package"
 				errCb(http.StatusNotFound, fmt.Sprintf("GetPackageByName: %v", err))
 			} else {
 				errCb(http.StatusInternalServerError, fmt.Sprintf("GetPackageByName: %v", err))

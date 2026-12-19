@@ -7,15 +7,23 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"io"
 	"strconv"
 	"strings"
 
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/alpine")
 
 var (
 	ErrMissingPKGINFOFile  = util.NewInvalidArgumentErrorf("PKGINFO file is missing")
@@ -73,8 +81,21 @@ type FileMetadata struct {
 	ProviderPriority int64    `json:"provider_priority,omitempty"`
 }
 
-// ParsePackage parses the Alpine package file
-func ParsePackage(r io.Reader) (*Package, error) {
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.Reader) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "alpine")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r)
+}
+
+// doParsePackage parses the Alpine package file
+func doParsePackage(r io.Reader) (*Package, error) {
 	// Alpine packages are concated .tar.gz streams. Usually the first stream contains the package metadata.
 
 	br := bufio.NewReader(r) // needed for gzip Multistream

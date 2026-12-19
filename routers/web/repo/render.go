@@ -8,14 +8,19 @@ import (
 	"path"
 
 	"gitea.dev/models/renderhelper"
+	"gitea.dev/models/unit"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/markup"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 )
 
 // RenderFile renders a file by repos path
 func RenderFile(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "render", unit.TypeCode)
+	defer span.End()
+
 	var blob *git.Blob
 	var err error
 	if ctx.Repo.TreePath != "" {

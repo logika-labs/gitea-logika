@@ -13,6 +13,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -85,15 +87,59 @@ func UpdatePushMirror(ctx context.Context, m *PushMirror) error {
 }
 
 // UpdatePushMirrorInterval updates the push-mirror
-func UpdatePushMirrorInterval(ctx context.Context, m *PushMirror) error {
-	_, err := db.GetEngine(ctx).ID(m.ID).Cols("interval").Update(m)
-	return err
+func UpdatePushMirrorInterval(ctx context.Context, m *PushMirror) (err error) {
+	ctx, span := tracer.Start(ctx, "push_mirror_interval_update", trace.WithAttributes(
+		attribute.Int64("push_mirror_id", m.ID),
+		attribute.Int64("repo_id", m.RepoID),
+		attribute.Int64("mirror_interval_seconds_requested", int64(m.Interval.Seconds())),
+	))
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("push_mirror_rows_for_id_after", countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror` WHERE id = ? AND repo_id = ?", m.ID, m.RepoID)),
+				attribute.Int64("mirror_interval_seconds_after", countSQL(ctx, "SELECT `interval` FROM `push_mirror` WHERE id = ?", m.ID)/int64(time.Second)),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
+	if _, err = db.GetEngine(ctx).ID(m.ID).Cols("interval").Update(m); err != nil {
+		return err
+	}
+	outcome = "done"
+	return nil
 }
 
-func DeletePushMirrors(ctx context.Context, opts PushMirrorOptions) error {
+func DeletePushMirrors(ctx context.Context, opts PushMirrorOptions) (err error) {
+	ctx, span := tracer.Start(ctx, "push_mirror_delete", trace.WithAttributes(
+		attribute.Int64("repo_id", opts.RepoID),
+		attribute.Int64("push_mirror_id", opts.ID),
+		attribute.Bool("push_mirror_remote_name_given", opts.RemoteName != ""),
+		attribute.Int64("push_mirror_repo_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror` WHERE repo_id = ?", opts.RepoID)),
+		attribute.Int64("push_mirror_rows_total_before", countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror`")),
+	))
+	if opts.ID > 0 {
+		span.SetAttributes(attribute.Int64("push_mirror_id_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror` WHERE id = ? AND repo_id = ?", opts.ID, opts.RepoID)))
+	}
+	if opts.RemoteName != "" {
+		span.SetAttributes(attribute.Int64("push_mirror_name_rows_before", countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror` WHERE remote_name = ? AND repo_id = ?", opts.RemoteName, opts.RepoID)))
+	}
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("push_mirror_repo_rows_after", countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror` WHERE repo_id = ?", opts.RepoID)),
+				attribute.Int64("push_mirror_rows_total_after", countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror`")),
+			)
+		}
+		endSpan(span, outcome, err)
+	}()
 	if opts.RepoID > 0 {
-		_, err := db.Delete[PushMirror](ctx, opts)
-		return err
+		if _, err = db.Delete[PushMirror](ctx, opts); err != nil {
+			return err
+		}
+		outcome = "done"
+		return nil
 	}
 	return util.NewInvalidArgumentErrorf("repoID required and must be set")
 }
@@ -145,7 +191,12 @@ func GetPushMirrorsSyncedOnCommit(ctx context.Context, repoID int64) ([]*PushMir
 }
 
 // PushMirrorsIterate iterates all push-mirror repositories.
-func PushMirrorsIterate(ctx context.Context, limit int, f func(idx int, bean any) error) error {
+func PushMirrorsIterate(ctx context.Context, limit int, f func(idx int, bean any) error) (err error) {
+	due := countSQL(ctx, "SELECT COUNT(*) FROM `push_mirror` INNER JOIN `repository` ON `repository`.id = `push_mirror`.repo_id WHERE `push_mirror`.`interval` <> 0 AND `repository`.is_archived = ? AND `push_mirror`.last_update + (`push_mirror`.`interval` / ?) <= ?",
+		false, time.Second, time.Now().Unix())
+	ctx, span := startMirrorDueScan(ctx, "push", limit, due)
+	iterated := 0
+	defer func() { endMirrorDueScan(span, iterated, err) }()
 	sess := db.GetEngine(ctx).
 		Table("push_mirror").
 		Join("INNER", "`repository`", "`repository`.id = `push_mirror`.repo_id").
@@ -156,5 +207,8 @@ func PushMirrorsIterate(ctx context.Context, limit int, f func(idx int, bean any
 	if limit > 0 {
 		sess = sess.Limit(limit)
 	}
-	return sess.Iterate(new(PushMirror), f)
+	return sess.Iterate(new(PushMirror), func(idx int, bean any) error {
+		iterated++
+		return f(idx, bean)
+	})
 }

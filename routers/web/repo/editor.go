@@ -22,10 +22,13 @@ import (
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
+	"gitea.dev/routers/web/repo/repotrace"
 	"gitea.dev/services/context"
 	"gitea.dev/services/context/upload"
 	"gitea.dev/services/forms"
 	files_service "gitea.dev/services/repository/files"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -113,7 +116,9 @@ func (f *preparedEditorCommitForm[T]) GetCommitMessage(defaultCommitMessage stri
 
 func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *context.Context) *preparedEditorCommitForm[T] {
 	form := web.GetForm[T](ctx)
+	span := repotrace.CurrentRepoHandler(ctx)
 	if ctx.HasError() {
+		span.Refuse("invalid_form")
 		ctx.JSONError(ctx.GetErrMsg())
 		return nil
 	}
@@ -126,8 +131,10 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 		ctx.ServerError("PrepareCommitFormOptions", err)
 		return nil
 	}
+	span.Span.SetAttributes(attribute.Bool("editor_need_fork", commitFormOptions.NeedFork))
 	if commitFormOptions.NeedFork {
 		// It shouldn't happen, because we should have done the checks in the "GET" request. But just in case.
+		span.Refuse("need_fork")
 		ctx.JSONError(ctx.Locale.TrString("error.not_found"))
 		return nil
 	}
@@ -135,17 +142,27 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 	// check commit behavior
 	fromBaseBranch := ctx.FormString("from_base_branch")
 	if fromBaseBranch != "" && ctx.Repo.Repository.BaseRepo == nil {
+		span.Refuse("not_a_fork")
 		ctx.NotFound(nil)
 		return nil
 	}
 	commitToNewBranch := commonForm.CommitChoice == editorCommitChoiceNewBranch || fromBaseBranch != ""
 	targetBranchName := util.Iif(commitToNewBranch, commonForm.NewBranchName, ctx.Repo.BranchName)
+	span.Span.SetAttributes(
+		attribute.Int64("editor_target_repo_id", commitFormOptions.TargetRepo.ID),
+		attribute.Int64("editor_target_repo_owner_id", commitFormOptions.TargetRepo.OwnerID),
+		attribute.String("branch_name", ctx.Repo.BranchName),
+		attribute.String("editor_target_branch", targetBranchName),
+		attribute.Bool("editor_commit_to_new_branch", commitToNewBranch),
+	)
 	if targetBranchName == ctx.Repo.BranchName && !commitFormOptions.CanCommitToBranch {
+		span.Refuse("cannot_commit_to_branch")
 		ctx.JSONError(ctx.Tr("repo.editor.cannot_commit_to_protected_branch", targetBranchName))
 		return nil
 	}
 
 	if !issues.CanMaintainerWriteToBranch(ctx, ctx.Repo.Permission, targetBranchName, ctx.Doer) {
+		span.Refuse("branch_not_writable")
 		ctx.NotFound(nil)
 		return nil
 	}
@@ -153,6 +170,7 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 	// Committer user info
 	gitCommitter, valid := WebGitOperationGetCommitChosenEmailIdentity(ctx, commonForm.CommitEmail)
 	if !valid {
+		span.Refuse("invalid_commit_email")
 		ctx.JSONError(ctx.Tr("repo.editor.invalid_commit_email"))
 		return nil
 	}
@@ -160,10 +178,12 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 	if commitToNewBranch {
 		// if target branch exists, we should stop
 		targetBranchExists, err := git_model.IsBranchExist(ctx, commitFormOptions.TargetRepo.ID, targetBranchName)
+		span.Span.SetAttributes(attribute.Bool("editor_target_branch_existed", targetBranchExists))
 		if err != nil {
 			ctx.ServerError("IsBranchExist", err)
 			return nil
 		} else if targetBranchExists {
+			span.Refuse("branch_exists")
 			if fromBaseBranch != "" {
 				ctx.JSONError(ctx.Tr("repo.editor.fork_branch_exists", targetBranchName))
 			} else {
@@ -177,6 +197,7 @@ func prepareEditorCommitSubmittedForm[T forms.CommitCommonFormInterface](ctx *co
 	if fromBaseBranch != "" {
 		err = editorPushBranchToForkedRepository(ctx, ctx.Doer, ctx.Repo.Repository.BaseRepo, fromBaseBranch, commitFormOptions.TargetRepo, targetBranchName)
 		if err != nil {
+			span.Fail(err)
 			log.Error("Unable to editorPushBranchToForkedRepository: %v", err)
 			ctx.JSONError(ctx.Tr("repo.editor.fork_failed_to_push_branch", targetBranchName))
 			return nil
@@ -268,6 +289,9 @@ func editFileOpenExisting(ctx *context.Context) (prefetch []byte, dataRc io.Read
 }
 
 func EditFile(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "editor_edit", unit.TypeCode)
+	defer span.End()
+
 	editorAction := ctx.PathParam("editor_action")
 	isNewFile := editorAction == "_new"
 	ctx.Data["IsNewFile"] = isNewFile
@@ -333,6 +357,9 @@ func EditFile(ctx *context.Context) {
 }
 
 func EditFilePost(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "file_edit")
+	defer span.End()
+
 	editorAction := ctx.PathParam("editor_action")
 	isNewFile := editorAction == "_new"
 	parsed := prepareEditorCommitSubmittedForm[*forms.EditRepoFileForm](ctx)
@@ -384,6 +411,9 @@ func EditFilePost(ctx *context.Context) {
 
 // DeleteFile render delete file page
 func DeleteFile(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "editor_delete", unit.TypeCode)
+	defer span.End()
+
 	prepareEditorPage(ctx, "_delete")
 	if ctx.Written() {
 		return
@@ -395,6 +425,9 @@ func DeleteFile(ctx *context.Context) {
 
 // DeleteFilePost response for deleting file or directory
 func DeleteFilePost(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "file_delete")
+	defer span.End()
+
 	parsed := prepareEditorCommitSubmittedForm[*forms.DeleteRepoFileForm](ctx)
 	if ctx.Written() {
 		return
@@ -451,6 +484,9 @@ func DeleteFilePost(ctx *context.Context) {
 }
 
 func UploadFile(ctx *context.Context) {
+	span := repotrace.StartPageView(ctx, "editor_upload", unit.TypeCode)
+	defer span.End()
+
 	ctx.Data["PageIsUpload"] = true
 	prepareTreePathFieldsAndPaths(ctx, ctx.Repo.TreePath)
 	opts := prepareEditorPage(ctx, "_upload")
@@ -463,6 +499,9 @@ func UploadFile(ctx *context.Context) {
 }
 
 func UploadFilePost(ctx *context.Context) {
+	span := repotrace.StartCodeWrite(ctx, "file_upload")
+	defer span.End()
+
 	parsed := prepareEditorCommitSubmittedForm[*forms.UploadRepoFileForm](ctx)
 	if ctx.Written() {
 		return

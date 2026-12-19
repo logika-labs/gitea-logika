@@ -11,6 +11,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // GetAllEmails
@@ -34,6 +36,8 @@ func GetAllEmails(ctx *context.APIContext) {
 	//     "$ref": "#/responses/EmailList"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.GetAllEmails"))
+	defer span.End()
 
 	listOptions := utils.GetListOptions(ctx)
 
@@ -46,6 +50,8 @@ func GetAllEmails(ctx *context.APIContext) {
 		return
 	}
 
+	utils.LogListed(ctx, "admin.GetAllEmails", listOptions, len(emails), maxResults,
+		attribute.Int64("list_keyword_length", int64(len(ctx.PathParam("email")))))
 	results := make([]*api.Email, len(emails))
 	for i := range emails {
 		results[i] = convert.ToEmailSearch(emails[i])
@@ -81,6 +87,8 @@ func SearchEmail(ctx *context.APIContext) {
 	//     "$ref": "#/responses/EmailList"
 	//   "403":
 	//     "$ref": "#/responses/forbidden"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "admin.SearchEmail"))
+	defer span.End()
 
 	ctx.SetPathParam("email", ctx.FormTrim("q"))
 	GetAllEmails(ctx)

@@ -5,6 +5,7 @@ package repo
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 
 	"gitea.dev/models/db"
@@ -15,6 +16,8 @@ import (
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListTopics returns list of current topics for repo
@@ -48,6 +51,8 @@ func ListTopics(ctx *context.APIContext) {
 	//     "$ref": "#/responses/TopicNames"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_topics")
+	defer span.End()
 
 	opts := &repo_model.FindTopicOptions{
 		ListOptions: utils.GetListOptions(ctx),
@@ -61,9 +66,16 @@ func ListTopics(ctx *context.APIContext) {
 	}
 
 	topicNames := make([]string, len(topics))
+	notInRepo := 0
 	for i, topic := range topics {
 		topicNames[i] = topic.Name
+		if !slices.Contains(ctx.Repo.Repository.Topics, topic.Name) {
+			notInRepo++
+		}
 	}
+	span.LogAPIAttrs(attribute.Int("list_page", opts.Page), attribute.Int("list_page_size", opts.PageSize),
+		attribute.Int("list_items_returned", len(topics)), attribute.Int64("list_total", total),
+		attribute.Int("repo_topics_stored", len(ctx.Repo.Repository.Topics)), attribute.Int("topics_not_in_repo_returned", notInRepo))
 
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, map[string]any{
@@ -102,12 +114,17 @@ func UpdateTopics(ctx *context.APIContext) {
 	//     "$ref": "#/responses/invalidTopicsError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_update_topics")
+	defer span.End()
 
 	form := web.GetForm[*api.RepoTopicOptions](ctx)
 	topicNames := form.Topics
 	validTopics, invalidTopics := repo_model.SanitizeAndValidateTopics(topicNames)
+	span.LogAPIAttrs(attribute.Int("topics_requested", len(topicNames)), attribute.Int("topics_valid", len(validTopics)),
+		attribute.Int("topics_invalid", len(invalidTopics)), attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)))
 
 	if len(validTopics) > 25 {
+		span.Outcome("refused_too_many_topics")
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
 			"invalidTopics": nil,
 			"message":       "Exceeding maximum number of topics per repo",
@@ -116,6 +133,7 @@ func UpdateTopics(ctx *context.APIContext) {
 	}
 
 	if len(invalidTopics) > 0 {
+		span.Outcome("refused_invalid_topic")
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
 			"invalidTopics": invalidTopics,
 			"message":       "Topic names are invalid",
@@ -129,6 +147,7 @@ func UpdateTopics(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logTopicsAfter(ctx, span)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -165,10 +184,17 @@ func AddTopic(ctx *context.APIContext) {
 	//     "$ref": "#/responses/invalidTopicsError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_add_topic")
+	defer span.End()
 
 	topicName := strings.TrimSpace(strings.ToLower(ctx.PathParam("topic")))
+	span.LogAPIAttrs(attribute.String("topic_name", topicName), attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)))
+	if !logTopicListedBefore(ctx, span, topicName) {
+		return
+	}
 
 	if !repo_model.ValidateTopic(topicName) {
+		span.Outcome("refused_invalid_topic")
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
 			"invalidTopics": topicName,
 			"message":       "Topic name is invalid",
@@ -185,7 +211,9 @@ func AddTopic(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("repo_topic_rows_before", count))
 	if count >= 25 {
+		span.Outcome("refused_too_many_topics")
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
 			"message": "Exceeding maximum allowed topics per repo.",
 		})
@@ -198,6 +226,7 @@ func AddTopic(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logTopicsAfter(ctx, span, topicName)
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -234,10 +263,23 @@ func DeleteTopic(ctx *context.APIContext) {
 	//     "$ref": "#/responses/invalidTopicsError"
 	//   "423":
 	//     "$ref": "#/responses/repoArchivedError"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_topic")
+	defer span.End()
 
 	topicName := strings.TrimSpace(strings.ToLower(ctx.PathParam("topic")))
+	span.LogAPIAttrs(attribute.String("topic_name", topicName), attribute.Int("repo_access_mode", int(ctx.Repo.Permission.AccessMode)))
+	if !logTopicListedBefore(ctx, span, topicName) {
+		return
+	}
+	rowsBefore, err := db.Count[repo_model.Topic](ctx, &repo_model.FindTopicOptions{RepoID: ctx.Repo.Repository.ID})
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("repo_topic_rows_before", rowsBefore))
 
 	if !repo_model.ValidateTopic(topicName) {
+		span.Outcome("refused_invalid_topic")
 		ctx.JSON(http.StatusUnprocessableEntity, map[string]any{
 			"invalidTopics": topicName,
 			"message":       "Topic name is invalid",
@@ -252,7 +294,9 @@ func DeleteTopic(ctx *context.APIContext) {
 		return
 	}
 
+	logTopicsAfter(ctx, span, topicName)
 	if topic == nil {
+		span.Outcome("refused_topic_not_found")
 		ctx.APIErrorNotFound()
 		return
 	}
@@ -288,6 +332,8 @@ func TopicSearch(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_topic_search")
+	defer span.End()
 
 	opts := &repo_model.FindTopicOptions{
 		Keyword:     ctx.FormString("q"),
@@ -301,12 +347,48 @@ func TopicSearch(ctx *context.APIContext) {
 	}
 
 	topicResponses := make([]*api.TopicResponse, len(topics))
+	notMatching := 0
 	for i, topic := range topics {
 		topicResponses[i] = convert.ToTopicResponse(topic)
+		if !strings.Contains(strings.ToLower(topic.Name), strings.ToLower(opts.Keyword)) {
+			notMatching++
+		}
 	}
+	span.LogAPIAttrs(attribute.Int("search_keyword_length", len(opts.Keyword)), attribute.Int("list_page", opts.Page),
+		attribute.Int("list_page_size", opts.PageSize), attribute.Int("list_items_returned", len(topics)), attribute.Int64("list_total", total),
+		attribute.Int("topics_not_matching_returned", notMatching))
 
 	ctx.SetTotalCountHeader(total)
 	ctx.JSON(http.StatusOK, api.TopicListResponse{
 		Topics: topicResponses,
 	})
+}
+
+// logTopicsAfter reads the topics back, from the link rows and from the repository's own list, which must agree.
+// logTopicListedBefore reads the repo_topic rows, not the cached repository.topics column.
+func logTopicListedBefore(ctx *context.APIContext, span *utils.APISpan, topicName string) bool {
+	topic, err := repo_model.GetRepoTopicByName(ctx, ctx.Repo.Repository.ID, topicName)
+	if err != nil {
+		ctx.APIErrorInternal(err)
+		return false
+	}
+	span.LogAPIAttrs(attribute.Bool("topic_listed_before", topic != nil))
+	return true
+}
+
+func logTopicsAfter(ctx *context.APIContext, span *utils.APISpan, topicName ...string) {
+	rows, err := db.Count[repo_model.Topic](ctx, &repo_model.FindTopicOptions{RepoID: ctx.Repo.Repository.ID})
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	repo, err := repo_model.GetRepositoryByID(ctx, ctx.Repo.Repository.ID)
+	if err != nil {
+		span.Fail(err)
+		return
+	}
+	span.LogAPIAttrs(attribute.Int64("repo_topic_rows_after", rows), attribute.Int("repo_topics_stored_after", len(repo.Topics)))
+	for _, name := range topicName {
+		span.LogAPIAttrs(attribute.Bool("topic_listed_after", slices.Contains(repo.Topics, name)))
+	}
 }

@@ -19,6 +19,8 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
 	"xorm.io/builder"
 )
@@ -90,7 +92,15 @@ func addPublicKey(ctx context.Context, key *PublicKey) (err error) {
 }
 
 // FindOrAddDeployPublicKey returns the shared public key that deploy keys of the given content link to, adding it on first use.
-func FindOrAddDeployPublicKey(ctx context.Context, content string) (*PublicKey, error) {
+func FindOrAddDeployPublicKey(ctx context.Context, content string) (pkey *PublicKey, err error) {
+	ctx, span := tracer.Start(ctx, "deploy_public_key_find_or_add")
+	outcome := "failed"
+	defer func() {
+		if err == nil {
+			setStoredPublicKeyAttrs(ctx, span, pkey.ID)
+		}
+		endOutcome(span, util.Iif(err == nil, outcome, keyOutcome(err, outcome)), err)
+	}()
 	fingerprint, err := CalcFingerprint(content)
 	if err != nil {
 		return nil, err
@@ -100,9 +110,11 @@ func FindOrAddDeployPublicKey(ctx context.Context, content string) (*PublicKey, 
 	if err != nil {
 		return nil, err
 	} else if exist {
+		span.SetAttributes(attribute.Int("ssh_key_type_found", int(pkey.Type)))
 		if pkey.Type != KeyTypeDeploy {
 			return nil, ErrKeyAlreadyExist{0, fingerprint, ""}
 		}
+		outcome = "found"
 		return pkey, nil
 	}
 
@@ -116,11 +128,24 @@ func FindOrAddDeployPublicKey(ctx context.Context, content string) (*PublicKey, 
 	if err = addPublicKey(ctx, pkey); err != nil {
 		return nil, fmt.Errorf("addPublicKey: %w", err)
 	}
+	outcome = "added"
 	return pkey, nil
 }
 
 // AddPublicKey adds new public key to database and authorized_keys file.
-func AddPublicKey(ctx context.Context, ownerID int64, name, content string, authSourceID int64, verified bool) (*PublicKey, error) {
+func AddPublicKey(ctx context.Context, ownerID int64, name, content string, authSourceID int64, verified bool) (key *PublicKey, err error) {
+	ctx, span := tracer.Start(ctx, "ssh_key_add", trace.WithAttributes(
+		attribute.Int64("user_id", ownerID),
+		attribute.Int64("auth_source_id", authSourceID),
+		attribute.Bool("ssh_key_verified_requested", verified),
+	))
+	defer func() {
+		if err == nil {
+			setStoredPublicKeyAttrs(ctx, span, key.ID)
+		}
+		outcome := keyOutcome(err, "added")
+		endOutcome(span, outcome, err)
+	}()
 	log.Trace(content)
 
 	fingerprint, err := CalcFingerprint(content)
@@ -381,8 +406,22 @@ func AddPublicKeysBySource(ctx context.Context, usr *user_model.User, s *auth.So
 }
 
 // SynchronizePublicKeys updates a user's public keys. Returns true if there are changes.
-func SynchronizePublicKeys(ctx context.Context, usr *user_model.User, s *auth.Source, sshPublicKeys []string, verified bool) bool {
-	var sshKeysNeedUpdate bool
+func SynchronizePublicKeys(ctx context.Context, usr *user_model.User, s *auth.Source, sshPublicKeys []string, verified bool) (sshKeysNeedUpdate bool) {
+	ctx, span := tracer.Start(ctx, "ssh_keys_source_sync", trace.WithAttributes(
+		attribute.Int64("user_id", usr.ID),
+		attribute.Int64("auth_source_id", s.ID),
+		attribute.Int("ssh_keys_offered", len(sshPublicKeys)),
+	))
+	outcome := "failed"
+	var providedKeys []string
+	defer func() {
+		after, err := db.Count[PublicKey](ctx, FindPublicKeyOptions{OwnerID: usr.ID, LoginSourceID: s.ID})
+		if err == nil {
+			span.SetAttributes(attribute.Int64("ssh_keys_stored_after", after))
+		}
+		span.SetAttributes(attribute.Int("ssh_keys_provided", len(providedKeys)), attribute.Bool("ssh_keys_changed", sshKeysNeedUpdate))
+		endOutcome(span, outcome, nil)
+	}()
 
 	log.Trace("synchronizePublicKeys[%s]: Handling Public SSH Key synchronization for user %s", s.Name, usr.Name)
 
@@ -400,8 +439,8 @@ func SynchronizePublicKeys(ctx context.Context, usr *user_model.User, s *auth.So
 		giteaKeys = append(giteaKeys, v.OmitEmail())
 	}
 
+	span.SetAttributes(attribute.Int("ssh_keys_stored_before", len(giteaKeys)), attribute.Bool("ssh_keys_listed", err == nil))
 	// Process the provided keys to remove duplicates and name part
-	var providedKeys []string
 	for _, v := range sshPublicKeys {
 		sshKeySplit := strings.Split(v, " ")
 		if len(sshKeySplit) > 1 {
@@ -415,6 +454,7 @@ func SynchronizePublicKeys(ctx context.Context, usr *user_model.User, s *auth.So
 	// Check if Public Key sync is needed
 	if util.SliceSortedEqual(giteaKeys, providedKeys) {
 		log.Trace("synchronizePublicKeys[%s]: Public Keys are already in sync for %s (Source:%v/DB:%v)", s.Name, usr.Name, len(providedKeys), len(giteaKeys))
+		outcome = "in_sync"
 		return false
 	}
 	log.Trace("synchronizePublicKeys[%s]: Public Key needs update for user %s (Source:%v/DB:%v)", s.Name, usr.Name, len(providedKeys), len(giteaKeys))
@@ -447,6 +487,7 @@ func SynchronizePublicKeys(ctx context.Context, usr *user_model.User, s *auth.So
 	if needUpd {
 		sshKeysNeedUpdate = true
 	}
-
+	span.SetAttributes(attribute.Int("ssh_keys_to_add", len(newKeys)), attribute.Int("ssh_keys_to_delete", len(giteaKeysToDelete)))
+	outcome = "synced"
 	return sshKeysNeedUpdate
 }

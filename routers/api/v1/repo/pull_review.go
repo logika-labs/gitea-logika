@@ -12,15 +12,21 @@ import (
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/models/organization"
 	access_model "gitea.dev/models/perm/access"
+	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/container"
 	"gitea.dev/modules/git"
 	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
 	issue_service "gitea.dev/services/issue"
 	pull_service "gitea.dev/services/pull"
+
+	"go.opentelemetry.io/otel/attribute"
+	"xorm.io/builder"
 )
 
 // ListPullReviews lists all reviews of a pull request
@@ -60,6 +66,8 @@ func ListPullReviews(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PullReviewList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_pull_reviews")
+	defer span.End()
 
 	pr, err := issues_model.GetPullRequestByIndex(ctx, ctx.Repo.Repository.ID, ctx.PathParamInt64("index"))
 	if err != nil {
@@ -99,6 +107,16 @@ func ListPullReviews(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	var otherIssue, othersPending int64
+	for _, r := range allReviews {
+		otherIssue += util.Iif[int64](r.IssueID != pr.IssueID, 1, 0)
+	}
+	for _, r := range apiReviews {
+		othersPending += util.Iif[int64](r.State == api.ReviewStatePending && (r.Reviewer == nil || r.Reviewer.ID != ctx.Doer.ID), 1, 0)
+	}
+	span.LogAPIAttrs(attribute.Int64("issue_id", pr.IssueID), attribute.Int64("reviews_found", int64(len(allReviews))), attribute.Int64("listed_count", int64(len(apiReviews))),
+		attribute.Int64("listed_total", count), attribute.Int64("search_page_size", int64(opts.PageSize)), attribute.Int64("listed_other_issue_count", otherIssue),
+		attribute.Int64("listed_others_pending_count", othersPending), attribute.Bool("actor_is_admin", ctx.Doer != nil && ctx.Doer.IsAdmin))
 
 	ctx.SetTotalCountHeader(count)
 	ctx.JSON(http.StatusOK, &apiReviews)
@@ -139,6 +157,8 @@ func GetPullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PullReview"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_get_pull_review")
+	defer span.End()
 
 	review, _, statusSet := prepareSingleReview(ctx)
 	if statusSet {
@@ -189,6 +209,8 @@ func GetPullReviewComments(ctx *context.APIContext) {
 	//     "$ref": "#/responses/PullReviewCommentList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_pull_review_comments")
+	defer span.End()
 
 	review, _, statusSet := prepareSingleReview(ctx)
 	if statusSet {
@@ -200,6 +222,13 @@ func GetPullReviewComments(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	otherReview := 0
+	for _, c := range apiComments {
+		if c.ReviewID != review.ID {
+			otherReview++
+		}
+	}
+	span.LogAPIAttrs(attribute.Int("listed_count", len(apiComments)), attribute.Int("listed_other_review_count", otherReview))
 
 	ctx.JSON(http.StatusOK, apiComments)
 }
@@ -251,6 +280,8 @@ func CreatePullReviewCommentReply(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_pull_review_comment_reply")
+	defer span.End()
 
 	opts := web.GetForm[*api.CreatePullReviewCommentReplyOptions](ctx)
 
@@ -258,11 +289,14 @@ func CreatePullReviewCommentReply(ctx *context.APIContext) {
 	if parent == nil {
 		return
 	}
+	span.LogAPIAttrs(attribute.Int64("issue_index_requested", ctx.PathParamInt64("index")))
 	if parent.Issue.Index != ctx.PathParamInt64("index") {
+		span.Outcome("refused_other_pull")
 		ctx.APIErrorNotFound()
 		return
 	}
 	if parent.ReviewID == 0 {
+		span.Outcome("refused_not_review_comment")
 		ctx.APIError(http.StatusBadRequest, "comment is not a review comment")
 		return
 	}
@@ -284,6 +318,7 @@ func CreatePullReviewCommentReply(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logCommentAfter(ctx, comment.ID)
 	comment.Issue = parent.Issue
 
 	ctx.JSON(http.StatusCreated, convert.ToPullReviewComment(ctx, comment, ctx.Doer))
@@ -322,6 +357,9 @@ func ResolvePullReviewComment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_resolve_pull_review_comment")
+	defer span.End()
+
 	updatePullReviewCommentResolve(ctx, true)
 }
 
@@ -358,6 +396,9 @@ func UnresolvePullReviewComment(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_unresolve_pull_review_comment")
+	defer span.End()
+
 	updatePullReviewCommentResolve(ctx, false)
 }
 
@@ -372,7 +413,17 @@ func updatePullReviewCommentResolve(ctx *context.APIContext, isResolve bool) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if comment.Issue.PosterID != ctx.Doer.ID && !ctx.Repo.Permission.CanWrite(unit.TypePullRequests) {
+		official, err := issues_model.IsOfficialReviewer(ctx, comment.Issue, ctx.Doer)
+		if err != nil {
+			ctx.APIErrorInternal(err)
+			return
+		}
+		utils.LogCurrentAPIAttrs(ctx, attribute.Bool("actor_is_official_reviewer", official))
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("comment_resolved_before", comment.ResolveDoerID != 0))
 	if !canMarkConv {
+		utils.CurrentAPISpan(ctx).Outcome("refused_cannot_mark")
 		ctx.APIError(http.StatusForbidden, "user should have permission to resolve comment")
 		return
 	}
@@ -380,6 +431,11 @@ func updatePullReviewCommentResolve(ctx *context.APIContext, isResolve bool) {
 	if err = issues_model.MarkConversation(ctx, comment, ctx.Doer, isResolve); err != nil {
 		ctx.APIErrorInternal(err)
 		return
+	}
+	if stored, err := issues_model.GetCommentByID(ctx, comment.ID); err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+	} else {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Bool("comment_resolved_after", stored.ResolveDoerID != 0))
 	}
 
 	ctx.Status(http.StatusNoContent)
@@ -391,13 +447,16 @@ func getPullReviewCommentToResolve(ctx *context.APIContext) *issues_model.Commen
 		ctx.APIErrorAuto(err)
 		return nil
 	}
+	logCommentFound(ctx, comment)
 
 	if !comment.Issue.IsPull {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_pull_comment")
 		ctx.APIError(http.StatusBadRequest, "comment does not belong to a pull request")
 		return nil
 	}
 
 	if comment.Type != issues_model.CommentTypeCode {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_review_comment")
 		ctx.APIError(http.StatusBadRequest, "comment is not a review comment")
 		return nil
 	}
@@ -442,6 +501,8 @@ func DeletePullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_pull_review")
+	defer span.End()
 
 	review, _, statusSet := prepareSingleReview(ctx)
 	if statusSet {
@@ -453,6 +514,7 @@ func DeletePullReview(ctx *context.APIContext) {
 		return
 	}
 	if !ctx.Doer.IsAdmin && ctx.Doer.ID != review.ReviewerID {
+		span.Outcome("refused_not_reviewer_or_admin")
 		ctx.APIError(http.StatusForbidden, "no permission to delete comment")
 		return
 	}
@@ -461,6 +523,11 @@ func DeletePullReview(ctx *context.APIContext) {
 		ctx.APIErrorInternal(fmt.Errorf("can not delete ReviewID: %d", review.ID))
 		return
 	}
+	_, err := issues_model.GetReviewByID(ctx, review.ID)
+	if err != nil && !issues_model.IsErrReviewNotExist(err) {
+		span.Fail(err)
+	}
+	span.LogAPIAttrs(attribute.Bool("review_exists_after", err == nil))
 
 	ctx.Status(http.StatusNoContent)
 }
@@ -501,10 +568,15 @@ func CreatePullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_create_pull_review")
+	defer span.End()
 
 	opts := web.GetForm[*api.CreatePullReviewOptions](ctx)
+	span.LogAPIAttrs(attribute.String("review_event_requested", string(opts.Event)), attribute.Int64("review_comments_requested", int64(len(opts.Comments))),
+		attribute.Int64("review_content_length", int64(len(strings.TrimSpace(opts.Body)))))
 	for _, comment := range opts.Comments {
 		if comment.Path == "" || (comment.NewLineNum <= 0 && comment.OldLineNum <= 0) {
+			span.Outcome("refused_invalid_comment")
 			ctx.APIError(http.StatusUnprocessableEntity, "review comments require a path and a positive new_position or old_position")
 			return
 		}
@@ -577,12 +649,14 @@ func CreatePullReview(ctx *context.APIContext) {
 	review, _, err := pull_service.SubmitReview(ctx, ctx.Doer, ctx.Repo.GitRepo, pr.Issue, reviewType, opts.Body, opts.CommitID, nil)
 	if err != nil {
 		if errors.Is(err, pull_service.ErrSubmitReviewOnClosedPR) || issues_model.IsContentEmptyErr(err) {
+			span.Outcome(util.Iif(issues_model.IsContentEmptyErr(err), "refused_empty", "refused_closed_pull"))
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	logReviewAfter(ctx, review.ID)
 
 	// convert response
 	apiReview, err := convert.ToPullReview(ctx, review, ctx.Doer)
@@ -635,14 +709,18 @@ func SubmitPullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_submit_pull_review")
+	defer span.End()
 
 	opts := web.GetForm[*api.SubmitPullReviewOptions](ctx)
+	span.LogAPIAttrs(attribute.String("review_event_requested", string(opts.Event)), attribute.Int64("review_content_length", int64(len(strings.TrimSpace(opts.Body)))))
 	review, pr, isWrong := prepareSingleReview(ctx)
 	if isWrong {
 		return
 	}
 
 	if review.Type != issues_model.ReviewTypePending {
+		span.Outcome("refused_not_pending")
 		ctx.APIError(http.StatusUnprocessableEntity, "only a pending review can be submitted")
 		return
 	}
@@ -659,6 +737,7 @@ func SubmitPullReview(ctx *context.APIContext) {
 
 	// if review stay pending return
 	if reviewType == issues_model.ReviewTypePending {
+		span.Outcome("refused_stays_pending")
 		ctx.APIError(http.StatusUnprocessableEntity, "review stay pending")
 		return
 	}
@@ -673,12 +752,14 @@ func SubmitPullReview(ctx *context.APIContext) {
 	review, _, err = pull_service.SubmitReview(ctx, ctx.Doer, ctx.Repo.GitRepo, pr.Issue, reviewType, opts.Body, headCommitID, nil)
 	if err != nil {
 		if errors.Is(err, pull_service.ErrSubmitReviewOnClosedPR) || issues_model.IsContentEmptyErr(err) {
+			span.Outcome(util.Iif(issues_model.IsContentEmptyErr(err), "refused_empty", "refused_closed_pull"))
 			ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 		} else {
 			ctx.APIErrorInternal(err)
 		}
 		return
 	}
+	logReviewAfter(ctx, review.ID)
 
 	// convert response
 	apiReview, err := convert.ToPullReview(ctx, review, ctx.Doer)
@@ -690,7 +771,9 @@ func SubmitPullReview(ctx *context.APIContext) {
 }
 
 func isIssueLockedForDoer(ctx *context.APIContext, issue *issues_model.Issue) bool {
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("issue_locked", issue.IsLocked))
 	if issue_service.IsLockedForDoer(issue, ctx.Repo.Permission) {
+		utils.CurrentAPISpan(ctx).Outcome("refused_locked_issue")
 		ctx.APIError(http.StatusForbidden, "cannot comment on a locked issue")
 		return true
 	}
@@ -702,11 +785,13 @@ func preparePullReviewType(ctx *context.APIContext, pr *issues_model.PullRequest
 		ctx.APIErrorInternal(err)
 		return issues_model.ReviewTypeUnknown
 	}
+	logIssueFound(ctx, pr.Issue)
 
 	switch event {
 	case api.ReviewStateApproved:
 		// can not approve your own PR
 		if pr.Issue.IsPoster(ctx.Doer.ID) {
+			utils.CurrentAPISpan(ctx).Outcome("refused_self_review")
 			ctx.APIError(http.StatusUnprocessableEntity, "approve your own pull is not allowed")
 			return issues_model.ReviewTypeUnknown
 		}
@@ -715,10 +800,12 @@ func preparePullReviewType(ctx *context.APIContext, pr *issues_model.PullRequest
 	case api.ReviewStateRequestChanges:
 		// can not reject your own PR
 		if pr.Issue.IsPoster(ctx.Doer.ID) {
+			utils.CurrentAPISpan(ctx).Outcome("refused_self_review")
 			ctx.APIError(http.StatusUnprocessableEntity, "reject your own pull is not allowed")
 			return issues_model.ReviewTypeUnknown
 		}
 		if strings.TrimSpace(body) == "" {
+			utils.CurrentAPISpan(ctx).Outcome("refused_empty")
 			ctx.APIError(http.StatusUnprocessableEntity, "review event REQUEST_CHANGES requires a body")
 			return issues_model.ReviewTypeUnknown
 		}
@@ -744,15 +831,20 @@ func prepareSingleReview(ctx *context.APIContext) (*issues_model.Review, *issues
 		ctx.APIErrorAuto(err)
 		return nil, nil, true
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("issue_id", pr.IssueID), attribute.Int64("review_id", review.ID), attribute.Int64("review_issue_id", review.IssueID),
+		attribute.Int64("review_reviewer_id", review.ReviewerID), attribute.String("review_type", apiReviewTypeName(review.Type)),
+		attribute.Bool("review_dismissed_before", review.Dismissed), attribute.Bool("actor_is_admin", ctx.Doer.IsAdmin))
 
 	// validate the review is for the given PR
 	if review.IssueID != pr.IssueID {
+		utils.CurrentAPISpan(ctx).Outcome("refused_other_pull")
 		ctx.APIErrorNotFound()
 		return nil, nil, true
 	}
 
 	// make sure that the user has access to this review if it is pending
 	if review.Type == issues_model.ReviewTypePending && review.ReviewerID != ctx.Doer.ID && !ctx.Doer.IsAdmin {
+		utils.CurrentAPISpan(ctx).Outcome("refused_pending_of_other")
 		ctx.APIErrorNotFound()
 		return nil, nil, true
 	}
@@ -763,6 +855,60 @@ func prepareSingleReview(ctx *context.APIContext) (*issues_model.Review, *issues
 	}
 
 	return review, pr, false
+}
+
+// apiReviewTypeName names a stored review type the way the ledger's review params do.
+func apiReviewTypeName(t issues_model.ReviewType) string {
+	switch t {
+	case issues_model.ReviewTypePending:
+		return "pending"
+	case issues_model.ReviewTypeApprove:
+		return "approve"
+	case issues_model.ReviewTypeComment:
+		return "comment"
+	case issues_model.ReviewTypeReject:
+		return "reject"
+	case issues_model.ReviewTypeRequest:
+		return "request"
+	}
+	return "unknown"
+}
+
+// logReviewAfter reads the submitted review back as stored, with its code comments counted apart.
+func logReviewAfter(ctx *context.APIContext, reviewID int64) {
+	review, err := issues_model.GetReviewByID(ctx, reviewID)
+	if err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("review_id_after", review.ID), attribute.String("review_type_after", apiReviewTypeName(review.Type)),
+		attribute.Int64("review_reviewer_id_after", review.ReviewerID), attribute.Int64("review_issue_id_after", review.IssueID),
+		attribute.Int64("review_code_comments_after", countRows(ctx, new(issues_model.Comment), builder.Eq{"review_id": review.ID, "type": issues_model.CommentTypeCode})))
+}
+
+// logCommentAfter reads a created comment back as stored.
+func logCommentAfter(ctx *context.APIContext, commentID int64) {
+	c, err := issues_model.GetCommentByID(ctx, commentID)
+	if err != nil {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("comment_poster_id_after", c.PosterID), attribute.Int64("comment_issue_id_after", c.IssueID),
+		attribute.Int64("comment_review_id_after", c.ReviewID))
+}
+
+// reviewRequestsCond selects the stored review requests on the issue for the asked reviewers and teams.
+func reviewRequestsCond(issueID int64, reviewers []*user_model.User, teams []*organization.Team) (builder.Cond, int) {
+	userIDs := container.Set[int64]{}
+	for _, u := range reviewers {
+		userIDs.Add(u.ID)
+	}
+	teamIDs := container.Set[int64]{}
+	for _, t := range teams {
+		teamIDs.Add(t.ID)
+	}
+	cond := builder.Eq{"issue_id": issueID, "type": issues_model.ReviewTypeRequest}.And(builder.Or(builder.In("reviewer_id", userIDs.Values()), builder.In("reviewer_team_id", teamIDs.Values())))
+	return cond, len(userIDs) + len(teamIDs)
 }
 
 // CreateReviewRequests create review requests to a pull request
@@ -801,6 +947,8 @@ func CreateReviewRequests(ctx *context.APIContext) {
 	//     "$ref": "#/responses/validationError"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_create_review_requests")
+	defer span.End()
 
 	opts := web.GetForm[*api.PullReviewRequestOptions](ctx)
 	apiReviewRequest(ctx, *opts, true)
@@ -844,6 +992,9 @@ func DeleteReviewRequests(ctx *context.APIContext) {
 	//     "$ref": "#/responses/forbidden"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_review_requests")
+	defer span.End()
+
 	opts := web.GetForm[*api.PullReviewRequestOptions](ctx)
 	apiReviewRequest(ctx, *opts, false)
 }
@@ -860,6 +1011,7 @@ func parseReviewersByNames(ctx *context.APIContext, reviewerNames, teamReviewerN
 
 		if err != nil {
 			if user_model.IsErrUserNotExist(err) {
+				utils.CurrentAPISpan(ctx).Outcome("refused_unknown_reviewer")
 				ctx.APIErrorNotFound("user doesn't exist: " + r)
 				return nil, nil
 			}
@@ -876,6 +1028,7 @@ func parseReviewersByNames(ctx *context.APIContext, reviewerNames, teamReviewerN
 			teamReviewer, err = organization.GetTeam(ctx, ctx.Repo.Owner.ID, t)
 			if err != nil {
 				if organization.IsErrTeamNotExist(err) {
+					utils.CurrentAPISpan(ctx).Outcome("refused_unknown_team")
 					ctx.APIErrorNotFound("team doesn't exist: " + t)
 					return nil, nil
 				}
@@ -886,6 +1039,8 @@ func parseReviewersByNames(ctx *context.APIContext, reviewerNames, teamReviewerN
 			teamReviewers = append(teamReviewers, teamReviewer)
 		}
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("reviewers_requested", int64(len(reviewerNames))), attribute.Int64("team_reviewers_requested", int64(len(teamReviewerNames))),
+		attribute.Int64("team_reviewers_resolved", int64(len(teamReviewers))))
 	return reviewers, teamReviewers
 }
 
@@ -911,6 +1066,15 @@ func apiReviewRequest(ctx *context.APIContext, opts api.PullReviewRequestOptions
 	if ctx.Written() {
 		return
 	}
+	logIssueFound(ctx, pr.Issue)
+	requestCond, distinct := reviewRequestsCond(pr.IssueID, reviewers, teamReviewers)
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("asked_review_requests_before", countRows(ctx, new(issues_model.Review), requestCond)),
+		attribute.Int64("reviewers_distinct_requested", int64(distinct)))
+	defer func() {
+		if ctx.Resp.WrittenStatus() < 300 {
+			utils.LogCurrentAPIAttrs(ctx, attribute.Int64("asked_review_requests_after", countRows(ctx, new(issues_model.Review), requestCond)))
+		}
+	}()
 
 	var reviews []*issues_model.Review
 	if isAdd {
@@ -921,10 +1085,12 @@ func apiReviewRequest(ctx *context.APIContext, opts api.PullReviewRequestOptions
 		comment, err := issue_service.ReviewRequest(ctx, pr.Issue, ctx.Doer, &permDoer, reviewer, isAdd)
 		if err != nil {
 			if issues_model.IsErrReviewRequestOnClosedPR(err) {
+				utils.CurrentAPISpan(ctx).Outcome("refused_closed_pull")
 				ctx.APIError(http.StatusForbidden, err.Error())
 				return
 			}
 			if issues_model.IsErrNotValidReviewRequest(err) {
+				utils.CurrentAPISpan(ctx).Outcome("refused_invalid_request")
 				ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 				return
 			}
@@ -946,10 +1112,12 @@ func apiReviewRequest(ctx *context.APIContext, opts api.PullReviewRequestOptions
 			comment, err := issue_service.TeamReviewRequest(ctx, pr.Issue, ctx.Doer, teamReviewer, isAdd)
 			if err != nil {
 				if issues_model.IsErrReviewRequestOnClosedPR(err) {
+					utils.CurrentAPISpan(ctx).Outcome("refused_closed_pull")
 					ctx.APIError(http.StatusForbidden, err.Error())
 					return
 				}
 				if issues_model.IsErrNotValidReviewRequest(err) {
+					utils.CurrentAPISpan(ctx).Outcome("refused_invalid_request")
 					ctx.APIError(http.StatusUnprocessableEntity, err.Error())
 					return
 				}
@@ -1024,6 +1192,9 @@ func DismissPullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_dismiss_pull_review")
+	defer span.End()
+
 	opts := web.GetForm[*api.DismissPullReviewOptions](ctx)
 	dismissReview(ctx, opts.Message, true, opts.Priors)
 }
@@ -1067,11 +1238,16 @@ func UnDismissPullReview(ctx *context.APIContext) {
 	//     "$ref": "#/responses/notFound"
 	//   "422":
 	//     "$ref": "#/responses/validationError"
+	span := utils.StartAPISpan(ctx, "api_repo_undismiss_pull_review")
+	defer span.End()
+
 	dismissReview(ctx, "", false, false)
 }
 
 func dismissReview(ctx *context.APIContext, msg string, isDismiss, dismissPriors bool) {
+	logActorRepoAccess(ctx)
 	if !ctx.Repo.Permission.IsAdmin() {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_repo_admin")
 		ctx.APIError(http.StatusForbidden, "Must be repo admin")
 		return
 	}
@@ -1081,6 +1257,7 @@ func dismissReview(ctx *context.APIContext, msg string, isDismiss, dismissPriors
 	}
 
 	if review.Type != issues_model.ReviewTypeApprove && review.Type != issues_model.ReviewTypeReject {
+		utils.CurrentAPISpan(ctx).Outcome("refused_not_verdict")
 		ctx.APIError(http.StatusForbidden, "not need to dismiss this review because it's type is not Approve or change request")
 		return
 	}
@@ -1088,6 +1265,7 @@ func dismissReview(ctx *context.APIContext, msg string, isDismiss, dismissPriors
 	_, err := pull_service.DismissReview(ctx, review.ID, ctx.Repo.Repository.ID, msg, ctx.Doer, isDismiss, dismissPriors)
 	if err != nil {
 		if pull_service.IsErrDismissRequestOnClosedPR(err) {
+			utils.CurrentAPISpan(ctx).Outcome("refused_closed_pull")
 			ctx.APIError(http.StatusForbidden, err.Error())
 			return
 		}
@@ -1099,6 +1277,7 @@ func dismissReview(ctx *context.APIContext, msg string, isDismiss, dismissPriors
 		ctx.APIErrorInternal(err)
 		return
 	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Bool("review_dismissed_after", review.Dismissed))
 
 	// convert response
 	apiReview, err := convert.ToPullReview(ctx, review, ctx.Doer)

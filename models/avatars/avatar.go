@@ -16,9 +16,16 @@ import (
 	"gitea.dev/modules/cache"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
+
+var tracer = otel.Tracer("gitea.dev/models/avatars")
 
 const (
 	// DefaultAvatarClass is the default class of a rendered avatar
@@ -73,11 +80,27 @@ func saveEmailHash(ctx context.Context, email string) string {
 	lowerEmail := strings.ToLower(strings.TrimSpace(email))
 	emailHash := HashEmail(lowerEmail)
 	// a key of its own, GetEmailForHash caches an unknown hash as empty
-	_, _ = cache.GetString(cache.SafeCacheKey("AvatarStored", emailHash), func() (string, error) {
+	_, _ = cache.GetString(cache.SafeCacheKey("AvatarStored", emailHash), func() (_ string, err error) {
+		ctx, span := tracer.Start(ctx, "avatar_email_hash_store")
+		var has bool
+		var inserted int64
+		defer func() {
+			span.SetAttributes(attribute.Bool("avatar_email_hash_existed", has), attribute.Int64("avatar_email_hash_rows_inserted", inserted))
+			outcome := util.Iif(has, "skipped_existing", "stored")
+			if err != nil {
+				outcome = "failed"
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+			} else if n, errCount := db.GetEngine(ctx).Where(builder.Eq{"`hash`": emailHash}).Count(new(EmailHash)); errCount == nil {
+				span.SetAttributes(attribute.Int64("avatar_email_hash_rows_after", n))
+			}
+			span.SetAttributes(attribute.String("outcome", outcome))
+			span.End()
+		}()
 		// the check keeps a duplicate key error out of a transaction the caller may hold
-		has, err := db.Exist[EmailHash](ctx, builder.Eq{"`hash`": emailHash})
+		has, err = db.Exist[EmailHash](ctx, builder.Eq{"`hash`": emailHash})
 		if err == nil && !has {
-			_, err = db.GetEngine(ctx).Insert(&EmailHash{Email: lowerEmail, Hash: emailHash, HashType: emailHashType})
+			inserted, err = db.GetEngine(ctx).Insert(&EmailHash{Email: lowerEmail, Hash: emailHash, HashType: emailHashType})
 			cache.Remove(emailHashCacheKey(emailHash)) // a lookup may have cached it as unknown
 		}
 		return lowerEmail, err // an error must leave the hash unmarked
@@ -112,11 +135,11 @@ func generateSourceAvatarURL(source url.URL, email string, size int) string {
 	return source.String()
 }
 
-// generateEmailAvatarLink returns a email avatar link, a final link may query DNS
-func generateEmailAvatarLink(ctx context.Context, email string, size int, final bool) string {
+// generateEmailAvatarLink returns a email avatar link, a final link may query DNS, and which kind of link it is
+func generateEmailAvatarLink(ctx context.Context, email string, size int, final bool) (link, kind string) {
 	email = strings.TrimSpace(email)
 	if email == "" {
-		return DefaultAvatarLink()
+		return DefaultAvatarLink(), "default_no_email"
 	}
 
 	federated := setting.Config().Picture.EnableFederatedAvatar.Value(ctx)
@@ -126,31 +149,60 @@ func generateEmailAvatarLink(ctx context.Context, email string, size int, final 
 		if size > 0 {
 			link += "?size=" + strconv.Itoa(size)
 		}
-		return link
+		return link, "delegated"
 	}
 	if !federated && setting.Config().Picture.DisableGravatar.Value(ctx) {
-		return DefaultAvatarLink()
+		return DefaultAvatarLink(), "default_gravatar_disabled"
 	}
 
 	source, err := url.Parse(setting.GravatarSource)
 	if err != nil {
 		log.Error("unable to parse GravatarSource %q: %v", setting.GravatarSource, err)
-		return DefaultAvatarLink()
+		return DefaultAvatarLink(), "default_bad_source"
 	}
+	kind = "gravatar_source"
 	if federated {
 		if host := avatar.LookupFederatedHost(ctx, email, source.Scheme == "https"); host != "" {
 			source.Host, source.Path = host, "/avatar"
+			kind = "federated_host"
 		}
 	}
-	return generateSourceAvatarURL(*source, email, size)
+	return generateSourceAvatarURL(*source, email, size), kind
 }
 
 // GenerateEmailAvatarFastLink returns a avatar link (fast, the link may be a delegated one: "/avatar/${hash}")
 func GenerateEmailAvatarFastLink(ctx context.Context, email string, size int) string {
-	return generateEmailAvatarLink(ctx, email, size, false)
+	link, _ := generateEmailAvatarLink(ctx, email, size, false)
+	return link
 }
 
 // GenerateEmailAvatarFinalLink returns a avatar final link (maybe slow)
 func GenerateEmailAvatarFinalLink(ctx context.Context, email string, size int) string {
-	return generateEmailAvatarLink(ctx, email, size, true)
+	ctx, span := tracer.Start(ctx, "avatar_email_link_resolve", trace.WithAttributes(
+		attribute.Bool("avatar_email_known", strings.TrimSpace(email) != ""),
+		attribute.Bool("avatar_federated_enabled", setting.Config().Picture.EnableFederatedAvatar.Value(ctx)),
+		attribute.Bool("avatar_gravatar_disabled", setting.Config().Picture.DisableGravatar.Value(ctx)),
+	))
+	link, kind := generateEmailAvatarLink(ctx, email, size, true)
+	if kind == "default_bad_source" {
+		span.SetStatus(codes.Error, "GravatarSource can't be parsed")
+	}
+	span.SetAttributes(attribute.String("avatar_link_host_kind", linkHostKind(link)), attribute.String("outcome", kind))
+	span.End()
+	return link
+}
+
+// linkHostKind tells, from the link itself, where the browser is sent: this site, the Gravatar source, or another host
+func linkHostKind(link string) string {
+	u, err := url.Parse(link)
+	switch {
+	case err != nil:
+		return "unparsable"
+	case u.Host == "":
+		return "local"
+	}
+	if source, err := url.Parse(setting.GravatarSource); err == nil && strings.EqualFold(u.Host, source.Host) {
+		return "gravatar_source"
+	}
+	return "other"
 }

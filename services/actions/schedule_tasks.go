@@ -20,9 +20,12 @@ import (
 	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 	webhook_module "gitea.dev/modules/webhook"
 	"gitea.dev/services/convert"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -32,17 +35,43 @@ func StartScheduleTasks(ctx context.Context) error {
 }
 
 // startTasks starts every due spec and returns an error if any of them failed.
-func startTasks(ctx context.Context) error {
-	var failed int
+func startTasks(ctx context.Context) (err error) {
+	ctx, span := tracer.Start(ctx, "actions_schedule_start")
+	var due, started, skipped, failed int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("schedule_specs_due", int64(due)),
+			attribute.Int64("schedule_specs_started", int64(started)),
+			attribute.Int64("schedule_specs_skipped", int64(skipped)),
+			attribute.Int64("schedule_specs_failed", int64(failed)),
+		)
+		finishSpan(span, err, util.Iif(err == nil, "done", "failed"))
+	}()
 	now := time.Now()
-	err := db.Iterate(ctx,
+	err = db.Iterate(ctx,
 		builder.And(builder.Gt{"next": 0}, builder.Lte{"next": now.Unix()}),
 		func(ctx context.Context, row *actions_model.ActionScheduleSpec) error {
+			due++
+			nextBefore := row.Next
 			// one failing spec must not abort the pass, or a single broken workflow stops every other schedule
-			if err := startTask(ctx, row, now); err != nil {
+			decision, err := startTask(ctx, row, now)
+			if err != nil {
 				failed++
 				log.Error("start schedule spec %d (repo %d, schedule %d): %v", row.ID, row.RepoID, row.ScheduleID, err)
+			} else if decision == "run_created" {
+				started++
+			} else {
+				skipped++
 			}
+			_, specSpan := tracer.Start(ctx, "actions_schedule_start.spec", trace.WithAttributes(
+				attribute.Int64("schedule_spec_id", row.ID),
+				attribute.Int64("repo_id", row.RepoID),
+				attribute.Int64("now_unix", now.Unix()),
+				attribute.Int64("schedule_next_before", int64(nextBefore)),
+				attribute.Int64("schedule_next_after", int64(row.Next)),
+				attribute.String("schedule_decision", decision),
+			))
+			specSpan.End()
 			return nil
 		})
 	if err != nil {
@@ -58,53 +87,53 @@ func startTasks(ctx context.Context) error {
 
 // startTask advances the spec to its next occurrence before creating the run, so a failing workflow
 // retries on its own schedule instead of on every pass, and a failed update cannot duplicate the run.
-func startTask(ctx context.Context, row *actions_model.ActionScheduleSpec, now time.Time) error {
+func startTask(ctx context.Context, row *actions_model.ActionScheduleSpec, now time.Time) (string, error) {
 	cronSchedule, err := row.Parse()
 	if err != nil {
-		return fmt.Errorf("parse %q: %w", row.Spec, err)
+		return "failed", fmt.Errorf("parse %q: %w", row.Spec, err)
 	}
 	row.Prev = row.Next
 	row.Next = timeutil.TimeStamp(cronSchedule.Next(now.Add(time.Minute)).Unix())
 	if err := actions_model.UpdateScheduleSpec(ctx, row, "prev", "next"); err != nil {
-		return fmt.Errorf("update spec: %w", err)
+		return "failed", fmt.Errorf("update spec: %w", err)
 	}
 
 	// a spec whose schedule or repo row is gone is skipped, not reported on every occurrence
 	schedule, exist, err := db.GetByID[actions_model.ActionSchedule](ctx, row.ScheduleID)
 	if err != nil {
-		return fmt.Errorf("get schedule %d: %w", row.ScheduleID, err)
+		return "failed", fmt.Errorf("get schedule %d: %w", row.ScheduleID, err)
 	} else if !exist {
-		return nil
+		return "skipped_schedule_missing", nil
 	}
 	repo, exist, err := db.GetByID[repo_model.Repository](ctx, row.RepoID)
 	if err != nil {
-		return fmt.Errorf("get repo %d: %w", row.RepoID, err)
+		return "failed", fmt.Errorf("get repo %d: %w", row.RepoID, err)
 	} else if !exist {
-		return nil
+		return "skipped_repo_missing", nil
 	}
 	row.Schedule, row.Repo = schedule, repo
 
 	// only archived repos are skipped; mirrors keep their schedules because a mirror is a normal repo
 	// for Actions, and nightly builds or scans of the mirrored code are a common reason to run one
 	if row.Repo.IsArchived {
-		return nil
+		return "skipped_repo_archived", nil
 	}
 
 	cfg, err := row.Repo.GetUnit(ctx, unit.TypeActions)
 	if err != nil {
 		if repo_model.IsErrUnitTypeNotExist(err) {
-			return nil
+			return "skipped_actions_unit_disabled", nil
 		}
-		return fmt.Errorf("GetUnit: %w", err)
+		return "failed", fmt.Errorf("GetUnit: %w", err)
 	}
 	if cfg.ActionsConfig().IsWorkflowDisabled(row.Schedule.WorkflowID) {
-		return nil
+		return "skipped_workflow_disabled", nil
 	}
 
 	if err := CreateScheduleTaskBySpec(ctx, row); err != nil {
-		return fmt.Errorf("create run for %s workflow %q: %w", row.Repo.FullName(), row.Schedule.WorkflowID, err)
+		return "failed", fmt.Errorf("create run for %s workflow %q: %w", row.Repo.FullName(), row.Schedule.WorkflowID, err)
 	}
-	return nil
+	return "run_created", nil
 }
 
 // CreateScheduleTaskBySpec creates a scheduled task from a cron action schedule spec.

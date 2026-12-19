@@ -18,6 +18,9 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
 	"gitea.dev/modules/util"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type commonStorageCheckOptions struct {
@@ -26,9 +29,29 @@ type commonStorageCheckOptions struct {
 	name       string
 }
 
-func commonCheckStorage(logger log.Logger, autofix bool, opts *commonStorageCheckOptions) error {
+func commonCheckStorage(ctx context.Context, logger log.Logger, autofix bool, opts *commonStorageCheckOptions) (err error) {
 	totalCount, orphanedCount := 0, 0
 	totalSize, orphanedSize := int64(0), int64(0)
+	deletedNum, deleteFailed := 0, 0
+	_, span := tracer.Start(ctx, "doctor_storage_scan", trace.WithAttributes(
+		attribute.String("doctor_storage", opts.name),
+		attribute.Bool("doctor_fix", autofix),
+	))
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("doctor_objects", int64(totalCount)),
+			attribute.Int64("doctor_found", int64(orphanedCount)),
+			attribute.Int64("doctor_deleted", int64(deletedNum)),
+			attribute.Int64("doctor_delete_failed", int64(deleteFailed)),
+		)
+		outcome := "scanned"
+		if err != nil {
+			outcome = "failed"
+		} else if deleteFailed > 0 {
+			outcome = "partial"
+		}
+		endDoctorSpan(span, outcome, err)
+	}()
 
 	var pathsToDelete []string
 	if err := opts.storer.IterateObjects("", func(p string, obj storage.Object) error {
@@ -60,9 +83,9 @@ func commonCheckStorage(logger log.Logger, autofix bool, opts *commonStorageChec
 
 	if orphanedCount > 0 {
 		if autofix {
-			var deletedNum int
 			for _, p := range pathsToDelete {
 				if err := opts.storer.Delete(p); err != nil {
+					deleteFailed++
 					log.Error("Error whilst deleting %s from %s storage: %v", p, opts.name, err)
 				} else {
 					deletedNum++
@@ -97,7 +120,7 @@ func checkStorage(opts *checkStorageOptions) func(ctx context.Context, logger lo
 		}
 
 		if opts.Attachments || opts.All {
-			if err := commonCheckStorage(logger, autofix,
+			if err := commonCheckStorage(ctx, logger, autofix,
 				&commonStorageCheckOptions{
 					storer: storage.Attachments,
 					isOrphaned: func(path string, obj storage.Object, stat fs.FileInfo) (bool, error) {
@@ -115,7 +138,7 @@ func checkStorage(opts *checkStorageOptions) func(ctx context.Context, logger lo
 				logger.Info("LFS isn't enabled (skipped)")
 				return nil
 			}
-			if err := commonCheckStorage(logger, autofix,
+			if err := commonCheckStorage(ctx, logger, autofix,
 				&commonStorageCheckOptions{
 					storer: storage.LFS,
 					isOrphaned: func(path string, obj storage.Object, stat fs.FileInfo) (bool, error) {
@@ -132,7 +155,7 @@ func checkStorage(opts *checkStorageOptions) func(ctx context.Context, logger lo
 		}
 
 		if opts.Avatars || opts.All {
-			if err := commonCheckStorage(logger, autofix,
+			if err := commonCheckStorage(ctx, logger, autofix,
 				&commonStorageCheckOptions{
 					storer: storage.Avatars,
 					isOrphaned: func(path string, obj storage.Object, stat fs.FileInfo) (bool, error) {
@@ -146,7 +169,7 @@ func checkStorage(opts *checkStorageOptions) func(ctx context.Context, logger lo
 		}
 
 		if opts.RepoAvatars || opts.All {
-			if err := commonCheckStorage(logger, autofix,
+			if err := commonCheckStorage(ctx, logger, autofix,
 				&commonStorageCheckOptions{
 					storer: storage.RepoAvatars,
 					isOrphaned: func(path string, obj storage.Object, stat fs.FileInfo) (bool, error) {
@@ -160,7 +183,7 @@ func checkStorage(opts *checkStorageOptions) func(ctx context.Context, logger lo
 		}
 
 		if opts.RepoArchives || opts.All {
-			if err := commonCheckStorage(logger, autofix,
+			if err := commonCheckStorage(ctx, logger, autofix,
 				&commonStorageCheckOptions{
 					storer: storage.RepoArchives,
 					isOrphaned: func(path string, obj storage.Object, stat fs.FileInfo) (bool, error) {
@@ -182,7 +205,7 @@ func checkStorage(opts *checkStorageOptions) func(ctx context.Context, logger lo
 				logger.Info("Packages isn't enabled (skipped)")
 				return nil
 			}
-			if err := commonCheckStorage(logger, autofix,
+			if err := commonCheckStorage(ctx, logger, autofix,
 				&commonStorageCheckOptions{
 					storer: storage.Packages,
 					isOrphaned: func(path string, obj storage.Object, stat fs.FileInfo) (bool, error) {

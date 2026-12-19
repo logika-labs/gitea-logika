@@ -18,6 +18,8 @@ import (
 
 	"github.com/bohde/codel"
 	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const tplStatus503 templates.TplName = "status/503"
@@ -75,6 +77,16 @@ func QoS() func(next http.Handler) http.Handler {
 			// Check if the request can begin processing.
 			err := c.Acquire(ctx, int(priority))
 			if err != nil {
+				_, span := tracer.Start(ctx, "request_qos_dropped", trace.WithAttributes(
+					attribute.Int("qos_priority", int(priority)),
+					attribute.Bool("actor_signed_in", priority == HighPriority),
+					attribute.Int("qos_max_in_flight", maxOutstanding),
+					attribute.Int("qos_max_waiting", setting.Service.QoS.MaxWaitingRequests),
+					attribute.Int64("qos_target_wait_ms", setting.Service.QoS.TargetWaitTime.Milliseconds()),
+					attribute.Bool("qos_context_done", ctx.Err() != nil),
+					attribute.String("outcome", "dropped"),
+				))
+				span.End()
 				log.Error("QoS error, dropping request of priority %s: %v", priority, err)
 				renderServiceUnavailable(w, req)
 				return

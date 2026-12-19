@@ -13,6 +13,9 @@ import (
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/storage"
 	"gitea.dev/services/context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // IsArtifactV4 detects whether the artifact is likely from v4.
@@ -57,9 +60,23 @@ func DownloadArtifactV4ReadStorage(ctx *context.Base, art *actions_model.ActionA
 	return nil
 }
 
-func DownloadArtifactV4(ctx *context.Base, art *actions_model.ActionArtifact) error {
+func DownloadArtifactV4(ctx *context.Base, art *actions_model.ActionArtifact) (err error) {
+	_, span := tracer.Start(ctx, "actions_artifact_download", trace.WithAttributes(
+		attribute.Int64("artifact_id", art.ID),
+		attribute.Int64("run_id", art.RunID),
+		attribute.Int64("repo_id", art.RepoID),
+		attribute.Int64("artifact_status_code", int64(art.Status)),
+		attribute.Bool("artifact_serve_direct_enabled", setting.Actions.ArtifactStorage.ServeDirect()),
+	))
+	outcome := "failed"
+	defer func() { finishSpan(span, err, outcome) }()
 	if DownloadArtifactV4ServeDirect(ctx, art) {
+		outcome = "redirected"
 		return nil
 	}
-	return DownloadArtifactV4ReadStorage(ctx, art)
+	if err = DownloadArtifactV4ReadStorage(ctx, art); err != nil {
+		return err
+	}
+	outcome = "streamed"
+	return nil
 }

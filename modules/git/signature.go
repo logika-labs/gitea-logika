@@ -30,8 +30,12 @@ func parseSignatureFromCommitLine(line string) *Signature {
 
 	if strings.Count(s3, " ") == 1 {
 		ts, tz, _ := strings.Cut(s3, " ")
-		seconds, _ := strconv.ParseInt(ts, 10, 64)
-		if tzTime, err := time.Parse("-0700", tz); err == nil {
+		seconds, errSec := strconv.ParseInt(ts, 10, 64)
+		tzTime, errTz := time.Parse("-0700", tz)
+		if errSec != nil || errTz != nil {
+			log.Error("unparsable commit line time, falling back to zero time: %q", line)
+		}
+		if errTz == nil {
 			sig.When = time.Unix(seconds, 0).In(tzTime.Location())
 		}
 	} else {

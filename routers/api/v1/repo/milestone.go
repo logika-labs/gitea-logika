@@ -7,16 +7,20 @@ package repo
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/timeutil"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
 	"gitea.dev/routers/common"
 	"gitea.dev/services/context"
 	"gitea.dev/services/convert"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // ListMilestones list milestones for a repository
@@ -58,8 +62,11 @@ func ListMilestones(ctx *context.APIContext) {
 	//     "$ref": "#/responses/MilestoneList"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_list_milestones")
+	defer span.End()
 
 	isClosed := common.ParseIssueFilterStateIsClosed(ctx.FormString("state"))
+	span.LogAPIAttrs(attribute.String("list_closed_filter", util.Iif(isClosed.Has(), util.Iif(isClosed.Value(), "closed", "open"), "all")))
 
 	milestones, total, err := db.FindAndCount[issues_model.Milestone](ctx, issues_model.FindMilestoneOptions{
 		ListOptions: utils.GetListOptions(ctx),
@@ -72,6 +79,16 @@ func ListMilestones(ctx *context.APIContext) {
 		return
 	}
 
+	var closed, otherRepo, otherName int64
+	nameFilter := strings.ToLower(ctx.FormString("name"))
+	for _, m := range milestones {
+		closed += util.Iif[int64](m.IsClosed, 1, 0)
+		otherRepo += util.Iif[int64](m.RepoID != ctx.Repo.Repository.ID, 1, 0)
+		otherName += util.Iif[int64](!strings.Contains(strings.ToLower(m.Name), nameFilter), 1, 0)
+	}
+	span.LogAPIAttrs(attribute.String("milestone_state_filter", ctx.FormString("state")), attribute.Int64("listed_other_name_count", otherName),
+		attribute.Int64("listed_count", int64(len(milestones))), attribute.Int64("listed_total", total), attribute.Int64("listed_closed_count", closed),
+		attribute.Int64("listed_other_repo_count", otherRepo), attribute.Int64("search_page_size", int64(utils.GetListOptions(ctx).PageSize)))
 	apiMilestones := make([]*api.Milestone, len(milestones))
 	for i := range milestones {
 		apiMilestones[i] = convert.ToAPIMilestone(milestones[i])
@@ -109,6 +126,8 @@ func GetMilestone(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Milestone"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_read", attribute.String("api_operation", "repo.GetMilestone"))
+	defer span.End()
 
 	milestone := getMilestoneByIDOrName(ctx)
 	if ctx.Written() {
@@ -147,6 +166,9 @@ func CreateMilestone(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Milestone"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_create_milestone")
+	defer span.End()
+
 	form := web.GetForm[*api.CreateMilestoneOption](ctx)
 
 	var deadlineUnix int64
@@ -166,10 +188,12 @@ func CreateMilestone(ctx *context.APIContext) {
 		milestone.ClosedDateUnix = timeutil.TimeStampNow()
 	}
 
+	span.LogAPIAttrs(attribute.String("milestone_state_requested", form.State))
 	if err := issues_model.NewMilestone(ctx, milestone); err != nil {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logMilestoneAfter(ctx, milestone.ID)
 	ctx.JSON(http.StatusCreated, convert.ToAPIMilestone(milestone))
 }
 
@@ -207,6 +231,9 @@ func EditMilestone(ctx *context.APIContext) {
 	//     "$ref": "#/responses/Milestone"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_edit_milestone")
+	defer span.End()
+
 	form := web.GetForm[*api.EditMilestoneOption](ctx)
 	milestone := getMilestoneByIDOrName(ctx)
 	if ctx.Written() {
@@ -226,6 +253,9 @@ func EditMilestone(ctx *context.APIContext) {
 
 	oldIsClosed := milestone.IsClosed
 	if form.State != nil {
+		span.LogAPIAttrs(attribute.String("milestone_state_requested", *form.State))
+	}
+	if form.State != nil {
 		milestone.IsClosed = *form.State == string(api.StateClosed)
 	}
 
@@ -233,6 +263,7 @@ func EditMilestone(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logMilestoneAfter(ctx, milestone.ID)
 	ctx.JSON(http.StatusOK, convert.ToAPIMilestone(milestone))
 }
 
@@ -262,6 +293,8 @@ func DeleteMilestone(ctx *context.APIContext) {
 	//     "$ref": "#/responses/empty"
 	//   "404":
 	//     "$ref": "#/responses/notFound"
+	span := utils.StartAPISpan(ctx, "api_repo_delete_milestone")
+	defer span.End()
 
 	m := getMilestoneByIDOrName(ctx)
 	if ctx.Written() {
@@ -272,6 +305,7 @@ func DeleteMilestone(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	logMilestoneAfter(ctx, m.ID)
 	ctx.Status(http.StatusNoContent)
 }
 
@@ -283,6 +317,8 @@ func getMilestoneByIDOrName(ctx *context.APIContext) *issues_model.Milestone {
 	if mileID != 0 {
 		milestone, err := issues_model.GetMilestoneByRepoID(ctx, ctx.Repo.Repository.ID, mileID)
 		if err == nil {
+			utils.LogCurrentAPIAttrs(ctx, attribute.Int64("milestone_id", milestone.ID), attribute.Int64("milestone_repo_id", milestone.RepoID),
+				attribute.Bool("milestone_closed_before", milestone.IsClosed))
 			return milestone
 		} else if !issues_model.IsErrMilestoneNotExist(err) {
 			ctx.APIErrorInternal(err)
@@ -299,6 +335,19 @@ func getMilestoneByIDOrName(ctx *context.APIContext) *issues_model.Milestone {
 		ctx.APIErrorInternal(err)
 		return nil
 	}
-
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("milestone_id", milestone.ID), attribute.Int64("milestone_repo_id", milestone.RepoID),
+		attribute.Bool("milestone_closed_before", milestone.IsClosed))
 	return milestone
+}
+
+func logMilestoneAfter(ctx *context.APIContext, id int64) {
+	m, err := issues_model.GetMilestoneByRepoID(ctx, ctx.Repo.Repository.ID, id)
+	if err != nil && !issues_model.IsErrMilestoneNotExist(err) {
+		utils.CurrentAPISpan(ctx).Fail(err)
+		return
+	}
+	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("milestone_id", id), attribute.Bool("milestone_exists_after", err == nil))
+	if err == nil {
+		utils.LogCurrentAPIAttrs(ctx, attribute.Bool("milestone_closed_after", m.IsClosed))
+	}
 }

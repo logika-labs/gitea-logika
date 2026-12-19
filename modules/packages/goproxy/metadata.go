@@ -5,14 +5,21 @@ package goproxy
 
 import (
 	"archive/zip"
+	"context"
 	"io"
 	"path"
 	"strings"
 
+	"gitea.dev/modules/packages/parsetrace"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/mod/semver"
 )
+
+var tracer = otel.Tracer("gitea.dev/modules/packages/goproxy")
 
 const (
 	PropertyGoMod = "go.mod"
@@ -32,9 +39,22 @@ type Package struct {
 	GoMod   string
 }
 
-// ParsePackage parses the Go package file
+// ParsePackage parses the metadata of an uploaded package
+func ParsePackage(r io.ReaderAt, size int64) (p *Package, err error) {
+	_, span := tracer.Start(context.Background(), "package_metadata_parse", trace.WithAttributes(attribute.String("package_type", "go")))
+	defer func() {
+		var name, version string
+		if p != nil {
+			name, version = p.Name, p.Version
+		}
+		parsetrace.End(span, name, version, err)
+	}()
+	return doParsePackage(r, size)
+}
+
+// doParsePackage parses the Go package file
 // https://go.dev/ref/mod#zip-files
-func ParsePackage(r io.ReaderAt, size int64) (*Package, error) {
+func doParsePackage(r io.ReaderAt, size int64) (*Package, error) {
 	archive, err := zip.NewReader(r, size)
 	if err != nil {
 		return nil, err

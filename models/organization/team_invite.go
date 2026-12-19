@@ -6,12 +6,15 @@ package organization
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"gitea.dev/models/db"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/util"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"xorm.io/builder"
 )
 
@@ -81,7 +84,17 @@ type TeamInvite struct {
 	UpdatedUnix timeutil.TimeStamp `xorm:"INDEX updated"`
 }
 
-func CreateTeamInvite(ctx context.Context, doer *user_model.User, team *Team, email string) (*TeamInvite, error) {
+func CreateTeamInvite(ctx context.Context, doer *user_model.User, team *Team, email string) (_ *TeamInvite, err error) {
+	ctx, span := tracer.Start(ctx, "team_invite_create", trace.WithAttributes(
+		attribute.Int64("org_id", team.OrgID),
+		attribute.Int64("team_id", team.ID),
+		attribute.Int64("actor_id", doer.ID),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(strings.HasPrefix(outcome, "refused"), nil, err))
+	}()
 	has, err := db.GetEngine(ctx).Exist(&TeamInvite{
 		TeamID: team.ID,
 		Email:  email,
@@ -90,6 +103,7 @@ func CreateTeamInvite(ctx context.Context, doer *user_model.User, team *Team, em
 		return nil, err
 	}
 	if has {
+		outcome = "refused_already_invited"
 		return nil, ErrTeamInviteAlreadyExist{
 			TeamID: team.ID,
 			Email:  email,
@@ -111,6 +125,7 @@ func CreateTeamInvite(ctx context.Context, doer *user_model.User, team *Team, em
 	}
 
 	if exist {
+		outcome = "refused_already_member"
 		return nil, ErrUserEmailAlreadyAdded{
 			Email: email,
 		}
@@ -126,14 +141,35 @@ func CreateTeamInvite(ctx context.Context, doer *user_model.User, team *Team, em
 		Email:     email,
 	}
 
-	return invite, db.Insert(ctx, invite)
+	if err = db.Insert(ctx, invite); err != nil {
+		return invite, err
+	}
+	span.SetAttributes(
+		attribute.Int64("team_invite_id", invite.ID),
+		attribute.Int64("team_invite_token_length", int64(len(invite.Token))),
+	)
+	outcome = "created"
+	return invite, nil
 }
 
-func RemoveInviteByID(ctx context.Context, inviteID, teamID int64) error {
-	_, err := db.DeleteByBean(ctx, &TeamInvite{
+func RemoveInviteByID(ctx context.Context, inviteID, teamID int64) (err error) {
+	ctx, span := tracer.Start(ctx, "team_invite_delete", trace.WithAttributes(
+		attribute.Int64("team_invite_id", inviteID),
+		attribute.Int64("team_id", teamID),
+	))
+	defer func() { endSpan(span, err) }()
+	rows, err := db.DeleteByBean(ctx, &TeamInvite{
 		ID:     inviteID,
 		TeamID: teamID,
 	})
+	if err != nil {
+		return err
+	}
+	left, err := db.GetEngine(ctx).Where(builder.Eq{"id": inviteID, "team_id": teamID}).Count(new(TeamInvite))
+	span.SetAttributes(
+		attribute.Int64("rows_deleted", rows),
+		attribute.Int64("team_invite_rows_left", left),
+	)
 	return err
 }
 
@@ -144,7 +180,15 @@ func GetInvitesByTeamID(ctx context.Context, teamID int64) ([]*TeamInvite, error
 		Find(&invites)
 }
 
-func GetInviteByToken(ctx context.Context, token string) (*TeamInvite, error) {
+func GetInviteByToken(ctx context.Context, token string) (_ *TeamInvite, err error) {
+	ctx, span := tracer.Start(ctx, "team_invite_lookup", trace.WithAttributes(
+		attribute.Int64("team_invite_token_length", int64(len(token))),
+	))
+	outcome := "failed"
+	defer func() {
+		span.SetAttributes(attribute.String("outcome", outcome))
+		endSpan(span, util.Iif(outcome == "refused_not_found", nil, err))
+	}()
 	invite := &TeamInvite{}
 
 	has, err := db.GetEngine(ctx).Where("token=?", token).Get(invite)
@@ -152,7 +196,15 @@ func GetInviteByToken(ctx context.Context, token string) (*TeamInvite, error) {
 		return nil, err
 	}
 	if !has {
+		outcome = "refused_not_found"
 		return nil, ErrTeamInviteNotFound{Token: token}
 	}
+	span.SetAttributes(
+		attribute.Int64("team_invite_id", invite.ID),
+		attribute.Int64("team_id", invite.TeamID),
+		attribute.Int64("org_id", invite.OrgID),
+		attribute.Bool("team_invite_token_matches", invite.Token == token),
+	)
+	outcome = "found"
 	return invite, nil
 }
