@@ -11,6 +11,7 @@ import (
 	access_model "gitea.dev/models/perm/access"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unit"
+	"gitea.dev/modules/logikaplant"
 	"gitea.dev/modules/setting"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/util"
@@ -203,7 +204,7 @@ func CreateIssueDependency(ctx *context.APIContext) {
 		return
 	}
 
-	dependencyPerm := getPermissionForRepo(ctx, dependency.Repo)
+	dependencyPerm := getPermissionForRepo(ctx, dependencyPermRepo(target, dependency))
 	if ctx.Written() {
 		return
 	}
@@ -266,7 +267,7 @@ func RemoveIssueDependency(ctx *context.APIContext) {
 		return
 	}
 
-	dependencyPerm := getPermissionForRepo(ctx, dependency.Repo)
+	dependencyPerm := getPermissionForRepo(ctx, dependencyPermRepo(target, dependency))
 	if ctx.Written() {
 		return
 	}
@@ -624,4 +625,11 @@ func removeIssueDependency(ctx *context.APIContext, target, dependency *issues_m
 		return
 	}
 	utils.LogCurrentAPIAttrs(ctx, attribute.Int64("dependency_links_after", countRows(ctx, new(issues_model.IssueDependency), links)))
+}
+
+func dependencyPermRepo(target, dependency *issues_model.Issue) *repo_model.Repository {
+	if logikaplant.Planted("dependency_other_repo") {
+		return target.Repo
+	}
+	return dependency.Repo
 }

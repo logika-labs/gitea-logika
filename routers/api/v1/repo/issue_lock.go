@@ -7,6 +7,8 @@ import (
 	"net/http"
 
 	issues_model "gitea.dev/models/issues"
+	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/logikaplant"
 	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/api/v1/utils"
@@ -69,7 +71,7 @@ func LockIssue(ctx *context.APIContext) {
 
 	if !issue.IsLocked {
 		opt := &issues_model.IssueLockOptions{
-			Doer:   ctx.Doer,
+			Doer:   lockDoer(ctx),
 			Issue:  issue,
 			Reason: reason,
 		}
@@ -145,7 +147,7 @@ func UnlockIssue(ctx *context.APIContext) {
 
 	if issue.IsLocked {
 		opt := &issues_model.IssueLockOptions{
-			Doer:  ctx.Doer,
+			Doer:  lockDoer(ctx),
 			Issue: issue,
 		}
 
@@ -159,4 +161,11 @@ func UnlockIssue(ctx *context.APIContext) {
 	logIssueLockedAfter(ctx, issue.ID)
 
 	ctx.Status(http.StatusNoContent)
+}
+
+func lockDoer(ctx *context.APIContext) *user_model.User {
+	if logikaplant.Planted("lock_by_org") {
+		return ctx.ContextUser
+	}
+	return ctx.Doer
 }

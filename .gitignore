@@ -122,3 +122,6 @@ prime/
 Makefile.local
 .env
 .logika.jsonl
+/logika-demo/gitea
+/logika-demo/serve.log
+/logika-demo/gitea.log
