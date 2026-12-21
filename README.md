@@ -1,3 +1,7 @@
+> **This is [Gitea](https://github.com/go-gitea/gitea), instrumented whole with [Logika](https://logika.host) by a coding agent.**
+> [LOGIKA.md](LOGIKA.md) shows how it was instrumented, what Logika catches here and how to run it yourself.
+> This fork is not affiliated with or endorsed by the Gitea project.
+
 # Gitea
 
 [![](https://github.com/go-gitea/gitea/actions/workflows/release-nightly.yml/badge.svg?branch=main)](https://github.com/go-gitea/gitea/actions/workflows/release-nightly.yml?query=branch%3Amain "Release Nightly")
